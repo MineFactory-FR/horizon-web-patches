@@ -1,0 +1,271 @@
+{
+  "version": 1,
+  "report_statuses": ["open", "claimed", "resolved", "dismissed"],
+  "sanction_kinds": [
+    "warn",
+    "kick",
+    "mute",
+    "ban_account",
+    "ban_community",
+    "ban_economy",
+    "ban_ip"
+  ],
+  "sanction_duration_presets_secs": [
+    { "label": "15m", "secs": 900 },
+    { "label": "1h", "secs": 3600 },
+    { "label": "24h", "secs": 86400 },
+    { "label": "7j", "secs": 604800 }
+  ],
+  "quick_reasons": {
+    "moderation": [
+      "Spam / Flood chat",
+      "Comportement irrespectueux / Harcelement",
+      "Exploit / Cheat confirme",
+      "Aide / Deblocage support",
+      "Verification Staff"
+    ],
+    "islands": [
+      "Enquete bug / duplication",
+      "Support joueur / restauration",
+      "Maintenance / optimisation tick",
+      "Pin de securite pre-intervention"
+    ],
+    "lab": [
+      "Test QA / equilibrage",
+      "Reproduction bug joueur",
+      "Session playtest invite"
+    ]
+  },
+  "keybinds": [
+    {
+      "id": "islands",
+      "default_binding": "key.keyboard.b",
+      "label_i18n": "key.baf2_ui.islands",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "universal",
+      "staff_only": false
+    },
+    {
+      "id": "quests",
+      "default_binding": "key.keyboard.j",
+      "label_i18n": "key.baf2_ui.quests",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "universal",
+      "staff_only": false
+    },
+    {
+      "id": "direct_craft",
+      "default_binding": "key.keyboard.k",
+      "label_i18n": "key.baf2_ui.direct_craft",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "in_game",
+      "staff_only": false
+    },
+    {
+      "id": "achievements",
+      "default_binding": "key.keyboard.l",
+      "label_i18n": "key.baf2_ui.achievements",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "universal",
+      "staff_only": false
+    },
+    {
+      "id": "patch_notes",
+      "default_binding": "key.keyboard.n",
+      "label_i18n": "key.baf2_ui.patch_notes",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "universal",
+      "staff_only": false
+    },
+    {
+      "id": "interact_block",
+      "default_binding": "key.keyboard.g",
+      "label_i18n": "key.baf2_ui.interact_block",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "in_game",
+      "staff_only": false
+    },
+    {
+      "id": "zoom",
+      "default_binding": "key.keyboard.x",
+      "label_i18n": "key.baf2_ui.zoom",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "in_game",
+      "staff_only": false
+    },
+    {
+      "id": "admin_panel",
+      "default_binding": "key.keyboard.v",
+      "label_i18n": "key.baf2_ui.admin_panel",
+      "category_i18n": "key.categories.baf2_ui_staff",
+      "context": "universal",
+      "staff_only": true
+    },
+    {
+      "id": "staff_mode",
+      "default_binding": "key.keyboard.unknown",
+      "label_i18n": "key.baf2_ui.staff_mode",
+      "category_i18n": "key.categories.baf2_ui_staff",
+      "context": "in_game",
+      "staff_only": true
+    },
+    {
+      "id": "staff_fly",
+      "default_binding": "key.keyboard.unknown",
+      "label_i18n": "key.baf2_ui.staff_fly",
+      "category_i18n": "key.categories.baf2_ui_staff",
+      "context": "in_game",
+      "staff_only": true
+    },
+    {
+      "id": "staff_vanish",
+      "default_binding": "key.keyboard.unknown",
+      "label_i18n": "key.baf2_ui.staff_vanish",
+      "category_i18n": "key.categories.baf2_ui_staff",
+      "context": "in_game",
+      "staff_only": true
+    },
+    {
+      "id": "staff_lab",
+      "default_binding": "key.keyboard.unknown",
+      "label_i18n": "key.baf2_ui.staff_lab",
+      "category_i18n": "key.categories.baf2_ui_staff",
+      "context": "in_game",
+      "staff_only": true
+    },
+    {
+      "id": "staff_debug_3d",
+      "default_binding": "key.keyboard.unknown",
+      "label_i18n": "key.baf2_ui.staff_debug_3d",
+      "category_i18n": "key.categories.baf2_ui_staff",
+      "context": "in_game",
+      "staff_only": true
+    }
+  ],
+  "options": [
+    {
+      "extras_field": "mfZoomToggle",
+      "page": "controls",
+      "label_i18n": "minefactory.options.zoom_mode",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfZoomDefaultTenths",
+      "page": "controls",
+      "label_i18n": "minefactory.options.zoom_default",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfZoomScroll",
+      "page": "controls",
+      "label_i18n": "minefactory.options.zoom_scroll",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfZoomSmooth",
+      "page": "controls",
+      "label_i18n": "minefactory.options.zoom_smooth",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfHudWaila",
+      "page": "pvp",
+      "label_i18n": "minefactory.options.hud_waila",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfHudPowerStrip",
+      "page": "pvp",
+      "label_i18n": "minefactory.options.hud_power_strip",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfHudQuests",
+      "page": "pvp",
+      "label_i18n": "minefactory.options.hud_quests",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfHudWildsBadge",
+      "page": "pvp",
+      "label_i18n": "minefactory.options.hud_wilds_badge",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfHudHotkeys",
+      "page": "pvp",
+      "label_i18n": "minefactory.options.hud_hotkeys",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfQuestGuide3d",
+      "page": "horizon",
+      "label_i18n": "minefactory.options.quest_guide_3d",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfAntigriefToasts",
+      "page": "horizon",
+      "label_i18n": "minefactory.options.antigrief_toasts",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfQuestSounds",
+      "page": "horizon",
+      "label_i18n": "minefactory.options.quest_sounds",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfStaffPillMode",
+      "page": "horizon",
+      "label_i18n": "minefactory.options.staff_pill_mode",
+      "staff_only": true
+    },
+    {
+      "extras_field": "mfStaffDefaultLabZone",
+      "page": "horizon",
+      "label_i18n": "minefactory.options.staff_default_lab_zone",
+      "staff_only": true
+    },
+    {
+      "extras_field": "mfStaffConfirmDestructive",
+      "page": "horizon",
+      "label_i18n": "minefactory.options.staff_confirm_destructive",
+      "staff_only": true
+    }
+  ],
+  "capabilities": [
+    { "id": "staff.mode", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "staff.fly", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "staff.god", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "staff.vanish", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "staff.speed", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "staff.chat", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "staff.edit_override", "min_role": "admin", "surface": "in_game", "requires_reason": true, "destructive_confirm": true, "audit_category": "island" },
+    { "id": "player.visit", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "player.summon", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "player.unstuck", "min_role": "moderator", "surface": "both", "requires_reason": false, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "player.freeze", "min_role": "moderator", "surface": "both", "requires_reason": true, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "player.invsee", "min_role": "moderator", "surface": "both", "requires_reason": false, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "player.recovery_grant", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": false, "audit_category": "economy" },
+    { "id": "sanction.standard", "min_role": "moderator", "surface": "both", "requires_reason": true, "destructive_confirm": true, "audit_category": "moderation" },
+    { "id": "sanction.privileged", "min_role": "admin", "surface": "web", "requires_reason": true, "destructive_confirm": true, "audit_category": "moderation" },
+    { "id": "report.resolve", "min_role": "moderator", "surface": "both", "requires_reason": true, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "island.inspect", "min_role": "admin", "surface": "both", "requires_reason": false, "destructive_confirm": false, "audit_category": "island" },
+    { "id": "island.snapshot_pin", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": false, "audit_category": "island" },
+    { "id": "island.quarantine", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": true, "audit_category": "island" },
+    { "id": "island.unload", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": false, "audit_category": "island" },
+    { "id": "island.rollback", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": true, "audit_category": "island" },
+    { "id": "island.reset_starter", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": true, "audit_category": "island" },
+    { "id": "island.progression", "min_role": "admin", "surface": "both", "requires_reason": false, "destructive_confirm": false, "audit_category": "island" },
+    { "id": "lab.enter_basic", "min_role": "moderator", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "lab.manage", "min_role": "admin", "surface": "both", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "lab.spawner", "min_role": "admin", "surface": "in_game", "requires_reason": false, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "server.slowmode", "min_role": "moderator", "surface": "both", "requires_reason": false, "destructive_confirm": false, "audit_category": "moderation" },
+    { "id": "server.trade_toggle", "min_role": "admin", "surface": "both", "requires_reason": false, "destructive_confirm": false, "audit_category": "economy" },
+    { "id": "server.wilds_reset", "min_role": "admin", "surface": "both", "requires_reason": false, "destructive_confirm": true, "audit_category": "ops" },
+    { "id": "server.broadcast", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": false, "audit_category": "ops" },
+    { "id": "server.world_reset", "min_role": "admin", "surface": "web", "requires_reason": true, "destructive_confirm": true, "audit_category": "system" },
+    { "id": "account.rbac_gdpr", "min_role": "admin", "surface": "web", "requires_reason": true, "destructive_confirm": true, "audit_category": "rbac" }
+  ]
+}

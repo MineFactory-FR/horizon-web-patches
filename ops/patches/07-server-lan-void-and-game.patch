@@ -1,0 +1,562 @@
+diff --git a/crates/horizon-client/src/flatgen.rs b/crates/horizon-client/src/flatgen.rs
+index 95abe49..ec3b26b 100644
+--- a/crates/horizon-client/src/flatgen.rs
++++ b/crates/horizon-client/src/flatgen.rs
+@@ -230,6 +230,15 @@ impl FlatTerrain {
+                 layers.push((block, height));
+             }
+         }
++        // ADR-0012 pure-void safeguard: never run vanilla flat structure/feature generation
++        // on an all-air Skyblock overworld when BAF2_PURE_VOID_OVERWORLD is active.
++        let pure_void_env = std::env::var("BAF2_PURE_VOID_OVERWORLD")
++            .ok()
++            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
++        let all_air = layers.iter().all(|(b, _)| b == "minecraft:air");
++        if pure_void_env && all_air {
++            return None;
++        }
+         let structure_overrides = match s.get("structure_overrides") {
+             Some(Tag::List(sets)) => Some(
+                 sets.iter()
+diff --git a/crates/horizon-client/src/lan/conn.rs b/crates/horizon-client/src/lan/conn.rs
+index bae3336..247b658 100644
+--- a/crates/horizon-client/src/lan/conn.rs
++++ b/crates/horizon-client/src/lan/conn.rs
+@@ -53,7 +53,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
+ /// and one of the places the server keeps for connections, which a crowd of silent or slow
+ /// sockets would otherwise take for 30 s each. Configuration and play keep [`READ_TIMEOUT`] (a
+ /// resource pack downloads in configuration).
+-const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
++const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+ /// How long the configuration steps a client completes by itself (answering the known packs,
+ /// the content check, finishing) may wait on it in all. Vanilla has no such limit, but its
+ /// players in configuration hold no place in the player list; here an admitted login holds one
+@@ -1300,9 +1300,9 @@ pub(super) fn serve(
+     serve_connection(c, address, shared, Some(counted))
+ }
+ 
+-/// How long one write may wait on a peer that reads nothing: as long as a read may wait.
++/// How long one write may wait on a peer that reads nothing: generous for WebGPU shader compilation during configuration.
+ #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+-const WRITE_TIMEOUT: Duration = READ_TIMEOUT;
++const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+ 
+ /// A player of a world shared through a relay (the browser build), over
+ /// the data channel the relay set up.
+@@ -1933,7 +1933,22 @@ fn serve_login(
+                     .unwrap_or_default();
+                 (owner_uuid, properties)
+             }
+-            None => (offline_uuid(&hello.name), Vec::new()),
++            None => {
++                let trusted_uuid = if hello.uuid != 0
++                    && std::env::var("HORIZON_TRUST_PROXY_UUID")
++                        .ok()
++                        .is_some_and(|v| {
++                            matches!(
++                                v.trim().to_ascii_lowercase().as_str(),
++                                "1" | "true" | "yes" | "on"
++                            )
++                        }) {
++                    hello.uuid
++                } else {
++                    offline_uuid(&hello.name)
++                };
++                (trusted_uuid, Vec::new())
++            }
+         },
+     };
+     // verifyLoginAndFinishConnectionSetup: PlayerList.canPlayerLogin, then
+@@ -3159,7 +3174,7 @@ fn play(
+         .as_ref()
+         .and_then(|before_play| shared.reached_play(before_play));
+     let (socket, reader, writer) = c.detach();
+-    io_pool::adopt(socket, (reader, writer), outbox, session, READ_TIMEOUT);
++    io_pool::adopt(socket, (reader, writer), outbox, session, play_io_timeout());
+     // The minute's report, if reaching play made it due, waits until the socket is posted.
+     if let Some(report) = report {
+         shared.write_report(report);
+@@ -3297,6 +3312,17 @@ impl io_pool::Session for PlayConn {
+                     Verdict::Go
+                 } else if self.is_owner() {
+                     Verdict::Go
++                } else if relaxed_keep_alive_enabled() {
++                    let now_ms = i64::try_from(self.watch.start.elapsed().as_millis()).unwrap_or(0);
++                    if self.watch.accept_relaxed_id(k.id, now_ms) {
++                        self.sent_at = None;
++                        Verdict::Go
++                    } else {
++                        kick((
++                            translatable("disconnect.timeout", &[]),
++                            "Timed out".to_owned(),
++                        ))
++                    }
+                 } else {
+                     kick((
+                         translatable("disconnect.timeout", &[]),
+@@ -3861,13 +3887,53 @@ struct KeepAliveWatch {
+     /// The id of the last keep-alive the client answered (-1: none yet).
+     alive: Arc<AtomicI64>,
+ }
++fn parse_keep_alive_timeout(raw: Option<&str>) -> Duration {
++    raw.and_then(|v| v.trim().parse::<u64>().ok())
++        .filter(|&s| s >= 30)
++        .map(|s| Duration::from_secs(s.clamp(30, 1800)))
++        .unwrap_or(2 * KEEP_ALIVE_EVERY)
++}
++
++fn keep_alive_timeout() -> Duration {
++    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
++    *TIMEOUT.get_or_init(|| {
++        parse_keep_alive_timeout(std::env::var("HORIZON_KEEP_ALIVE_TIMEOUT_SECS").ok().as_deref())
++    })
++}
++
++fn relaxed_keep_alive_enabled() -> bool {
++    keep_alive_timeout() > 2 * KEEP_ALIVE_EVERY
++}
++
++/// Play-state I/O inactivity timeout handed to `io_pool::adopt`: honours
++/// `HORIZON_KEEP_ALIVE_TIMEOUT_SECS` so backgrounded browser tabs or long AFK
++/// sessions never get their TCP socket silently shut down (which would surface
++/// client-side as `disconnect.endOfStream` / "Fin du flux").
++fn play_io_timeout() -> Duration {
++    READ_TIMEOUT.max(keep_alive_timeout())
++}
++
+ impl KeepAliveWatch {
++    /// Accepts a late/reordered keep-alive id under relaxed mode only when non-negative and
++    /// not in the future beyond a 500 ms clock-skew grace window, preventing a forged `i64::MAX`
++    /// keep-alive id from keeping a connection alive forever.
++    fn accept_relaxed_id(&self, id: i64, now_ms: i64) -> bool {
++        if id < 0 || id > now_ms.saturating_add(500) {
++            return false;
++        }
++        let clamped = id.min(now_ms);
++        if clamped > self.alive.load(Ordering::Relaxed) {
++            self.alive.store(clamped, Ordering::Relaxed);
++        }
++        true
++    }
++
+     /// keepConnectionAlive sends a keep-alive 15 s after the last and drops
+-    /// a client that has not answered it 15 s later: nothing answered of
+-    /// what was sent in the last 30 s.
++    /// a client that has not answered it within `keep_alive_timeout()` (default 30 s,
++    /// extendable via `HORIZON_KEEP_ALIVE_TIMEOUT_SECS` capped at 1800 s).
+     fn timed_out(&self) -> bool {
+         let answered = u64::try_from(self.alive.load(Ordering::Relaxed)).unwrap_or(0);
+-        self.start.elapsed() > Duration::from_millis(answered) + 2 * KEEP_ALIVE_EVERY
++        self.start.elapsed() > Duration::from_millis(answered) + keep_alive_timeout()
+     }
+ }
+ 
+@@ -6659,4 +6725,42 @@ mod counted_id_tests {
+             assert_eq!(counted_id(unknown), -1, "{unknown}");
+         }
+     }
++
++    #[test]
++    fn relaxed_keep_alive_rejects_future_and_negative_ids() {
++        use std::sync::Arc;
++        use std::sync::atomic::{AtomicI64, Ordering};
++        let watch = super::KeepAliveWatch {
++            start: super::Instant::now(),
++            alive: Arc::new(AtomicI64::new(-1)),
++        };
++        assert!(!watch.accept_relaxed_id(i64::MAX, 10_000));
++        assert!(!watch.accept_relaxed_id(10_501, 10_000));
++        assert!(!watch.accept_relaxed_id(-1, 10_000));
++        assert_eq!(watch.alive.load(Ordering::Relaxed), -1);
++
++        // Legitimate slightly late or slight skew keep-alive id is accepted and clamped to now_ms.
++        assert!(watch.accept_relaxed_id(9_500, 10_000));
++        assert_eq!(watch.alive.load(Ordering::Relaxed), 9_500);
++        assert!(watch.accept_relaxed_id(10_200, 10_000));
++        assert_eq!(watch.alive.load(Ordering::Relaxed), 10_000);
++        // Older id does not rewind `alive`.
++        assert!(watch.accept_relaxed_id(5_000, 10_000));
++        assert_eq!(watch.alive.load(Ordering::Relaxed), 10_000);
++    }
++
++    #[test]
++    fn keep_alive_timeout_is_clamped_to_1800s() {
++        use super::{Duration, KEEP_ALIVE_EVERY, parse_keep_alive_timeout};
++        assert_eq!(parse_keep_alive_timeout(None), 2 * KEEP_ALIVE_EVERY);
++        assert_eq!(parse_keep_alive_timeout(Some("15")), 2 * KEEP_ALIVE_EVERY);
++        assert_eq!(
++            parse_keep_alive_timeout(Some("900")),
++            Duration::from_secs(900)
++        );
++        assert_eq!(
++            parse_keep_alive_timeout(Some("999999")),
++            Duration::from_secs(1800)
++        );
++    }
+ }
+diff --git a/crates/horizon-client/src/lan/conn/payloads.rs b/crates/horizon-client/src/lan/conn/payloads.rs
+index 7084572..ab7ad16 100644
+--- a/crates/horizon-client/src/lan/conn/payloads.rs
++++ b/crates/horizon-client/src/lan/conn/payloads.rs
+@@ -19,7 +19,15 @@ impl PlayConn {
+                 },
+             );
+         }
+-        if self.payload_transport.closed() || self.sent_at.is_some() || now < self.next_keep_alive {
++        if self.payload_transport.closed() || now < self.next_keep_alive {
++            return None;
++        }
++        // In relaxed keep-alive mode (long AFK browser sessions), keep emitting a fresh
++        // keep-alive every `KEEP_ALIVE_EVERY` even if a prior one was delayed while the tab
++        // was backgrounded, so intermediaries and the browser WebSocket stay continuously warm.
++        if let Some((_, at)) = self.sent_at
++            && (!relaxed_keep_alive_enabled() || now.saturating_duration_since(at) < KEEP_ALIVE_EVERY)
++        {
+             return None;
+         }
+         let id = i64::try_from(self.watch.start.elapsed().as_millis()).unwrap_or(0);
+diff --git a/crates/horizon-client/src/lan/containers.rs b/crates/horizon-client/src/lan/containers.rs
+index 2d7132e..3c9dc26 100644
+--- a/crates/horizon-client/src/lan/containers.rs
++++ b/crates/horizon-client/src/lan/containers.rs
+@@ -197,7 +197,9 @@ impl Hub {
+             .iter()
+             .filter(|g| self.here(g) && Some(g.conn) != except)
+         {
+-            if within_range(at, g.position, range) {
++            if within_range(at, g.position, range)
++                && same_island_cell_if_enabled(&self.config.dimension, at, g.position)
++            {
+                 g.sender.send(body.clone());
+             }
+         }
+@@ -302,7 +304,14 @@ impl Hub {
+     /// (`global_level_event_position`). The level is the event's, not the one in
+     /// place: an event queued during one level's pass may be sent during another's.
+     pub fn global_level_event(&self, level: &str, kind: i32, pos: [i32; 3], data: i32) {
++        let isolate_overworld = island_cell_size() > 0 && level == "minecraft:overworld";
++        let at = [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])];
+         for g in self.online_players() {
++            if isolate_overworld
++                && (!g.placed_in(level) || !same_island_cell_if_enabled(level, at, g.position))
++            {
++                continue;
++            }
+             g.send(&C::LevelEvent(play::LevelEvent {
+                 kind,
+                 pos: global_level_event_position(pos, g.position, g.placed_in(level)),
+@@ -340,7 +349,10 @@ impl Hub {
+             .iter()
+             .filter(|g| self.terrain_state(g.conn, world, (pos[0], pos[1], pos[2]), state) == state)
+         {
+-            if self.here(g) && within_range(at, g.position, 64.0) {
++            if self.here(g)
++                && within_range(at, g.position, 64.0)
++                && same_island_cell_if_enabled(&self.config.dimension, at, g.position)
++            {
+                 g.sender.send(body.clone());
+             } else if let Some(view) = self.view_here(g).filter(|v| v.sent.contains(&key)) {
+                 let mut runs = super::viewed_levels::send::Runs::new(view.level);
+@@ -1408,6 +1420,45 @@ pub fn within_range(at: [f64; 3], pos: [f64; 3], range: f64) -> bool {
+     d < range * range
+ }
+ 
++/// Optional Overworld island cell grid size (`HORIZON_ISLAND_CELL_SIZE`, e.g. `192` for
++/// Minefactory's `[-96..=+95]` cells). `0` when unset so vanilla/upstream behaviour is unchanged.
++pub fn island_cell_size() -> i32 {
++    static CELL: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
++    *CELL.get_or_init(|| {
++        std::env::var("HORIZON_ISLAND_CELL_SIZE")
++            .ok()
++            .and_then(|v| v.trim().parse::<i32>().ok())
++            .filter(|&c| c >= 32)
++            .unwrap_or(0)
++    })
++}
++
++/// Returns `true` when `a` and `b` fall inside the same square `cell × cell` island grid slot
++/// centred on `(0, 0)` (`[-cell/2 .. +cell/2 - 1]`).
++pub fn same_island_cell(cell: i32, a: [f64; 3], b: [f64; 3]) -> bool {
++    if cell <= 0 {
++        return true;
++    }
++    let c = i64::from(cell);
++    let half = c / 2;
++    let ax = a[0].floor() as i64;
++    let az = a[2].floor() as i64;
++    let bx = b[0].floor() as i64;
++    let bz = b[2].floor() as i64;
++    (ax + half).div_euclid(c) == (bx + half).div_euclid(c)
++        && (az + half).div_euclid(c) == (bz + half).div_euclid(c)
++}
++
++/// Enforces cross-island audio/particle/event isolation in `minecraft:overworld` when
++/// `HORIZON_ISLAND_CELL_SIZE` is configured.
++pub fn same_island_cell_if_enabled(dimension: &str, a: [f64; 3], b: [f64; 3]) -> bool {
++    let cell = island_cell_size();
++    if cell <= 0 || dimension != "minecraft:overworld" {
++        return true;
++    }
++    same_island_cell(cell, a, b)
++}
++
+ /// `SoundSource.PLAYERS`, by its index.
+ fn player_source() -> i32 {
+     horizon_client_core::sound_source::SOUND_SOURCES
+@@ -1476,4 +1527,28 @@ mod tests {
+         assert!(within_range(at, [at[0] + 15.99, at[1], at[2]], 16.0));
+         assert!(within_range(at, at, 16.0));
+     }
++
++    #[test]
++    fn same_island_cell_matches_192_flush_grid_boundaries() {
++        assert!(super::same_island_cell(
++            192,
++            [-96.0, 64.0, -96.0],
++            [95.9, 64.0, 95.9]
++        ));
++        assert!(!super::same_island_cell(
++            192,
++            [95.9, 64.0, 0.0],
++            [96.0, 64.0, 0.0]
++        ));
++        assert!(!super::same_island_cell(
++            192,
++            [-96.0, 64.0, 0.0],
++            [-96.01, 64.0, 0.0]
++        ));
++        assert!(super::same_island_cell(
++            192,
++            [96.0, 64.0, 0.0],
++            [287.9, 64.0, 0.0]
++        ));
++    }
+ }
+diff --git a/crates/horizon-client/src/lan/forwarding.rs b/crates/horizon-client/src/lan/forwarding.rs
+index 346b159..8b2477f 100644
+--- a/crates/horizon-client/src/lan/forwarding.rs
++++ b/crates/horizon-client/src/lan/forwarding.rs
+@@ -33,6 +33,19 @@ pub fn request() -> Vec<u8> {
+     vec![VERSION]
+ }
+ 
++/// Derives a deterministic 64-byte ASCII hex Velocity forwarding secret from `INTERNAL_RPC_SECRET`
++/// when `PROXY_FORWARDING_SECRET` is not explicitly configured, matching `factory-gateway`.
++pub fn derive_forwarding_secret_from_rpc(rpc_secret: &str) -> Vec<u8> {
++    let digest = hmac_sha256(rpc_secret.as_bytes(), b"hf-proxy-forwarding-v1");
++    const HEX: &[u8; 16] = b"0123456789abcdef";
++    let mut out = Vec::with_capacity(64);
++    for b in digest {
++        out.push(HEX[(b >> 4) as usize]);
++        out.push(HEX[(b & 0x0f) as usize]);
++    }
++    out
++}
++
+ /// Checks the proxy's answer against the shared `secret` and reads what it forwards.
+ pub fn verify(secret: &[u8], payload: &[u8]) -> Result<Forwarded, String> {
+     if payload.len() < 32 {
+@@ -228,4 +241,17 @@ mod tests {
+                 .contains("trailing")
+         );
+     }
++
++    #[test]
++    fn derive_forwarding_secret_from_rpc_is_deterministic_64_byte_hex() {
++        let derived = derive_forwarding_secret_from_rpc("test-rpc-secret-0123456789abcdef");
++        assert_eq!(
++            derived.as_slice(),
++            b"3cfc8918e51c0ae185cab5245e5542e7e26f69b74b60bdae83ce6b309d572807"
++        );
++        assert_ne!(
++            derived,
++            derive_forwarding_secret_from_rpc("other-rpc-secret-0123456789abcdef")
++        );
++    }
+ }
+diff --git a/crates/horizon-client/src/lan/hub.rs b/crates/horizon-client/src/lan/hub.rs
+index 277b6da..772fe03 100644
+--- a/crates/horizon-client/src/lan/hub.rs
++++ b/crates/horizon-client/src/lan/hub.rs
+@@ -2714,6 +2714,32 @@ impl Hub {
+         })
+     }
+ 
++    /// Forces a single `ContainerSetSlot` packet for the guest's active main-hand or off-hand
++    /// slot, even when the server stack matches `menu_sent`.
++    ///
++    /// Restores client-predicted `consume_held` decrements immediately whenever anti-grief,
++    /// spawn protection, world borders, build limits, or mod hooks refuse or short-circuit a
++    /// block/item interaction without mutating server inventory.
++    pub fn send_hand_slot(&mut self, i: usize, offhand: bool) {
++        let slot = if offhand {
++            45
++        } else {
++            36 + self.guests[i].selected
++        };
++        let now = self.guests[i].menu_slot(slot);
++        let net = self.stack(&now);
++        self.guests.update(i, |g| {
++            g.menu_state = (g.menu_state + 1) & 0x7FFF;
++            g.send(&C::ContainerSetSlot(play::ContainerSetSlot {
++                container: 0,
++                state: g.menu_state,
++                slot: slot as i16,
++                item: net,
++            }));
++            g.menu_sent[slot] = now;
++        });
++    }
++
+     // ---- per tick ------------------------------------------------------
+ 
+     /// A whole tick with one level: the network, the level, then the
+diff --git a/crates/horizon-client/src/lan/hub/tests/menu_sync_tests.rs b/crates/horizon-client/src/lan/hub/tests/menu_sync_tests.rs
+index 8a3992f..9d3db10 100644
+--- a/crates/horizon-client/src/lan/hub/tests/menu_sync_tests.rs
++++ b/crates/horizon-client/src/lan/hub/tests/menu_sync_tests.rs
+@@ -263,3 +263,42 @@ fn a_slot_changed_beside_a_click_goes_out_with_the_next_sync() {
+     );
+     assert!(next[0].item.is_some(), "with the stone it holds");
+ }
++
++/// Anti-grief / refused-interaction hand resync: `send_hand_slot` emits a single
++/// `ContainerSetSlot` for the active main-hand or off-hand slot even when the server
++/// stack matches `menu_sent` (so client-predicted `consume_held` never leaves a missing
++/// item in the hotbar).
++#[test]
++fn send_hand_slot_forces_resync_even_when_menu_sent_matches() {
++    let (mut hub, rx) = hub_with_a_guest();
++    hub.guests.update(0, |g| {
++        g.selected = 2;
++        g.inventory[2] = Some(ItemStack::new("minecraft:stone", 16));
++        g.offhand = Some(ItemStack::new("minecraft:torch", 4));
++    });
++    hub.sync_player_state(0);
++    let initial = slots_sent(&rx);
++    assert_eq!(initial.len(), 2);
++
++    // Steady tick sends nothing because `menu_sent` matches server state.
++    hub.sync_player_state(0);
++    assert!(slots_sent(&rx).is_empty());
++
++    // Forced main-hand resync emits exactly slot 36 + 2 = 38 with count 16.
++    hub.send_hand_slot(0, false);
++    let main_resync = slots_sent(&rx);
++    assert_eq!(main_resync.len(), 1);
++    assert_eq!((main_resync[0].container, main_resync[0].slot), (0, 38));
++    assert_eq!(main_resync[0].item.as_ref().map(|s| s.count), Some(16));
++
++    // Forced off-hand resync emits exactly slot 45 with count 4.
++    hub.send_hand_slot(0, true);
++    let off_resync = slots_sent(&rx);
++    assert_eq!(off_resync.len(), 1);
++    assert_eq!((off_resync[0].container, off_resync[0].slot), (0, 45));
++    assert_eq!(off_resync[0].item.as_ref().map(|s| s.count), Some(4));
++
++    // Subsequent steady tick remains silent (menu_sent stayed consistent).
++    hub.sync_player_state(0);
++    assert!(slots_sent(&rx).is_empty());
++}
+diff --git a/crates/horizon-client/src/lan/io_pool.rs b/crates/horizon-client/src/lan/io_pool.rs
+index 90e8592..7b491f4 100644
+--- a/crates/horizon-client/src/lan/io_pool.rs
++++ b/crates/horizon-client/src/lan/io_pool.rs
+@@ -37,8 +37,9 @@ const SWEEP: Duration = Duration::from_millis(100);
+ /// that a client which reads slowly has the hub hold its far chunks back
+ /// (`lan_far`'s backlog) and, past [`MAX_PENDING`], is disconnected.
+ const AHEAD: usize = 256 << 10;
+-/// How long a disconnect's last bytes are given before the socket closes.
+-const LINGER: Duration = Duration::from_millis(50);
++/// How long a disconnect's last bytes are given before the socket closes
++/// (500 ms so a genuine Disconnect packet flushes cleanly through WebSocket proxies).
++const LINGER: Duration = Duration::from_millis(500);
+ const WAKER: Token = Token(usize::MAX);
+ 
+ /// The play state's side of a connection (conn.rs's `PlayConn`).
+diff --git a/crates/horizon-client/src/lan/mod.rs b/crates/horizon-client/src/lan/mod.rs
+index c889826..c779622 100644
+--- a/crates/horizon-client/src/lan/mod.rs
++++ b/crates/horizon-client/src/lan/mod.rs
+@@ -1178,10 +1178,17 @@ const PER_ADDRESS: usize = 10;
+ /// closed at once. Not for a local or private address, as [`PER_ADDRESS`].
+ const BEFORE_PLAY_PER_ADDRESS: usize = 3;
+ 
+-/// Whether connections from `ip` may be many: it is this machine or the local network's.
++/// Whether connections from `ip` may be many: it is this machine, the local network's,
++/// or RFC 6598 CGNAT (`100.64.0.0/10`, used by Tailscale and private overlay proxies).
+ fn shared_address(ip: IpAddr) -> bool {
+     match ip {
+-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
++        IpAddr::V4(v4) => {
++            let o = v4.octets();
++            v4.is_loopback()
++                || v4.is_private()
++                || v4.is_link_local()
++                || (o[0] == 100 && (o[1] & 0xC0) == 64)
++        }
+         IpAddr::V6(v6) => {
+             v6.is_loopback()
+                 || v6.is_unique_local()
+@@ -3514,4 +3521,14 @@ mod tests {
+         drop((held, newcomer));
+         assert_eq!(shared.connections.load(Ordering::Acquire), 0);
+     }
++
++    #[test]
++    fn shared_address_recognizes_tailscale_cgnat_100_64_10_only() {
++        assert!(shared_address("100.64.0.1".parse().unwrap()));
++        assert!(shared_address("100.127.255.254".parse().unwrap()));
++        assert!(shared_address("::ffff:100.100.10.2".parse().unwrap()));
++        assert!(!shared_address("100.63.255.255".parse().unwrap()));
++        assert!(!shared_address("100.128.0.1".parse().unwrap()));
++        assert!(!shared_address("8.8.8.8".parse().unwrap()));
++    }
+ }
+diff --git a/crates/horizon-game/Cargo.toml b/crates/horizon-game/Cargo.toml
+index a237ac0..535e798 100644
+--- a/crates/horizon-game/Cargo.toml
++++ b/crates/horizon-game/Cargo.toml
+@@ -13,6 +13,7 @@ horizon-theme = { path = "../horizon-theme" }
+ horizon-mod-package = { path = "../horizon-mod-package", default-features = false, features = ["index"] }
+ 
+ horizon-mod-host = { path = "../horizon-mod-host", default-features = false }
++horizon-baf2-ui = { path = "../horizon-baf2-ui" }
+ 
+ # The page starts the game through horizon-os (`web::on_start`).
+ [target.'cfg(target_arch = "wasm32")'.dependencies]
+diff --git a/crates/horizon-game/src/lib.rs b/crates/horizon-game/src/lib.rs
+index c58f1be..db29504 100644
+--- a/crates/horizon-game/src/lib.rs
++++ b/crates/horizon-game/src/lib.rs
+@@ -58,7 +58,16 @@ pub fn main() {
+     let startup = horizon_client::entry::prepare();
+     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+     std::hint::black_box(&horizon_mod_package::holder::CAPABILITY);
+-    horizon_mod_host::main_with(Vec::new(), &[], &[], startup);
++    horizon_baf2_ui::ensure_manifest_beside_exe();
++    horizon_mod_host::main_with(
++        vec![
++            horizon_baf2_ui::mod_entry(),
++            horizon_baf2_ui::machines_mod_entry(),
++        ],
++        &[],
++        horizon_baf2_ui::BUILT,
++        startup,
++    );
+ }
+ 
+ /// Establish the executable main thread stack before initialization.
+diff --git a/crates/horizon-game/src/main.rs b/crates/horizon-game/src/main.rs
+index ed330bf..adbbb93 100644
+--- a/crates/horizon-game/src/main.rs
++++ b/crates/horizon-game/src/main.rs
+@@ -17,6 +17,8 @@ fn main() {
+ fn start() {
+     horizon_guest_stack::run_main(|| {
+         std::hint::black_box(&GAME_IDENTITY);
++        #[cfg(not(target_arch = "wasm32"))]
++        horizon_game::set_icon_png(include_bytes!("../../horizon-baf2-proto/src/brand/fournaise.png"));
+         horizon_game::main();
+     });
+ }

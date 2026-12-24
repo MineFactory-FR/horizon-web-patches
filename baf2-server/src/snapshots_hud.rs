@@ -1,0 +1,2159 @@
+//! Machine/multiblock/HUD snapshot builders, achievements, modal openers and holograms.
+
+use super::*;
+
+/// Detects a solid `2x2x2`..`12x12x12` Battery Cell multiblock starting from `seed_pos`.
+pub(crate) fn detect_battery_multiblock(
+    host: &dyn Host,
+    level: LevelRef,
+    seed_pos: [i32; 3],
+) -> Option<([i32; 3], [u32; 3], bool, u64, Vec<[i32; 3]>)> {
+    let bid = level.block(host, seed_pos)?.id(host);
+    if bid != "baf2:battery_cell" {
+        return None;
+    }
+    let mut visited: HashSet<[i32; 3]> = HashSet::new();
+    let mut q: VecDeque<[i32; 3]> = VecDeque::new();
+    visited.insert(seed_pos);
+    q.push_back(seed_pos);
+    let mut min_p = seed_pos;
+    let mut max_p = seed_pos;
+    while let Some(cur) = q.pop_front() {
+        if visited.len() >= 1728 {
+            break;
+        }
+        for i in 0..3 {
+            min_p[i] = min_p[i].min(cur[i]);
+            max_p[i] = max_p[i].max(cur[i]);
+        }
+        for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+            let n = [cur[0] + d[0], cur[1] + d[1], cur[2] + d[2]];
+            if !border_guard::same_slot_xz(seed_pos, n) {
+                continue;
+            }
+            if !visited.contains(&n)
+                && level
+                    .block(host, n)
+                    .is_some_and(|k| k.id(host) == "baf2:battery_cell")
+            {
+                visited.insert(n);
+                q.push_back(n);
+            }
+        }
+    }
+    let w = (max_p[0] - min_p[0] + 1) as u32;
+    let h = (max_p[1] - min_p[1] + 1) as u32;
+    let d = (max_p[2] - min_p[2] + 1) as u32;
+    let vol = (w * h * d) as usize;
+    let formed = (2..=12).contains(&w)
+        && (2..=12).contains(&h)
+        && (2..=12).contains(&d)
+        && visited.len() == vol;
+    let cap = if formed {
+        battery_multiblock_capacity(w, h, d)
+    } else {
+        (visited.len() as u64) * 25_000
+    };
+    Some((min_p, [w, h, d], formed, cap, visited.into_iter().collect()))
+}
+
+pub(crate) fn build_battery_snapshot(
+    host: &dyn Host,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+    pos: [i32; 3],
+    player_opt: Option<PlayerRef>,
+) -> Option<BatterySnapshot> {
+    let (min_p, dims, formed, capacity, _) = detect_battery_multiblock(host, level, pos)?;
+    let isl = SlotCoord::from_world_xz(pos[0], pos[2]);
+    let plan_opt = rt
+        .persisted
+        .battery_plans
+        .get(&min_p)
+        .or_else(|| rt.persisted.battery_plans.get(&pos));
+    if !formed || plan_opt.is_some_and(|p| p.plan_mode) {
+        let plan = plan_opt.cloned().unwrap_or_default();
+        let cells_have = player_opt
+            .map(|p| v5_systems::count_item_inv_and_silos(host, rt, p, isl, "baf2:battery_cell"))
+            .unwrap_or(0);
+        return Some(v5_systems::build_battery_plan_snapshot(
+            host, level, min_p, &plan, cells_have,
+        ));
+    }
+    let stored = slot_power_get(rt, isl).round() as u64;
+    let net = slot_power_net(rt, isl);
+    let made = net.max(0.0).round() as u32;
+    let used = (-net).max(0.0).round() as u32;
+    let state = if stored >= capacity {
+        "full"
+    } else if net >= 0.5 {
+        "charging"
+    } else if net <= -0.5 && stored > 0 {
+        "draining"
+    } else {
+        "steady"
+    };
+    Some(BatterySnapshot {
+        origin_pos: min_p,
+        dims,
+        formed: true,
+        capacity,
+        stored: stored.min(capacity),
+        made_per_s: made,
+        used_per_s: used,
+        net_per_s: net.round() as i32,
+        state: state.into(),
+        plan_mode: false,
+        plan_dims: dims,
+        guide_on: false,
+        preview_cap: capacity,
+        cells_need: 0,
+        cells_have: 0,
+        blocks_left: 0,
+        wrong_count: 0,
+    })
+}
+
+/// Scans N/E/S/W up to 3 blocks around a Particle Collider for aimed `baf2:laser` emitters.
+pub(crate) fn is_collider_actively_running(rt: &FactoryRuntime, pos: [i32; 3], ready_lasers: u8) -> bool {
+    if ready_lasers == 0 {
+        return false;
+    }
+    let Some(st) = rt.persisted.colliders.get(&pos) else {
+        return false;
+    };
+    let isl_slot = SlotCoord::from_world_xz(pos[0], pos[2]);
+    let draw = (ready_lasers as f64) * COLLIDER_LASER_DRAW * 0.5;
+    !st.hold
+        && st.star_alloy >= 16
+        && st.glow_dust >= 4
+        && st.nova_out < 16
+        && slot_power_get(rt, isl_slot) >= draw
+}
+
+/// Refunds any fuel currently sitting in a burner machine's Fuel slot so an installed Coupler's
+/// electrified GREEN/RED lightning slot is never obscured by leftover coal!
+pub(crate) fn clear_and_refund_fuel_slot(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    player: PlayerRef,
+    pos: [i32; 3],
+    block_id: &str,
+) {
+    let fuel_slot: Option<u32> = match block_id {
+        "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln" => Some(1),
+        "baf2:burner_drill" | "baf2:tree_cutter" => Some(0),
+        _ => None,
+    };
+    if let Some(si) = fuel_slot
+        && let Some((fid, fcnt)) = native_slots::read_slot(&*host, level, pos, si)
+    {
+        if fcnt > 0 {
+            give_item(host, player, &fid, fcnt);
+        }
+        let _ = native_slots::write_slot(host, level, pos, si, None);
+    }
+}
+
+/// Scans N/E/S/W up to 3 blocks around a Particle Collider for aimed `baf2:laser` emitters.
+/// Returns `(slot_states, laser_dists, ready_count)` where slot states are:
+/// `0 = empty`, `1 = ready (aimed, idle)`, `2 = aimed/firing`, `3 = blocked`, `4 = aimed wrong`.
+pub(crate) fn scan_collider_lasers(
+    host: &dyn Host,
+    level: LevelRef,
+    pos: [i32; 3],
+) -> ([u8; 4], [u8; 4], u8) {
+    // Cardinal order: 0=North(-Z, laser must face south), 1=East(+X, west), 2=South(+Z, north), 3=West(-X, east)
+    let dirs: [([i32; 3], &str); 4] = [
+        ([0, 0, -1], "south"),
+        ([1, 0, 0], "west"),
+        ([0, 0, 1], "north"),
+        ([-1, 0, 0], "east"),
+    ];
+    let mut slots = [0u8; 4];
+    let mut dists = [0u8; 4];
+    let mut ready = 0u8;
+    for (idx, &(delta, need_facing)) in dirs.iter().enumerate() {
+        let mut found = 0u8;
+        let mut fdist = 0u8;
+        for dist in 1i32..=3 {
+            let p = [pos[0] + delta[0] * dist, pos[1], pos[2] + delta[2] * dist];
+            if !border_guard::same_slot_xz(pos, p) {
+                break;
+            }
+            let bid = level
+                .block(host, p)
+                .map(|k| k.id(host))
+                .unwrap_or_else(|| "minecraft:air".into());
+            if bid == "baf2:laser" {
+                let facing = level
+                    .block_property(host, p, "facing")
+                    .unwrap_or_default();
+                found = if facing == need_facing { 2 } else { 4 };
+                fdist = dist as u8;
+                break;
+            } else if !matches!(
+                bid.as_str(),
+                "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            ) {
+                found = 3; // blocked
+                fdist = dist as u8;
+                break;
+            }
+        }
+        slots[idx] = found;
+        dists[idx] = fdist;
+        if found == 2 {
+            ready += 1;
+        }
+    }
+    (slots, dists, ready)
+}
+
+pub(crate) fn build_collider_snapshot(
+    host: &dyn Host,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+    pos: [i32; 3],
+) -> ColliderSnapshot {
+    let st = rt.persisted.colliders.get(&pos).cloned().unwrap_or_default();
+    let (mut slots, dists, ready) = scan_collider_lasers(host, level, pos);
+    let isl = SlotCoord::from_world_xz(pos[0], pos[2]);
+    let power_ok = slot_power_get(rt, isl) >= (ready as f64) * COLLIDER_LASER_DRAW * 0.5;
+    let has_inputs = st.star_alloy >= 16 && st.glow_dust >= 4;
+    let firing = if !st.hold && ready > 0 && power_ok && has_inputs && st.nova_out < 16 {
+        ready
+    } else {
+        for s in &mut slots {
+            if *s == 2 {
+                *s = 1; // ready (aimed & unobstructed) but not firing
+            }
+        }
+        0
+    };
+    let focus_per_s = COLLIDER_FOCUS_BY_LASERS[(firing as usize).min(4)];
+    let state = if st.hold {
+        "On Hold — paused for Core Charge".to_owned()
+    } else if ready == 0 {
+        "No Lasers (place 1-4 Lasers 1-3 blocks N/E/S/W)".to_owned()
+    } else if st.star_alloy < 16 {
+        format!("Waiting for {} Star Alloy", 16 - st.star_alloy)
+    } else if st.glow_dust < 4 {
+        format!("Waiting for {} Glow Dust", 4 - st.glow_dust)
+    } else if !power_ok {
+        format!("Waiting for ⚡ {} power/s", format_compact_rate((ready as u32) * 5_000))
+    } else if st.nova_out >= 16 {
+        "Output Full (16/16 Nova Matter)".to_owned()
+    } else {
+        let pct = ((st.focus as f64 / COLLIDER_NOVA_FOCUS as f64) * 100.0).min(100.0) as u32;
+        format!("Focusing Nova Matter ({pct}%)")
+    };
+    ColliderSnapshot {
+        pos,
+        focus: st.focus,
+        focus_need: COLLIDER_NOVA_FOCUS,
+        focus_per_s,
+        lasers_firing: firing,
+        laser_slots: slots,
+        laser_dists: dists,
+        lasers_ready: ready,
+        star_alloy: st.star_alloy,
+        glow_dust: st.glow_dust,
+        nova_out: st.nova_out,
+        hold: st.hold,
+        state,
+        power_draw: (firing as u32) * 5_000,
+    }
+}
+
+pub(crate) fn build_water_net_snapshot(rt: &FactoryRuntime, pos: [i32; 3]) -> WaterNetSnapshot {
+    let fi = rt.fluid_state.get(&pos).copied().unwrap_or_default();
+    let mut pipes = 0u32;
+    let mut makers = 0u32;
+    let mut users = 0u32;
+    if fi.network_id > 0 {
+        for (&p, info) in &rt.fluid_state {
+            if info.network_id == fi.network_id {
+                match rt.machines.get(&p).map(String::as_str) {
+                    Some("baf2:fluid_pipe") => pipes += 1,
+                    Some("baf2:condenser" | "baf2:water_pump" | "baf2:coolant_mixer") => {
+                        makers += 1
+                    }
+                    Some("baf2:centrifuge" | "baf2:synthesizer" | "baf2:reactor_port") => {
+                        users += 1
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let used = fi.used_per_sec;
+    let net = fi.supply_per_sec as i32 - used as i32;
+    let status = if fi.fluid_kind == 0 {
+        "Empty — connect a Condenser or Coolant Mixer"
+    } else if fi.fluid_kind == 2 {
+        "Cryo Coolant Network (2x Reactor Cooling, 0.001/W)"
+    } else {
+        "Water Network (0.005/W Reactor Cooling)"
+    };
+    WaterNetSnapshot {
+        pos,
+        fluid_kind: fi.fluid_kind,
+        stored: fi.stored,
+        cap: fi.cap,
+        made_per_s: fi.supply_per_sec,
+        used_per_s: used,
+        net_per_s: net,
+        makers: makers.max(if fi.supply_per_sec > 0 { 1 } else { 0 }),
+        users,
+        tanks: fi.tanks,
+        pipes,
+        status: status.into(),
+    }
+}
+
+pub(crate) fn terminal_category_for_item(item_id: &str) -> u8 {
+    if item_id.contains("uranium")
+        || item_id.contains("plutonium")
+        || item_id.contains("spent")
+        || item_id.contains("reactor")
+        || item_id.contains("graphite")
+        || item_id.contains("fuel_rod")
+        || item_id.contains("coolant")
+        || item_id.contains("nova")
+        || item_id.contains("glow_dust")
+    {
+        5
+    } else if item_id.contains("raw_") || item_id.contains("_grit") || item_id.contains("_dust") || item_id.contains("coal") {
+        1
+    } else if item_id.contains("ingot") || item_id.contains("_bar") || item_id.contains("star_alloy") || item_id.contains("glass") {
+        2
+    } else if item_id.contains("plate")
+        || item_id.contains("wire")
+        || item_id.contains("motor")
+        || item_id.contains("board")
+        || item_id.contains("hull")
+        || item_id.contains("coupler")
+        || item_id.contains("cell")
+        || item_id.contains("lens")
+        || item_id.contains("exchanger")
+    {
+        3
+    } else if item_id.contains("wheat") || item_id.contains("biomass") || item_id.contains("log") || item_id.contains("fertiliser") {
+        4
+    } else {
+        0
+    }
+}
+
+pub(crate) fn build_terminal_snapshot(
+    rt: &FactoryRuntime,
+    slot: SlotCoord,
+    is_pocket: bool,
+) -> TerminalSnapshot {
+    let mut totals: BTreeMap<String, u32> = BTreeMap::new();
+    let mut silo_count = 0u32;
+    for (&pos, id) in &rt.machines {
+        if !matches!(id.as_str(), "baf2:storage_silo" | "baf2:dense_silo") {
+            continue;
+        }
+        if !slot.contains_xz(pos) {
+            continue;
+        }
+        silo_count += 1;
+        if let Some(s) = rt.persisted.silos.get(&pos)
+            && !s.item.is_empty()
+            && s.count > 0
+        {
+            *totals.entry(s.item.clone()).or_default() += s.count;
+        }
+    }
+    let mut entries: Vec<TerminalEntry> = totals
+        .into_iter()
+        .map(|(item_id, count)| TerminalEntry {
+            label: short_name(&item_id),
+            category: terminal_category_for_item(&item_id),
+            item_id,
+            count,
+        })
+        .collect();
+    entries.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+    TerminalSnapshot {
+        is_pocket,
+        silo_count,
+        entries,
+    }
+}
+
+
+pub(crate) fn build_block_snapshot(
+    host: &dyn Host,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+    pos: [i32; 3],
+) -> Option<BlockSnapshot> {
+    let block_key = level.block(host, pos)?;
+    let block_id = block_key.id(host);
+    if matches!(
+        block_id.as_str(),
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    ) {
+        return None;
+    }
+    let category = classify_block(&block_id);
+    let facing = level
+        .block_property(host, pos, "facing")
+        .unwrap_or_else(|| "none".to_owned());
+    let electrified = rt.persisted.electrified.contains(&pos)
+        || rt.persisted.coupler_levels.get(&pos).copied().unwrap_or(0) > 0;
+    let coupler_level = rt
+        .persisted
+        .coupler_levels
+        .get(&pos)
+        .copied()
+        .unwrap_or(if rt.persisted.electrified.contains(&pos) { 1 } else { 0 });
+    let couplable = recipes::is_electrifiable_machine(&block_id) || machine_ops::coupler_level_at(rt, pos) > 0;
+    let water_connected = rt.watered.contains(&pos);
+    let slots = rt.persisted.machine_slots.get(&pos);
+    let silo = rt.persisted.silos.get(&pos);
+    let filter_item = rt.persisted.sorting_filters.get(&pos).cloned();
+    let assembler_target = rt
+        .persisted
+        .assembler_targets
+        .get(&pos)
+        .cloned()
+        .or_else(|| (block_id == "baf2:assembler").then(|| ASSEMBLER_TARGETS[0].to_owned()));
+    let splitter_mode = rt.persisted.splitter_modes.get(&pos).copied().unwrap_or(0);
+    let reactor_port_mode = rt
+        .persisted
+        .reactor_port_modes
+        .get(&pos)
+        .copied()
+        .unwrap_or_else(|| {
+            match level.block_property(host, pos, "mode").as_deref() {
+                Some("output") => 1,
+                Some("coolant") => 2,
+                Some("power") => 3,
+                _ => 0,
+            }
+        })
+        % 4;
+
+    // Live Reactor multiblock inspection when hovering ANY reactor part (frame, glass, port, uranium, graphite)
+    let mut reactor_valid = false;
+    let mut reactor_temp = slots.map(|s| s.reactor_temp).unwrap_or(25);
+    let mut reactor_mw = 0i32;
+    let mut reactor_coolant = slots.map(|s| s.reactor_coolant).unwrap_or(0);
+    let mut reactor_dims_label: Option<String> = None;
+    let isl_slot = SlotCoord::from_world_xz(pos[0], pos[2]);
+    let isl_power_cap = power_capacity_for_slot(rt, isl_slot);
+    let isl_power_full = slot_power_get(rt, isl_slot) >= isl_power_cap * 0.99;
+
+    if reactor::is_nuclear_block(&block_id)
+        && let Some(snap) = reactor::build_snapshot(
+            host,
+            level,
+            &rt.persisted.reactor_port_modes,
+            &rt.persisted.reactors,
+            pos,
+            |det| reactor_coolant_info(host, level, rt, det).0,
+            isl_power_full,
+        ) {
+            reactor_valid = snap.valid;
+            reactor_temp = snap.temp_c;
+            reactor_mw = snap.power_mw;
+            reactor_coolant = snap.coolant_pct;
+            reactor_dims_label = Some(format!(
+                "{}x{}x{} · {}U/{}G/{}H2O · {}% ({})",
+                snap.dims[0],
+                snap.dims[1],
+                snap.dims[2],
+                snap.uranium_blocks,
+                snap.graphite_blocks,
+                snap.water_blocks,
+                snap.heat_pct,
+                reactor_heat_label(snap.heat_pct)
+            ));
+        }
+
+    // Fluid network telemetry for WAILA & Machine Panels (`fluid_pipe`, `fluid_tank`, `condenser`, `water_pump`, `coolant_mixer`, `centrifuge`, `synthesizer`, `reactor_port`)
+    let (fluid_kind, fluid_stored, fluid_cap, fluid_rate) = if matches!(
+        block_id.as_str(),
+        "baf2:fluid_pipe"
+            | "baf2:fluid_tank"
+            | "baf2:condenser"
+            | "baf2:water_pump"
+            | "baf2:coolant_mixer"
+            | "baf2:centrifuge"
+            | "baf2:synthesizer"
+            | "baf2:reactor_port"
+    ) {
+        let fi = rt.fluid_state.get(&pos).copied().unwrap_or_default();
+        (fi.fluid_kind, fi.stored, fi.cap, fi.supply_per_sec)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    // Dual fluid bars for Coolant Mixer (`Water in` + `Cryo out`)
+    let mut water_in_stored = 0u32;
+    let mut water_in_cap = 0u32;
+    let mut cryo_out_stored = 0u32;
+    let mut cryo_out_cap = 0u32;
+    let mut water_rate_net = 0i32;
+    let mut cryo_rate_net = 0i32;
+    if block_id == "baf2:coolant_mixer" {
+        for d in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0], [0, -1, 0]] {
+            let np = [pos[0] + d[0], pos[1] + d[1], pos[2] + d[2]];
+            if let Some(nfi) = rt.fluid_state.get(&np) {
+                if nfi.fluid_kind == 1 && nfi.cap >= water_in_cap {
+                    water_in_stored = nfi.stored;
+                    water_in_cap = nfi.cap;
+                    water_rate_net = nfi.supply_per_sec as i32;
+                } else if nfi.fluid_kind == 2 && nfi.cap >= cryo_out_cap {
+                    cryo_out_stored = nfi.stored;
+                    cryo_out_cap = nfi.cap;
+                    cryo_rate_net = nfi.supply_per_sec as i32;
+                }
+            }
+        }
+        if cryo_out_cap == 0 && fluid_kind == 2 {
+            cryo_out_stored = fluid_stored;
+            cryo_out_cap = fluid_cap;
+            cryo_rate_net = fluid_rate as i32;
+        }
+    } else if matches!(block_id.as_str(), "baf2:centrifuge" | "baf2:synthesizer" | "baf2:condenser" | "baf2:water_pump") {
+        water_in_stored = fluid_stored;
+        water_in_cap = fluid_cap;
+        water_rate_net = fluid_rate as i32;
+    }
+
+    // Crop Harvester 3x3 field telemetry (directly behind its facing direction)
+    let mut field_planted = 0u32;
+    let mut field_ripe = 0u32;
+    if block_id == "baf2:crop_harvester" {
+        let back = facing_delta(opposite_facing(&facing));
+        let side = facing_delta(left_facing(&facing));
+        for dist in 1i32..=3 {
+            for off in -1i32..=1 {
+                let cp = [
+                    pos[0] + back[0] * dist + side[0] * off,
+                    pos[1],
+                    pos[2] + back[2] * dist + side[2] * off,
+                ];
+                if let Some(ck) = level.block(host, cp) {
+                    let cid = ck.id(host);
+                    if cid == "minecraft:wheat" || cid == "minecraft:carrots" || cid == "minecraft:potatoes" {
+                        field_planted += 1;
+                        if level.block_property(host, cp, "age").as_deref() == Some("7") {
+                            field_ripe += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Native BlockEntity slot telemetry (real persistent container slots for all 21 machines!)
+    let has_native_slots = native_slots::slot_layout(&block_id).is_some();
+    let (input_item, input_count) = if has_native_slots {
+        match native_slots::first_input_item(host, level, pos, &block_id) {
+            Some((id, cnt)) => (Some(id), cnt),
+            None => (None, 0),
+        }
+    } else {
+        (slots.and_then(|s| s.input_item.clone()), slots.map(|s| s.input_count).unwrap_or(0))
+    };
+    let (fuel_item, fuel_count) = if has_native_slots {
+        match native_slots::read_fuel_slot(host, level, pos, &block_id) {
+            Some((id, cnt)) => (Some(id), cnt),
+            None => (None, 0),
+        }
+    } else {
+        (slots.and_then(|s| s.fuel_item.clone()), slots.map(|s| s.fuel_count).unwrap_or(0))
+    };
+    let (output_item, output_count) = if has_native_slots {
+        match native_slots::peek_first_output(host, level, pos, &block_id) {
+            Some((id, cnt)) => (Some(id), cnt),
+            None => (None, 0),
+        }
+    } else {
+        (slots.and_then(|s| s.output_item.clone()), slots.map(|s| s.output_count).unwrap_or(0))
+    };
+
+    let power_rate: i32 = match block_id.as_str() {
+        "baf2:solar_panel" => machine_ops::solar_power_per_s(rt.live.night) as i32,
+        "baf2:generator" => {
+            if slots.is_some_and(|s| s.burn_ticks > 0) { 20 } else { 0 }
+        }
+        "baf2:volt_engine" => {
+            if slots.is_some_and(|s| s.burn_ticks > 0) { 100 } else { 0 }
+        }
+        "baf2:reactor_frame" | "baf2:reactor_glass" | "baf2:reactor_port" => reactor_mw,
+        "baf2:electric_drill" | "baf2:wire_mill" | "baf2:press" | "baf2:assembler" | "baf2:recycler" | "baf2:crop_harvester" => -8,
+        "baf2:deep_drill" | "baf2:shatter_mill" => -24,
+        "baf2:sky_tap" => -6,
+        "baf2:synthesizer" => -20,
+        "baf2:condenser" | "baf2:water_pump" => {
+            if rt.live.makers_busy.contains(&pos) {
+                -30 * recipes::coupler_divisor_and_power(coupler_level).0 as i32
+            } else {
+                0
+            }
+        }
+        "baf2:centrifuge" => -50,
+        "baf2:coolant_mixer" => -60 * recipes::coupler_divisor_and_power(coupler_level).0 as i32,
+        "baf2:crystal_vat" => -100,
+        "baf2:collider" => -5_000,
+        _ if (category == BlockCategory::Processor || category == BlockCategory::Assembler)
+            && electrified => {
+                -(recipes::coupler_divisor_and_power(coupler_level).1 as i32)
+            }
+        _ => 0,
+    };
+
+    let deposit_yield = if matches!(
+        block_id.as_str(),
+        "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill"
+    ) {
+        level
+            .block(host, [pos[0], pos[1] - 1, pos[2]])
+            .and_then(|k| recipes::deposit_to_raw_ore(&k.id(host)))
+            .map(short_name)
+    } else {
+        recipes::deposit_to_raw_ore(&block_id)
+            .map(short_name)
+            .or_else(|| match block_id.as_str() {
+                "baf2:dusk_moss_stone" => Some("Dusk Moss".into()),
+                "baf2:isotope_comet_block" => Some("Isotope Shard".into()),
+                "baf2:comet_ore" => Some("Comet Shard".into()),
+                "baf2:voltite_ore" => Some("Raw Voltite".into()),
+                "baf2:uranium_ore" => Some("Raw Uranium".into()),
+                _ => None,
+            })
+    };
+
+    let isl_tier = rt.slot_progress(isl_slot).core_tier.max(1);
+    let isl_diam = island_diameter_for_tier(isl_tier);
+
+    let hint = match block_id.as_str() {
+        "baf2:homestead_core" => {
+            format!(
+                "{} · {isl_diam}x{isl_diam} · {}",
+                horizon_baf2_proto::tier_display_name(isl_tier),
+                waila_description(&block_id)
+            )
+        }
+        "baf2:fluid_pipe" => {
+            if fluid_kind > 0 {
+                format!(
+                    "{} · {}/s · Stock {}/{}",
+                    fluid_kind_label(fluid_kind),
+                    format_compact_rate(fluid_rate),
+                    format_compact_rate(fluid_stored),
+                    format_compact_rate(fluid_cap)
+                )
+            } else {
+                waila_description(&block_id).into()
+            }
+        }
+        "baf2:fluid_tank" => {
+            if fluid_kind > 0 {
+                format!(
+                    "{} · {}/{} ({}/s)",
+                    fluid_kind_label(fluid_kind),
+                    format_compact_rate(fluid_stored),
+                    format_compact_rate(fluid_cap),
+                    format_compact_rate(fluid_rate)
+                )
+            } else {
+                waila_description(&block_id).into()
+            }
+        }
+        "baf2:reactor_port" => format!(
+            "Mode: {} · Wrench: Cycle Fuel/Water/Waste · Right-click: Reactor",
+            reactor_port_mode_label(reactor_port_mode)
+        ),
+        "baf2:reactor_frame" | "baf2:reactor_glass" | "baf2:reactor_blueprint" => {
+            if let Some(d) = reactor_dims_label {
+                format!("Reactor {d} · Right-click: Reactor UI")
+            } else {
+                waila_description(&block_id).into()
+            }
+        }
+        _ => waila_description(&block_id).into(),
+    };
+
+    let mob_cage_type = if block_id == "baf2:mob_farm" {
+        input_item
+            .as_deref()
+            .and_then(recipes::mob_name_for_cage_item)
+            .map(str::to_owned)
+            .or_else(|| rt.persisted.mob_farm_mobs.get(&pos).cloned())
+    } else {
+        rt.persisted.mob_farm_mobs.get(&pos).cloned()
+    };
+    let mob_void_mask = rt.persisted.mob_farm_void.get(&pos).copied().unwrap_or(0);
+    let synth_plant = rt.persisted.synth_plants.get(&pos).cloned();
+    let outputs_full = if has_native_slots {
+        native_slots::all_outputs_full(host, level, pos, &block_id)
+    } else {
+        slots.is_some_and(|s| s.output_count >= 64)
+    };
+    // What a Tree Cutter is waiting for on the block behind it, when it is not a tree.
+    let cutter_wait: Option<String> = if block_id == "baf2:tree_cutter" {
+        let back = facing_delta(opposite_facing(&facing));
+        let target = [pos[0] + back[0], pos[1], pos[2] + back[2]];
+        match trees::cutter_target(host, level, target) {
+            trees::CutterTarget::Tree(_) => None,
+            trees::CutterTarget::Growing(_) => Some(match rt.trees.sapling_ticks_left(target, rt.tick) {
+                Some(left) => format!("Sapling growing · {} s", left.div_ceil(20)),
+                None => "Sapling growing".to_owned(),
+            }),
+            trees::CutterTarget::Plantable => Some("Plant a Sapling behind it".to_owned()),
+            trees::CutterTarget::Nothing => Some("Needs a tree on dirt behind".to_owned()),
+        }
+    } else {
+        None
+    };
+    let stalled_reason = if matches!(block_id.as_str(), "baf2:centrifuge" | "baf2:synthesizer" | "baf2:coolant_mixer") && !water_connected {
+        Some("Needs Water pipe".into())
+    } else if rt.live.water_short.contains(&pos) {
+        Some("Not enough Water".into())
+    } else if rt.live.makers_unpowered.contains(&pos) {
+        Some("No Island Power".into())
+    } else if outputs_full {
+        Some("Output full".into())
+    } else if let Some(wait) = cutter_wait {
+        Some(wait)
+    } else if matches!(block_id.as_str(), "baf2:burner_drill" | "baf2:tree_cutter")
+        && electrified
+        && slot_power_get(rt, isl_slot) < 1.0
+    {
+        Some("No Island Power".into())
+    } else if matches!(block_id.as_str(), "baf2:burner_drill" | "baf2:tree_cutter")
+        && !electrified
+        && fuel_count == 0
+        && slots.is_none_or(|s| s.burn_ticks == 0)
+    {
+        Some("Needs fuel: Coal or Logs".into())
+    } else if matches!(block_id.as_str(), "baf2:generator" | "baf2:volt_engine")
+        && fuel_count == 0
+        && slots.is_none_or(|s| s.burn_ticks == 0)
+    {
+        Some(if block_id == "baf2:volt_engine" { "Needs Voltite Cell".into() } else { "Needs Coal or Charcoal".into() })
+    } else if matches!(block_id.as_str(), "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln")
+        && electrified
+        && slot_power_get(rt, isl_slot) < 1.0
+    {
+        Some("No Island Power".into())
+    } else if matches!(block_id.as_str(), "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln")
+        && !electrified
+        && fuel_count == 0
+        && slots.is_none_or(|s| s.burn_ticks == 0)
+        && input_count > 0
+    {
+        Some(if block_id == "baf2:alloy_kiln" { "Needs Coal or Charcoal".into() } else { "Needs fuel: Coal or Logs".into() })
+    } else if let Some(why) = input_item.as_deref().and_then(|item| {
+        machine_ops::idle_reason(rt, pos, &block_id, (item, input_count), slot_power_get(rt, isl_slot), |out, count| {
+            native_slots::outputs_can_accept(host, level, pos, &block_id, out, count)
+        })
+    }) {
+        Some(why)
+    } else if block_id == "baf2:mob_farm" && mob_cage_type.is_none() {
+        Some("Insert a Caged creature".into())
+    } else if matches!(block_id.as_str(), "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill")
+        && level
+            .block(host, [pos[0], pos[1] - 1, pos[2]])
+            .and_then(|k| recipes::deposit_to_raw_ore(&k.id(host)))
+            .is_none()
+    {
+        Some("Place on an Ore Deposit".into())
+    } else {
+        None
+    };
+    let sc = silo_cap_for_id(&block_id);
+
+    let mut slot_occupied_mask = 0u16;
+    if let Some(menu_id) = machine_menu_for_block(&block_id) {
+        let n_slots = horizon_baf2_proto::slot_coords_for_menu(menu_id).len().min(16);
+        for si in 0..n_slots {
+            if native_slots::read_slot(host, level, pos, si as u32).is_some() {
+                slot_occupied_mask |= 1u16 << si;
+            }
+        }
+    }
+
+    Some(BlockSnapshot {
+        pos,
+        display_name: short_name(&block_id),
+        block_id,
+        category,
+        facing,
+        electrified,
+        water_connected,
+        progress: slots.map(|s| s.progress).unwrap_or(0),
+        max_progress: slots.map(|s| s.max_progress.max(1)).unwrap_or(40),
+        burn_ticks: slots.map(|s| s.burn_ticks).unwrap_or(0),
+        power_rate,
+        input_item,
+        input_count,
+        fuel_item,
+        fuel_count,
+        output_item,
+        output_count,
+        silo_item: silo.filter(|s| !s.item.is_empty()).map(|s| s.item.clone()),
+        silo_count: silo.map(|s| s.count).unwrap_or(0),
+        silo_cap: sc,
+        silo_locked: silo.is_some_and(|s| s.locked),
+        filter_item,
+        assembler_target,
+        splitter_mode,
+        reactor_port_mode,
+        reactor_temp,
+        reactor_valid,
+        reactor_mw,
+        reactor_coolant,
+        deposit_yield,
+        hint,
+        fluid_kind,
+        fluid_stored,
+        fluid_cap,
+        fluid_rate,
+        coupler_level,
+        couplable,
+        mob_cage_type,
+        mob_void_mask,
+        synth_plant,
+        stalled_reason,
+        field_planted,
+        field_ripe,
+        water_in_stored,
+        water_in_cap,
+        cryo_out_stored,
+        cryo_out_cap,
+        water_rate_net,
+        cryo_rate_net,
+        slot_occupied_mask,
+    })
+}
+
+pub(crate) fn build_hud_sync(
+    host: &dyn Host,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+    uuid: u128,
+) -> HudSync {
+    let player_opt = host.player(uuid);
+    let dim_id = player_opt
+        .map(|p| player_dim_id(host, p))
+        .unwrap_or_else(|| DIM_ISLANDS.to_owned());
+    let home_slot = rt.slot_for_player(uuid);
+    let prog = rt.player_progress(uuid);
+    let active_island: u8 = 0;
+    let is_sandbox_island = false;
+    let tier = prog.core_tier.clamp(1, MAX_CORE_TIER);
+    let effective_tier = tier;
+    let cur_spec = current_tier_spec(tier);
+    let next_spec = next_tier_spec(tier);
+    let core_reqs = next_spec
+        .map(|ns| {
+            ns.requirements
+                .iter()
+                .map(|&(id, req)| CoreReqProgress {
+                    item_id: id.to_owned(),
+                    label: short_name(id),
+                    delivered: prog.core_delivered.get(id).copied().unwrap_or(0),
+                    required: req,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let forge_order = forge::current_order(&prog).title();
+    let (forge_parts_in, forge_parts) = forge::parts_in(&prog);
+    let (machine_count, belt_count) = count_machines_and_belts_for_slot(rt, home_slot);
+    let islands: Vec<IslandSummary> = vec![IslandSummary {
+        index: 0,
+        name: format!("Mon Île ({},{})", home_slot.x, home_slot.z),
+        core_tier: tier,
+        machines: machine_count,
+        belts: belt_count,
+        active: true,
+        is_sandbox: false,
+    }];
+
+    // Build chronological Main + Side Quests status (isolated per island_id)
+    let mut quests: Vec<QuestProgress> = Vec::with_capacity(MAIN_QUESTS.len() + SIDE_QUESTS.len());
+    let mut main_quests_done = 0u32;
+    let mut side_quests_done = 0u32;
+    let mut next_main_focus: Option<String> = None;
+
+    for def in MAIN_QUESTS.iter().chain(SIDE_QUESTS.iter()) {
+        let completed = prog.quest_completed.contains(def.id);
+        let cur = if completed {
+            def.target
+        } else {
+            prog.quest_counts.get(def.id).copied().unwrap_or(0).min(def.target)
+        };
+        if completed {
+            if def.is_side {
+                side_quests_done += 1;
+            } else {
+                main_quests_done += 1;
+            }
+        } else if !def.is_side && next_main_focus.is_none() {
+            next_main_focus = Some(format!(
+                "Q: {} ({}/{})",
+                def.title, cur, def.target
+            ));
+        }
+        let (title_fr, objective_fr) = crate::recipes::quest_fr(def.id)
+            .map(|(t, o)| (t.to_owned(), o.to_owned()))
+            .unwrap_or_default();
+        quests.push(QuestProgress {
+            id: def.id.to_owned(),
+            is_side: def.is_side,
+            phase: def.phase,
+            title: def.title.to_owned(),
+            objective: def.objective.to_owned(),
+            title_fr,
+            objective_fr,
+            current: cur,
+            target: def.target,
+            completed,
+            reward_label: format!("+{}x {}", def.reward_count, short_name(def.reward_item)),
+        });
+    }
+
+    let active_quest = if let Some(q) = next_main_focus {
+        q
+    } else if let Some(ns) = next_spec {
+        format!("Core T{} ready to upgrade!", ns.tier)
+    } else {
+        format!("The Endless Forge: {forge_order} ({forge_parts_in}/{forge_parts})")
+    };
+
+    let player_level = player_opt
+        .and_then(|p| EntityRef::from(p).level(host))
+        .unwrap_or(level);
+
+    let waila = rt
+        .hover_pos
+        .get(&uuid)
+        .and_then(|opt| *opt)
+        .and_then(|pos| build_block_snapshot(host, player_level, rt, pos))
+        .map(|mut snap| {
+            // In the Wild a block that gives something says what it still holds for this player,
+            // instead of what a drill would do with it on an island.
+            if is_wilds_dimension(&level_dim_id(host, player_level))
+                && let Some(charges) = wilds_harvest::charges_of(&snap.block_id)
+            {
+                // `progress` out of `max_progress` is what the client reads to tell an emptied
+                // block from one it only shows wrongly.
+                let left = rt.wilds_harvest.left(uuid, snap.pos, charges);
+                snap.deposit_yield = None;
+                snap.progress = u32::from(left);
+                snap.max_progress = u32::from(charges);
+                snap.stalled_reason = Some(wilds_harvest::look_line(left, charges));
+                // An ore the tool in hand cannot harvest says which tool it asks for.
+                let held = player_opt.and_then(|p| held_main_hand(host, p)).map(|(id, _)| id).unwrap_or_default();
+                if left > 0
+                    && let Some(need) = wilds_harvest::tool_missing(&snap.block_id, &held)
+                {
+                    snap.stalled_reason = Some(format!("Demande : {}", need.label()));
+                }
+            }
+            // A chest says what opens it, and whether this player has emptied it this cycle.
+            if is_wilds_dimension(&level_dim_id(host, player_level))
+                && let Some(rank) = horizon_baf2_proto::wilds_chest_rank(&snap.block_id)
+            {
+                let seed = rt.wilds_seed();
+                let state = rt.wilds_chests.state(uuid, snap.pos);
+                let biome = wilds_world::wilds_biome_at(snap.pos[0], snap.pos[2], seed);
+                let emptied = state.is_some_and(|st| {
+                    st.emptied(wilds_places::chest_lines(seed, snap.pos, uuid, rank, biome, st.streak).len())
+                });
+                snap.display_name = wilds_expedition::chest_name(rank).to_owned();
+                snap.progress = u32::from(!emptied);
+                snap.max_progress = 1;
+                snap.stalled_reason = Some(wilds_expedition::chest_look_line(rank, state.is_some(), emptied));
+            }
+            if is_wilds_dimension(&level_dim_id(host, player_level)) && snap.block_id == horizon_baf2_proto::WILDS_TABLET_BLOCK {
+                snap.display_name = "Tablette".to_owned();
+                snap.stalled_reason = Some("Clic droit : lire".to_owned());
+            }
+            snap
+        });
+
+    let modal_sess = rt.open_modals.get(&uuid);
+    let open_modal = modal_sess.map(|s| s.kind).unwrap_or(ModalKind::None);
+    let open_modal_seq = modal_sess.map(|s| s.seq).unwrap_or(0);
+    let open_bench_id = modal_sess.map(|s| s.bench_id.clone()).unwrap_or_default();
+
+    let open_pos = modal_sess
+        .map(|s| s.pos)
+        .or_else(|| rt.open_machine_pos.get(&uuid).copied());
+
+    let open_block = open_pos.and_then(|p| build_block_snapshot(host, player_level, rt, p));
+
+    let active_power_cap = power_capacity_for_slot(rt, home_slot);
+    let active_power_full = slot_power_get(rt, home_slot) >= active_power_cap * 0.99;
+
+    let open_reactor = modal_sess
+        .filter(|s| s.kind == ModalKind::Reactor)
+        .map(|sess| {
+            let det_snap = reactor::build_snapshot(
+                host,
+                level,
+                &rt.persisted.reactor_port_modes,
+                &rt.persisted.reactors,
+                sess.pos,
+                |det| reactor_coolant_info(host, level, rt, det).0,
+                active_power_full,
+            );
+            let anchor = det_snap.as_ref().map(|s| s.min_pos).unwrap_or(sess.pos);
+            let plan_opt = rt
+                .persisted
+                .reactor_plans
+                .get(&anchor)
+                .or_else(|| rt.persisted.reactor_plans.get(&sess.pos));
+            if let Some(snap) = det_snap
+                && snap.valid
+                && !plan_opt.is_some_and(|p| p.plan_mode)
+            {
+                snap
+            } else {
+                let plan = plan_opt.cloned().unwrap_or_default();
+                let isl_slot = SlotCoord::from_world_xz(anchor[0], anchor[2]);
+                let frame_have = player_opt
+                    .map(|p| v5_systems::count_item_inv_and_silos(host, rt, p, isl_slot, "baf2:reactor_frame"))
+                    .unwrap_or(0);
+                let glass_have = player_opt
+                    .map(|p| v5_systems::count_item_inv_and_silos(host, rt, p, isl_slot, "baf2:reactor_glass"))
+                    .unwrap_or(0);
+                reactor::build_plan_snapshot(
+                    host, level, anchor, &plan, frame_have, glass_have,
+                )
+            }
+        });
+
+    let reactor_tutorial = if rt.persisted.tutorial_dismissed.contains(&uuid) || dim_id != DIM_ISLANDS {
+        None
+    } else {
+        rt.reactor_tutorial_anchor.get(&uuid).and_then(|&anchor_pos| {
+            let reader = reactor::WorldBlockReader {
+                host,
+                level,
+                port_modes: &rt.persisted.reactor_port_modes,
+            };
+            let det = reactor::detect_multiblock(&reader, anchor_pos)?;
+            let running = rt
+                .persisted
+                .reactors
+                .get(&det.min_pos)
+                .is_some_and(|s| s.running && det.valid);
+            let hud = reactor::build_tutorial_hud(&det, running);
+            hud.active.then_some(hud)
+        })
+    };
+
+    let mut inventory_counts: BTreeMap<String, u32> = BTreeMap::new();
+    if let Some(player) = player_opt
+        && let Some(slots) = player.inventory_slots(host)
+    {
+        for (_, stack) in slots {
+            let id = stack.item().id(host);
+            *inventory_counts.entry(id).or_default() += stack.count();
+        }
+    }
+
+    let island_size = island_diameter_for_tier(tier);
+    let next_island_size = next_spec
+        .map(|ns| island_diameter_for_tier(ns.tier))
+        .unwrap_or(island_size);
+    let next_tier_rewards: Vec<String> = next_spec
+        .map(|ns| {
+            ns.reward_items
+                .iter()
+                .map(|&(id, qty)| format!("{qty}x {}", short_name(id)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let next_tier_reward_items: Vec<(String, u32)> = next_spec
+        .map(|ns| {
+            ns.reward_items
+                .iter()
+                .map(|&(id, qty)| (id.to_owned(), qty))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let status_toast = rt
+        .toast
+        .get(&uuid)
+        .filter(|(_, exp)| *exp > rt.tick)
+        .map(|(msg, _)| msg.clone());
+
+    let open_battery = modal_sess
+        .filter(|s| s.kind == ModalKind::Battery)
+        .and_then(|sess| build_battery_snapshot(host, level, rt, sess.pos, player_opt));
+
+    let open_collider = modal_sess
+        .filter(|s| s.kind == ModalKind::Collider)
+        .map(|sess| build_collider_snapshot(host, level, rt, sess.pos));
+
+    let open_water = modal_sess
+        .filter(|s| matches!(s.kind, ModalKind::WaterNetwork | ModalKind::Condenser))
+        .map(|sess| build_water_net_snapshot(rt, sess.pos));
+
+    let open_terminal = modal_sess
+        .filter(|s| s.kind == ModalKind::WirelessTerminal)
+        .map(|sess| {
+            build_terminal_snapshot(rt, home_slot, sess.block_id == "baf2:pocket_terminal")
+        });
+
+    let island_power_detail = if open_modal == ModalKind::IslandPower {
+        Some(v5_systems::build_island_power_snapshot(
+            host,
+            level,
+            rt,
+            home_slot,
+        ))
+    } else {
+        None
+    };
+
+    let water_detail = modal_sess
+        .filter(|s| s.kind == ModalKind::WaterNetwork)
+        .map(|sess| v5_systems::build_water_detail_snapshot(rt, sess.pos, sess.cryo_mode));
+
+    let player_pos = player_opt
+        .and_then(|p| EntityRef::from(p).position(host))
+        .unwrap_or_else(|| home_slot.spawn_pos());
+    let (
+        active_main_card,
+        active_side_card,
+        quest_highlight_items,
+        quest_waypoint,
+        forge_order_num,
+        forge_is_matter,
+        forge_reward_hint,
+        forge_chips,
+    ) = v5_systems::build_quest_hud_and_waypoint(
+        host,
+        level,
+        rt,
+        home_slot,
+        tier,
+        is_sandbox_island,
+        &inventory_counts,
+        player_pos,
+    );
+    // The hotbar slot that holds what the step needs in hand, for the marker on the hotbar.
+    let mut active_main_card = active_main_card;
+    if let Some(card) = active_main_card.as_mut()
+        && matches!(
+            card.step.verb,
+            horizon_baf2_proto::StepVerb::Place
+                | horizon_baf2_proto::StepVerb::UseOn
+                | horizon_baf2_proto::StepVerb::Deliver
+                | horizon_baf2_proto::StepVerb::Load
+        )
+        && !card.step.item.is_empty()
+        && let Some(slots) = player_opt.and_then(|p| p.inventory_slots(host))
+    {
+        let holds = |slot: u32| {
+            slots
+                .iter()
+                .any(|(at, stack)| *at == slot && stack.item().id(host) == card.step.item)
+        };
+        // Already in hand: nothing to point at.
+        let in_hand = player_opt
+            .and_then(|p| p.selected_slot(host))
+            .is_some_and(|selected| holds(selected as u32));
+        card.hotbar_slot = if in_hand { None } else { (0..9u32).find(|slot| holds(*slot)).map(|slot| slot as u8) };
+    }
+    let quest_banner = rt
+        .quest_banners
+        .get(&uuid)
+        .filter(|(_, until)| *until > rt.tick)
+        .map(|(banner, _)| banner.clone());
+    // The banner says a quest is complete: the status line that says it too stays out.
+    let status_toast = status_toast.filter(|text| quest_banner.is_none() || !is_quest_complete_toast(text));
+    let quest_guide_enabled = !rt.persisted.quest_guide_disabled.contains(&uuid);
+    let world_overlay = if dim_id == DIM_ISLANDS {
+        v5_systems::build_world_overlay(host, level, rt, uuid, home_slot, quest_waypoint)
+    } else {
+        v5_systems::build_dimension_world_overlay(rt, uuid, &dim_id)
+    };
+
+    let core_charge = next_spec.and_then(|ns| {
+        if ns.charge_seconds == 0 {
+            return None;
+        }
+        let p_cur = slot_power_net(rt, home_slot).max(0.0) as u32;
+        Some(CoreChargeSnapshot {
+            active: prog.core_charge_active,
+            done: prog.core_charge_elapsed >= ns.charge_seconds,
+            elapsed_s: prog.core_charge_elapsed.min(ns.charge_seconds),
+            required_s: ns.charge_seconds,
+            power_cur: p_cur,
+            power_req: ns.charge_power_per_s,
+            items: ns
+                .charge_items
+                .iter()
+                .map(|ci| {
+                    let silo_stock = count_silo_item_for_slot(rt, home_slot, ci.item_id);
+                    let belted_stock = rt
+                        .player_home_island
+                        .get(&uuid)
+                        .and_then(|isl_id| {
+                            rt.core_charge_belted
+                                .get(&(isl_id.clone(), ci.item_id.to_owned()))
+                                .copied()
+                        })
+                        .unwrap_or(0);
+                    CoreChargeItem {
+                        item_id: ci.item_id.to_owned(),
+                        label: short_name(ci.item_id),
+                        cur_per_min: if prog.core_charge_active && (silo_stock + belted_stock) > 0 {
+                            ci.per_min
+                        } else {
+                            0
+                        },
+                        req_per_min: ci.per_min,
+                    }
+                })
+                .collect(),
+        })
+    });
+
+    let storage_count = count_storage_for_slot(rt, home_slot);
+    let storage_cap = tier_storage_cap(tier);
+    let forge_rank = forge::rank(&prog);
+    let barrier_max = barrier_max_for_tier_and_rank(tier, forge_rank);
+    let barrier_cur = rt
+        .player_barrier_cur
+        .get(&uuid)
+        .map(|&v| v.round().clamp(0.0, barrier_max as f32) as u32)
+        .unwrap_or(barrier_max);
+
+    let current_map = if dim_id == DIM_HUB {
+        "hub"
+    } else if dim_id == DIM_WILDS_TRANSIT {
+        "transit"
+    } else if dim_id == horizon_baf2_proto::DIM_ADMIN_LAB {
+        "admin_lab"
+    } else if is_wilds_dimension(&dim_id) {
+        "wilds"
+    } else {
+        "islands"
+    }
+    .to_owned();
+
+    let now_unix = world_db::unix_now();
+    let wilds_hud = if is_wilds_dimension(&dim_id) {
+        let bpos = [
+            player_pos[0].floor() as i32,
+            player_pos[1].floor() as i32,
+            player_pos[2].floor() as i32,
+        ];
+        rt.wilds.as_ref().map(|w| {
+            let mut snap = w.build_hud_snapshot(uuid, bpos, now_unix);
+            snap.streak = rt.wilds_expedition.streak(uuid);
+            // A place a player is close to is named, with the way to it: the Wild is found by
+            // walking it, not by reading a map.
+            let plan = wilds_plan::Plan::get(w.active_seed);
+            if let Some((site, distance)) = plan.nearest(bpos[0], bpos[2], |_| true)
+                && distance <= wilds_places::PLACE_HINT_RADIUS
+            {
+                let yaw = player_opt.and_then(|p| EntityRef::from(p).rotation(host)).map_or(0.0, |r| r[0]);
+                snap.monument_hint = wilds_expedition::place_hint(
+                    site.kind.short(),
+                    f64::from(site.x) + 0.5 - player_pos[0],
+                    f64::from(site.z) + 0.5 - player_pos[2],
+                    yaw,
+                );
+            }
+            snap
+        })
+    } else {
+        None
+    };
+
+    let wilds_transit = if dim_id == DIM_WILDS_TRANSIT {
+        rt.wilds
+            .as_ref()
+            .and_then(|w| w.build_transit_snapshot(uuid, rt.tick))
+    } else {
+        None
+    };
+
+    let channel_bar = rt.extraction_channels.get(&uuid).map(|ch| {
+        let elapsed = rt.tick.saturating_sub(ch.started_tick);
+        let progress = (elapsed as f32 / ch.duration_ticks.max(1) as f32).clamp(0.0, 1.0);
+        let remaining_tenths =
+            (ch.duration_ticks.saturating_sub(elapsed).saturating_add(1) / 2).min(255) as u8;
+        ChannelBarSnapshot {
+            label: ch.label.clone(),
+            progress,
+            remaining_tenths,
+        }
+    });
+
+    HudSync {
+        core_tier: tier,
+        effective_tier,
+        is_sandbox_island,
+        core_tier_name: cur_spec.name.to_owned(),
+        core_reqs,
+        starwright_stage: prog.starwright_stage.max(1),
+        core_mission: mission_the_core_waits_for(&prog).map_or("", |mission| mission.title).to_owned(),
+        core_mission_fr: mission_the_core_waits_for(&prog)
+            .and_then(|mission| crate::recipes::quest_fr(mission.id).map(|(t, _)| t))
+            .unwrap_or("")
+            .to_owned(),
+        starwright_order: forge_order,
+        starwright_done: forge_parts_in,
+        starwright_needed: forge_parts,
+        island_power: slot_power_get(rt, home_slot),
+        island_power_cap: active_power_cap,
+        island_power_net: slot_power_net(rt, home_slot),
+        active_island,
+        island_count: islands.len() as u8,
+        islands,
+        machine_count,
+        machine_cap: cur_spec.max_machines as u32,
+        belt_count,
+        belt_cap: cur_spec.max_belts as u32,
+        sky_charges: rt.sky_charges.get(&uuid).copied().unwrap_or(20),
+        sky_max: 20,
+        active_quest,
+        quests,
+        main_quests_done,
+        main_quests_total: MAIN_QUESTS.len() as u32,
+        side_quests_done,
+        side_quests_total: SIDE_QUESTS.len() as u32,
+        waila,
+        open_block,
+        status_toast,
+        inventory_counts,
+        island_size,
+        next_island_size,
+        next_tier_rewards,
+        next_tier_reward_items,
+        open_reactor,
+        reactor_tutorial,
+        storage_count,
+        storage_cap,
+        core_charge,
+        open_battery,
+        open_collider,
+        open_water,
+        open_terminal,
+        barrier_cur,
+        barrier_max,
+        gear_perk_text: tier_gear_perk(tier).to_owned(),
+        forge_rank,
+        open_modal,
+        open_modal_seq,
+        open_bench_id,
+        island_power_detail,
+        water_detail,
+        active_main_card,
+        active_side_card,
+        quest_banner,
+        quest_highlight_items,
+        quest_guide_enabled,
+        world_overlay,
+        forge_order_num,
+        forge_is_matter,
+        forge_reward_hint,
+        forge_chips,
+        current_map,
+        wilds_hud,
+        wilds_transit,
+        channel_bar,
+        dynamic_view_distance: dynamic_view_distance_for_dimension(&dim_id).clamp(2, 32) as u8,
+        skyfall_reveal_seq: rt
+            .player_skyfall_reveal
+            .get(&uuid)
+            .map(|&(seq, _)| seq)
+            .unwrap_or(0),
+        skyfall_surface_y: rt
+            .player_skyfall_reveal
+            .get(&uuid)
+            .map(|&(_, sy)| sy)
+            .unwrap_or(68.0),
+        pvp_combat_secs: rt.pvp_combat_remaining_secs(uuid),
+        achievement_toast: rt
+            .player_achievement_toast
+            .get(&uuid)
+            .filter(|(_, exp)| rt.tick < *exp)
+            .map(|(t, _)| t.clone()),
+        unlocked_achievements: rt
+            .player_achievements
+            .get(&uuid)
+            .map(|set| {
+                let mut v: Vec<String> = set.iter().cloned().collect();
+                v.sort();
+                v
+            })
+            .unwrap_or_default(),
+        patch_notes: if open_modal == ModalKind::PatchNotes { patch_note_entries() } else { Vec::new() },
+        staff: admin_handlers::build_staff_hud_for_player(host, rt, uuid),
+        alert_banner: shared_staff().effective_alert_banner_for(uuid, world_db::unix_now()),
+        edit_permission: Some(build_edit_permission_hint(host, rt, uuid, &dim_id, player_pos)),
+        is_guest: shared_staff().is_guest(uuid),
+    }
+}
+
+/// Builds the authoritative client-side `EditPermissionHint` for `HudSync` so `baf2-ui` prevents
+/// ghost block placement/breaking and hotbar flicker in protected anti-grief zones.
+pub(crate) fn build_edit_permission_hint(
+    host: &dyn Host,
+    rt: &FactoryRuntime,
+    uuid: u128,
+    dim_id: &str,
+    player_pos: [f64; 3],
+) -> horizon_baf2_proto::EditPermissionHint {
+    use horizon_baf2_proto::{
+        DIM_ADMIN_LAB, EditPermissionHint, ISLAND_BUILD_MAX_Y, ISLAND_BUILD_MIN_Y,
+        ISLAND_SURFACE_Y,
+    };
+    let staff = shared_staff();
+    let host_perm = host
+        .player(uuid)
+        .and_then(|p| p.permission_level(host))
+        .unwrap_or(0);
+    let role = staff.effective_role(uuid, host_perm);
+    let has_override = role.is_admin() && staff.has_active_edit_override(uuid, world_db::unix_now());
+
+    if let Some(reason) = staff.is_player_frozen(uuid) {
+        return EditPermissionHint::ReadOnly {
+            reason: format!("Gelé par le Staff : {reason}"),
+        };
+    }
+    if dim_id == DIM_ADMIN_LAB {
+        return EditPermissionHint::Unrestricted;
+    }
+    if staff.is_in_staff_mode(uuid) && !has_override {
+        return EditPermissionHint::ReadOnly {
+            reason: "Mode /staff actif : édition survie bloquée.".to_owned(),
+        };
+    }
+    if dim_id == DIM_HUB {
+        return EditPermissionHint::ReadOnly {
+            reason: "Hub communautaire protégé (anti-grief)".to_owned(),
+        };
+    }
+    if dim_id == DIM_WILDS_TRANSIT {
+        return EditPermissionHint::ReadOnly {
+            reason: "Zone de transit protégée".to_owned(),
+        };
+    }
+    if is_wilds_dimension(dim_id) {
+        return EditPermissionHint::ReadOnly {
+            reason: multiplayer::WILDS_NO_EDIT_REASON.to_owned(),
+        };
+    }
+    if dim_id == DIM_ISLANDS {
+        if has_override {
+            return EditPermissionHint::Unrestricted;
+        }
+        let Some(db) = shared_world_db() else {
+            return EditPermissionHint::ReadOnly {
+                reason: "Base de données monde indisponible.".to_owned(),
+            };
+        };
+        let bpos = [
+            player_pos[0].floor() as i32,
+            ISLAND_SURFACE_Y,
+            player_pos[2].floor() as i32,
+        ];
+        if let Some((isl_id, slot)) = rt.slots.island_at_world_pos(bpos) {
+            if staff.is_island_quarantined(isl_id).is_some() {
+                return EditPermissionHint::ReadOnly {
+                    reason: "Île en quarantaine administrative (lecture seule).".to_owned(),
+                };
+            }
+            let uuid_str = format_uuid_dashed(uuid);
+            match multiplayer::can_player_edit_in_dimension(db, &rt.slots, dim_id, &uuid_str, bpos) {
+                Ok(()) => {
+                    let (min_x, max_x, min_z, max_z) = slot.bounds_xz();
+                    return EditPermissionHint::EditableBox {
+                        min_x,
+                        max_x,
+                        min_y: ISLAND_BUILD_MIN_Y,
+                        max_y: ISLAND_BUILD_MAX_Y,
+                        min_z,
+                        max_z,
+                    };
+                }
+                Err(reason) => {
+                    return EditPermissionHint::ReadOnly {
+                        reason: reason.to_owned(),
+                    };
+                }
+            }
+        }
+        return EditPermissionHint::ReadOnly {
+            reason: "Zone de vide hors île attribuée".to_owned(),
+        };
+    }
+    EditPermissionHint::ReadOnly {
+        reason: "Dimension protégée".to_owned(),
+    }
+}
+
+/// Enforces `feed=always` (zero hunger dependency, full sprint & natural regen always available).
+pub(crate) fn maintain_full_food(host: &mut dyn ServerHost, player: PlayerRef) {
+    let needs_refill = player
+        .food(&*host)
+        .is_none_or(|f| f.level < 20 || f.saturation < 19.5 || f.exhaustion > 0.1);
+    if needs_refill {
+        let _ = player.set_food_level(host, 20);
+        let _ = player.set_saturation(host, 20.0);
+        let _ = player.set_exhaustion(host, 0.0);
+    }
+}
+
+pub(crate) fn broadcast_server_chat(host: &mut dyn ServerHost, message: Text) {
+    let players = host.players().server_players();
+    for p in players {
+        let _ = p.tell(host, message.clone());
+    }
+}
+
+/// Gives a joining player the chat colours they picked, before anything shows their name.
+pub(crate) fn load_chat_look(host: &mut dyn ServerHost, player: PlayerRef) {
+    let Some(name) = player.name(&*host) else {
+        return;
+    };
+    let (name_color, text_color) = shared_world_db()
+        .and_then(|db| db.load_chat_colors(&format_uuid_dashed(player.uuid())).ok())
+        .unwrap_or_default();
+    let look = chat_text::ChatLook {
+        name: chat_text::ChatColor::parse(&name_color),
+        text: chat_text::ChatColor::parse(&text_color).and_then(chat_text::ChatColor::solid),
+    };
+    chat_text::set_look(&name, look);
+    let _ = player.set_list_name(host, chat_text::tab_list_name(&name));
+}
+
+/// `/couleur`: the palette on its own, or a colour for the name (`pseudo`) or the messages (`texte`).
+pub(crate) fn run_color_command(host: &mut dyn ServerHost, player: PlayerRef, literals: &[String], value: &str) {
+    let Some(name) = player.name(&*host) else {
+        return;
+    };
+    let target = literals.get(1).map(String::as_str).unwrap_or("");
+    let mut look = chat_text::look_of(&name);
+    let refusal = match (target, value.trim()) {
+        ("reset", _) => {
+            look = chat_text::ChatLook::default();
+            None
+        }
+        ("pseudo" | "texte", "") | ("", _) => {
+            for line in chat_text::palette(&name) {
+                let _ = player.tell(host, line);
+            }
+            return;
+        }
+        ("pseudo", "reset") => {
+            look.name = None;
+            None
+        }
+        ("texte", "reset") => {
+            look.text = None;
+            None
+        }
+        (target, raw) => match (target, chat_text::ChatColor::parse(raw)) {
+            ("pseudo", Some(color)) => {
+                look.name = Some(color);
+                None
+            }
+            (_, Some(chat_text::ChatColor::Solid(rgb))) => {
+                look.text = Some(rgb);
+                None
+            }
+            (_, Some(chat_text::ChatColor::Gradient(_))) => {
+                Some("Les dégradés sont réservés au pseudo : choisissez une couleur unie.".to_owned())
+            }
+            (_, None) => Some(format!("Couleur inconnue : {raw}. Tapez /couleur pour voir la palette.")),
+        },
+    };
+    if let Some(refusal) = refusal {
+        let _ = player.tell(host, Text::literal(format!("[Couleurs] {refusal}")));
+        return;
+    }
+    chat_text::set_look(&name, look);
+    let _ = player.set_list_name(host, chat_text::tab_list_name(&name));
+    let saved = shared_world_db().is_some_and(|db| {
+        db.save_chat_colors(
+            &format_uuid_dashed(player.uuid()),
+            &name,
+            &look.name.map(chat_text::ChatColor::pref).unwrap_or_default(),
+            &look
+                .text
+                .map(|rgb| chat_text::ChatColor::Solid(rgb).pref())
+                .unwrap_or_default(),
+        )
+        .is_ok()
+    });
+    let _ = player.tell(host, chat_text::look_preview(&name, saved));
+}
+
+pub(crate) fn map_display_name(dim_id: &str) -> &'static str {
+    if dim_id == DIM_HUB {
+        "Hub"
+    } else if is_wilds_dimension(dim_id) {
+        "The Wilds"
+    } else if dim_id == DIM_WILDS_TRANSIT {
+        "Transit"
+    } else {
+        "Map Îles"
+    }
+}
+
+/// Grants a modded Minefactory achievement idempotently, persisting to SQLite,
+/// triggering the native top-right toast, sound, and broadcasting globally in chat (`ADR-0012`).
+pub(crate) fn grant_modded_achievement(
+    host: &mut dyn ServerHost,
+    _level: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+    achievement_id: &str,
+) {
+    let Some(def) = achievement_def(achievement_id) else {
+        return;
+    };
+    let uuid = player.uuid();
+    if shared_staff().is_quarantined_staff(uuid) {
+        return;
+    }
+    if rt
+        .player_achievements
+        .get(&uuid)
+        .is_some_and(|set| set.contains(achievement_id))
+    {
+        return;
+    }
+    let uuid_dashed = format_uuid_dashed(uuid);
+    let newly_unlocked = shared_world_db()
+        .and_then(|db| db.grant_player_achievement(&uuid_dashed, achievement_id).ok())
+        .unwrap_or(true);
+    rt.player_achievements
+        .entry(uuid)
+        .or_default()
+        .insert(achievement_id.to_owned());
+    if !newly_unlocked {
+        return;
+    }
+    rt.achievement_seq = rt.achievement_seq.wrapping_add(1).max(1);
+    let toast = AchievementToast {
+        seq: rt.achievement_seq,
+        id: def.id.to_owned(),
+        title: def.title.to_owned(),
+        description: def.description.to_owned(),
+        icon_item: def.icon_item.to_owned(),
+        frame: def.frame,
+    };
+    rt.player_achievement_toast
+        .insert(uuid, (toast, rt.tick.saturating_add(140)));
+
+    let sound = match def.frame {
+        AchievementFrame::Challenge => "minecraft:ui.toast.challenge_complete",
+        AchievementFrame::Goal | AchievementFrame::Task => "minecraft:entity.player.levelup",
+    };
+    let _ = player.play_sound(host, sound, SoundSource::Players, 0.85, 1.05);
+
+    let pname = player
+        .name(&*host)
+        .unwrap_or_else(|| format!("Engineer_{}", uuid & 0xFFFF));
+    let card = chat_text::achievement_card(def.frame, &pname, def.title, def.description);
+    broadcast_server_chat(host, card);
+}
+
+/// Returns `true` and notifies `player` if they are currently locked by the 15 s PvP combat tag.
+pub(crate) fn check_pvp_combat_locked(
+    host: &mut dyn ServerHost,
+    overworld: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+) -> bool {
+    let uuid = player.uuid();
+    let rem = rt.pvp_combat_remaining_secs(uuid);
+    if rem == 0 {
+        return false;
+    }
+    let msg = format!("[PvP] En combat ! Téléportations bloquées encore {rem}s.");
+    let _ = player.tell(host, Text::literal(msg.clone()));
+    set_toast(rt, uuid, msg);
+    push_hud_sync(host, overworld, rt, player);
+    true
+}
+
+/// Returns `true` and notifies `player` if they are under a post-combat-log Wilds re-entry cooldown (`P0-26`).
+pub(crate) fn check_wilds_entry_cooldown(
+    host: &mut dyn ServerHost,
+    overworld: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+) -> bool {
+    let uuid = player.uuid();
+    let Some(&until) = rt.wilds_entry_cooldown_until.get(&uuid) else {
+        return false;
+    };
+    if rt.tick >= until {
+        rt.wilds_entry_cooldown_until.remove(&uuid);
+        return false;
+    }
+    let rem = until.saturating_sub(rt.tick).div_ceil(20).max(1);
+    let msg = format!("[PvP] Retour dans The Wilds verrouillé encore {rem}s (déconnexion en combat).");
+    let _ = player.tell(host, Text::literal(msg.clone()));
+    set_toast(rt, uuid, msg);
+    push_hud_sync(host, overworld, rt, player);
+    true
+}
+
+/// Serializes saved death stacks into `world_db::RecoveryItem`s and persists them to SQLite (`P0-26`).
+pub(crate) fn persist_death_restore_to_db(
+    host: &dyn ServerHost,
+    player_uuid: u128,
+    was_pvp: bool,
+    stacks: &[ItemStack],
+) {
+    let Some(db) = shared_world_db() else {
+        return;
+    };
+    let mut items = Vec::with_capacity(stacks.len());
+    for st in stacks {
+        let count = st.count();
+        if count > 0 {
+            items.push(world_db::RecoveryItem {
+                item_id: st.item().id(host),
+                count,
+            });
+        }
+    }
+    if !items.is_empty() {
+        let _ = db.save_pending_death_restore(&format_uuid_dashed(player_uuid), was_pvp, &items);
+    }
+}
+
+pub(crate) fn push_hud_sync(host: &mut dyn ServerHost, level: LevelRef, rt: &mut FactoryRuntime, player: PlayerRef) {
+    let uuid = player.uuid();
+    let sync = build_hud_sync(&*host, level, rt, uuid);
+    if let Ok(bytes) = serde_json::to_vec(&sync) {
+        rt.last_hud_sent.insert(uuid, (bytes.clone(), rt.tick));
+        let _ = host.send_payload_to_players(&[player], &sync_payload_id(), PayloadBytes(bytes));
+    }
+}
+
+/// Diff-cached HUD sync used in periodic ticks so AFK / steady states emit 0 redundant packets
+/// (re-syncs automatically when state changes or every 200 ticks = 10s heartbeat).
+pub(crate) fn push_hud_sync_if_changed(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+) {
+    let uuid = player.uuid();
+    let sync = build_hud_sync(&*host, level, rt, uuid);
+    if let Ok(bytes) = serde_json::to_vec(&sync) {
+        let should_send = match rt.last_hud_sent.get(&uuid) {
+            Some((prev, last_tick)) => *prev != bytes || rt.tick.saturating_sub(*last_tick) >= 200,
+            None => true,
+        };
+        if should_send {
+            rt.last_hud_sent.insert(uuid, (bytes.clone(), rt.tick));
+            let _ = host.send_payload_to_players(&[player], &sync_payload_id(), PayloadBytes(bytes));
+        }
+    }
+}
+
+pub(crate) fn bench_id_for_block(block_id: &str) -> &'static str {
+    match block_id {
+        "baf2:machine_bench" | "machine" => "baf2:machine_bench",
+        "baf2:parts_bench" | "parts" => "baf2:parts_bench",
+        "baf2:tool_bench" | "tool" => "baf2:tool_bench",
+        "baf2:atomic_bench" | "atomic" => "baf2:atomic_bench",
+        _ => "minecraft:crafting_table",
+    }
+}
+
+pub(crate) fn open_modal_for_player(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+    kind: ModalKind,
+    pos: [i32; 3],
+    block_id: &str,
+    bench_id: &str,
+    cryo_mode: bool,
+) {
+    let uuid = player.uuid();
+    host.close_menu(uuid);
+    rt.open_machine_pos.remove(&uuid);
+    rt.modal_seq_counter = rt.modal_seq_counter.wrapping_add(1).max(1);
+    rt.open_modals.insert(
+        uuid,
+        OpenModalSession {
+            kind,
+            seq: rt.modal_seq_counter,
+            pos,
+            block_id: block_id.to_owned(),
+            bench_id: bench_id.to_owned(),
+            cryo_mode,
+        },
+    );
+    log::info!("baf2_engine: opened ModScreen {kind:?} ({block_id} at {pos:?}) seq={}", rt.modal_seq_counter);
+    push_hud_sync(host, level, rt, player);
+}
+
+pub(crate) struct PendingNativeMenuOpen {
+    pub(crate) player: PlayerRef,
+    pub(crate) level: LevelRef,
+    pub(crate) pos: [i32; 3],
+    pub(crate) block_id: String,
+    pub(crate) be: mod_api::BlockEntityRef,
+}
+
+pub(crate) fn open_block_ui(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+    pos: [i32; 3],
+    block_id: &str,
+) -> Option<PendingNativeMenuOpen> {
+    let uuid = player.uuid();
+    if machine_menu_for_block(block_id).is_some() {
+        if let Some(be) = native_slots::ensure_machine_block_entity_ready(host, level, pos, block_id) {
+            rt.open_modals.remove(&uuid);
+            rt.open_machine_pos.insert(uuid, pos);
+            // Push HudSync BEFORE open_menu so frame 1 already carries exact live BlockSnapshot for `pos`!
+            push_hud_sync(host, level, rt, player);
+            // CRITICAL: NEVER call `player.open_menu(host, be)` while holding `self.runtime.lock()`!
+            // Horizon's `player_open_menu` synchronously invokes `Hooks::container_opened`, which
+            // calls `enforce_edit_permission` -> `self.runtime.lock()` (instant self-deadlock!).
+            return Some(PendingNativeMenuOpen {
+                player,
+                level,
+                pos,
+                block_id: block_id.to_owned(),
+                be,
+            });
+        }
+        log::warn!("baf2_engine: no BlockEntity available for slot machine {block_id} at {pos:?}");
+    }
+    let kind = modal_kind_for_block(block_id);
+    if kind != ModalKind::None {
+        if block_id == "baf2:drop_pad" {
+            rt.drop_pad_stand.insert(
+                uuid,
+                DropPadStand {
+                    ticks: 42,
+                    pos,
+                    triggered: true,
+                },
+            );
+        }
+        let bench_id = if kind == ModalKind::Bench {
+            bench_id_for_block(block_id)
+        } else {
+            ""
+        };
+        let cryo_mode = rt
+            .fluid_state
+            .get(&pos)
+            .is_some_and(|f| f.fluid_kind == 2);
+        open_modal_for_player(host, level, rt, player, kind, pos, block_id, bench_id, cryo_mode);
+    }
+    None
+}
+
+
+
+pub(crate) fn build_machine_holograms(
+    host: &dyn Host,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+) -> HashMap<[i32; 3], HologramSpec> {
+    let mut out: HashMap<[i32; 3], HologramSpec> = HashMap::new();
+
+    for (&pos, block_id) in &rt.machines {
+        let on_sandbox = false;
+        match block_id.as_str() {
+            "baf2:storage_silo" | "baf2:dense_silo" => {
+                let prefix = if block_id == "baf2:dense_silo" { "Dense Silo" } else { "Silo" };
+                if let Some(s) = rt.persisted.silos.get(&pos)
+                    && !s.item.is_empty()
+                    && s.count > 0
+                {
+                    out.insert(
+                        pos,
+                        HologramSpec {
+                            item_id: Some(s.item.clone()),
+                            text: format!("{} in {prefix} ({})", s.count, short_name(&s.item)),
+                            y_offset: 13,
+                        },
+                    );
+                } else {
+                    out.insert(
+                        pos,
+                        HologramSpec {
+                            item_id: None,
+                            text: format!("{prefix} Empty · 0"),
+                            y_offset: 12,
+                        },
+                    );
+                }
+            }
+            "baf2:condenser" => {
+                let mult = recipes::coupler_divisor_and_power(machine_ops::coupler_level_at(rt, pos)).0;
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some("minecraft:water_bucket".into()),
+                        text: if rt.live.makers_unpowered.contains(&pos) {
+                            "Condenser · No Power".into()
+                        } else {
+                            format!("Condenser · +{}/s Water", WATER_PUMP_RATE * mult)
+                        },
+                        y_offset: 13,
+                    },
+                );
+            }
+            "baf2:synthesizer" => {
+                let plant = rt
+                    .persisted
+                    .synth_plants
+                    .get(&pos)
+                    .cloned()
+                    .unwrap_or_else(|| "baf2:dusk_moss".into());
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some(plant.clone()),
+                        text: format!("Synth: {}", short_name(&plant)),
+                        y_offset: 13,
+                    },
+                );
+            }
+            "baf2:mob_farm" => {
+                let mob = rt
+                    .persisted
+                    .mob_farm_mobs
+                    .get(&pos)
+                    .map(String::as_str)
+                    .unwrap_or("zombie");
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some("baf2:mob_cage".into()),
+                        text: format!("Mob Farm · {mob}"),
+                        y_offset: 13,
+                    },
+                );
+            }
+            "baf2:collider" => {
+                let st = rt.persisted.colliders.get(&pos).cloned().unwrap_or_default();
+                let (_, _, ready_lasers) = scan_collider_lasers(host, level, pos);
+                let active_now = is_collider_actively_running(rt, pos, ready_lasers);
+                let pct = ((st.focus as f64 / 480_000.0) * 100.0).min(100.0) as u32;
+                let text = if active_now {
+                    format!("Collider {pct}% · {ready_lasers}/4 ACTIVE")
+                } else if st.hold {
+                    format!("Collider Paused (Hold) · {ready_lasers}/4")
+                } else {
+                    format!("Collider Idle · {ready_lasers}/4 Lasers")
+                };
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some("baf2:nova_matter".into()),
+                        text,
+                        y_offset: 14,
+                    },
+                );
+            }
+            "baf2:wireless_terminal" => {
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some("baf2:wireless_terminal".into()),
+                        text: "Wireless Terminal".into(),
+                        y_offset: 13,
+                    },
+                );
+            }
+            "baf2:generator" => {
+                let m = rt.persisted.machine_slots.get(&pos);
+                let active = m.is_some_and(|s| s.burn_ticks > 0);
+                let icon = native_slots::read_fuel_slot(host, level, pos, block_id)
+                    .map(|(id, _)| id)
+                    .unwrap_or_else(|| "minecraft:coal".into());
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some(icon),
+                        text: if active { "+20/s · Running".into() } else { "Generator · Needs Coal".into() },
+                        y_offset: 13,
+                    },
+                );
+            }
+            "baf2:volt_engine" => {
+                let m = rt.persisted.machine_slots.get(&pos);
+                let active = m.is_some_and(|s| s.burn_ticks > 0);
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some("baf2:voltite_cell".into()),
+                        text: if active { "+100/s · Running".into() } else { "Volt Engine · Needs Cell".into() },
+                        y_offset: 13,
+                    },
+                );
+            }
+            "baf2:solar_panel" => {
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: None,
+                        text: format!("+{}/s", machine_ops::solar_power_per_s(rt.live.night)),
+                        y_offset: 9,
+                    },
+                );
+            }
+            "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill" | "baf2:sky_tap" => {
+                let ore = if block_id == "baf2:sky_tap" {
+                    Some("baf2:raw_voltite".to_owned())
+                } else {
+                    level
+                        .block(host, [pos[0], pos[1] - 1, pos[2]])
+                        .and_then(|k| recipes::deposit_to_raw_ore(&k.id(host)))
+                        .map(str::to_owned)
+                };
+                if let Some(ore_id) = ore {
+                    let running = block_id != "baf2:burner_drill"
+                        || machine_ops::coupler_level_at(rt, pos) > 0
+                        || rt
+                            .persisted
+                            .machine_slots
+                            .get(&pos)
+                            .is_some_and(|m| m.burn_ticks > 0);
+                    out.insert(
+                        pos,
+                        HologramSpec {
+                            item_id: Some(ore_id.clone()),
+                            text: if running {
+                                short_name(&ore_id)
+                            } else {
+                                format!("{} · Fuel?", short_name(&ore_id))
+                            },
+                            y_offset: 13,
+                        },
+                    );
+                }
+            }
+            "baf2:assembler" => {
+                let tgt = rt
+                    .persisted
+                    .assembler_targets
+                    .get(&pos)
+                    .cloned()
+                    .unwrap_or_else(|| ASSEMBLER_TARGETS[0].to_owned());
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: Some(tgt.clone()),
+                        text: format!("Asm: {}", short_name(&tgt)),
+                        y_offset: 13,
+                    },
+                );
+            }
+            "baf2:sorting_gate" => {
+                if let Some(fid) = rt.persisted.sorting_filters.get(&pos) {
+                    out.insert(
+                        pos,
+                        HologramSpec {
+                            item_id: Some(fid.clone()),
+                            text: format!("Sort: {}", short_name(fid)),
+                            y_offset: 12,
+                        },
+                    );
+                }
+            }
+            "baf2:homestead_core" => {
+                let slot = SlotCoord::from_world_xz(pos[0], pos[2]);
+                let t = rt.slot_progress(slot).core_tier.clamp(1, MAX_CORE_TIER);
+                let d = island_diameter_for_tier(t);
+                let label = if on_sandbox {
+                    "A5 NOVA CORE (15/15) · ALL".into()
+                } else {
+                    format!("CORE {} ({t}/{MAX_CORE_TIER}) · {d}x{d}", tier_short_code(t))
+                };
+                let t_eff = if on_sandbox { MAX_CORE_TIER } else { t };
+                let y_off = (14 + t_eff as i32 * 4).min(76);
+                out.insert(
+                    pos,
+                    HologramSpec {
+                        item_id: None,
+                        text: label,
+                        y_offset: y_off,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // Floating 3D telemetry hologram above every tracked Nuclear Reactor roof!
+    for &anchor in rt.persisted.reactors.keys() {
+        let isl_slot = SlotCoord::from_world_xz(anchor[0], anchor[2]);
+        let cap = power_capacity_for_slot(rt, isl_slot);
+        let full = slot_power_get(rt, isl_slot) >= cap * 0.99;
+        if let Some(snap) = reactor::build_snapshot(
+            host,
+            level,
+            &rt.persisted.reactor_port_modes,
+            &rt.persisted.reactors,
+            anchor,
+            |det| reactor_coolant_info(host, level, rt, det).0,
+            full,
+        ) {
+            let cx = anchor[0] + (snap.dims[0] as i32) / 2;
+            let top_y = anchor[1] + (snap.dims[1] as i32) - 1;
+            let cz = anchor[2] + (snap.dims[2] as i32) / 2;
+            let text = if snap.running {
+                format!(
+                    "+{}/s · {}% ({}) · {}x{}x{}",
+                    format_compact_rate(snap.power_mw.max(0) as u32),
+                    snap.heat_pct,
+                    reactor_heat_label(snap.heat_pct),
+                    snap.dims[0],
+                    snap.dims[1],
+                    snap.dims[2]
+                )
+            } else if snap.valid {
+                format!(
+                    "Reacteur {}x{}x{} · Pret",
+                    snap.dims[0], snap.dims[1], snap.dims[2]
+                )
+            } else {
+                "Reacteur Incomplet".into()
+            };
+            out.insert(
+                [cx, top_y, cz],
+                HologramSpec {
+                    item_id: Some("baf2:uranium_block".into()),
+                    text,
+                    y_offset: 14,
+                },
+            );
+        }
+    }
+    out
+}
+

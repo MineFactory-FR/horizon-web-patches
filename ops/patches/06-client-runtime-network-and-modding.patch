@@ -1,0 +1,3271 @@
+diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
+index f6568a7..815d5ab 100644
+--- a/crates/horizon-client/src/game.rs
++++ b/crates/horizon-client/src/game.rs
+@@ -238,6 +238,10 @@ enum Screen {
+     BlockEditor,
+     /// ServerLinksDialogScreen: a server's links (game/network/server_links.rs).
+     ServerLinks,
++    /// Native Horizon 3D Skin Manager (game/interface/skin_screen.rs).
++    SkinManager,
++    /// Native Horizon Sign In / Account screen (game/interface/auth_screen.rs).
++    Auth,
+     /// ConfirmLinkScreen for a server link (game/network/server_links.rs).
+     ConfirmLink,
+     /// DialogScreen.WarningScreen: the note about custom screens.
+@@ -281,6 +285,8 @@ impl Screen {
+             Screen::CommandBlock => "command_block",
+             Screen::BlockEditor => "block_editor",
+             Screen::ServerLinks => "server_links",
++            Screen::SkinManager => "skin_manager",
++            Screen::Auth => "auth",
+             Screen::ConfirmLink => "confirm_link",
+             Screen::DialogWarning => "dialog_warning",
+             Screen::DemoIntro => "demo_intro",
+@@ -1522,6 +1528,8 @@ struct Game<'a> {
+     narration: horizon_client::screen_narrator::ScreenNarrator,
+     /// Where the options screen returns: true = title, false = pause menu.
+     options_from_title: bool,
++    /// Where the native auth screen returns: true = title, false = pause menu.
++    auth_from_title: bool,
+     dragging: bool,
+     /// `ClientAvatarState`: walked distance and view bob.
+     avatar: horizon_client::camera::AvatarBob,
+@@ -2191,6 +2199,8 @@ struct Game<'a> {
+     adv_ui: advancements_screen::AdvUi,
+     /// The Server Links screens' state (game/network/server_links.rs).
+     links_ui: server_links::LinksUi,
++    skin_ui: skin_screen::SkinManagerUi,
++    auth_ui: auth_screen::AuthScreen,
+     /// The report and bug report link an exception left for the disconnect screen
+     /// (`DisconnectionDetails`, game/network/server_links.rs).
+     disconnect_details: Option<server_links::DisconnectDetails>,
+@@ -5163,7 +5173,24 @@ impl Game<'_> {
+     /// The title remains the no-level sentinel while debug options covers it.
+     /// Only UI dispatch ignores it; world loading and simulation still see it.
+     fn title_input_active(&self) -> bool {
+-        self.title.is_some() && self.screen != Screen::DebugOptions
++        self.title.is_some() && !matches!(self.screen, Screen::DebugOptions | Screen::Auth)
++    }
++    pub(crate) fn open_auth_screen(&mut self, from_title: bool) {
++        self.auth_from_title = from_title;
++        self.auth_ui.open(!from_title);
++        self.set_screen(Screen::Auth);
++    }
++    pub(crate) fn close_auth_screen(&mut self) {
++        if self.auth_from_title {
++            self.set_screen(Screen::Playing);
++        } else {
++            self.set_screen(Screen::Paused);
++        }
++    }
++    fn draw_auth_screen(&mut self, batch: &mut HudBatch) {
++        let in_world = !self.auth_from_title && self.title.is_none();
++        self.auth_ui
++            .draw(batch, &self.gui.atlas, self.cursor, in_world);
+     }
+     fn gui_metrics(size: [u32; 2], inputs: horizon_client_render::hud::GuiScale) -> GuiMetrics {
+         let gui =
+@@ -5227,8 +5254,48 @@ impl Game<'_> {
+         self.hud_layers_into(size, &mut batch);
+         batch
+     }
++    fn poll_web_auth_bridge(&mut self) {
++        #[cfg(target_arch = "wasm32")]
++        if horizon_os::web::take_settings_reload_requested() {
++            self.reload_settings_from_vfs();
++        }
++        let (auth_auto_open, auth_auto_close) = self.auth_ui.poll(self.screen == Screen::Auth);
++        if self.auth_ui.take_pending_return_to_menu() {
++            if self.screen == Screen::Auth {
++                self.close_auth_screen();
++            }
++            if self.title.is_none() {
++                let _ = self.close_world();
++            }
++            // The gateway closes the game's socket on Sign Out, sometimes before the page
++            // hears of it: the lost connection's retry must not bring a guest back.
++            self.extras_cancel_reconnect();
++        } else if auth_auto_open && self.screen != Screen::Auth {
++            self.open_auth_screen(self.title.is_some());
++        } else if auth_auto_close && self.screen == Screen::Auth {
++            self.close_auth_screen();
++        }
++        if let Some(new_name) = self.auth_ui.take_pending_reconnect()
++            && self.title.is_none()
++            && self.external_server()
++        {
++            #[cfg(target_arch = "wasm32")]
++            {
++                let _ = self.connect_server_with_options(
++                    "factory.local:25565",
++                    &new_name,
++                    None,
++                    false,
++                    false,
++                );
++            }
++            #[cfg(not(target_arch = "wasm32"))]
++            let _ = new_name;
++        }
++    }
+     fn hud_layers_into(&mut self, size: [u32; 2], batch: &mut HudBatch) {
+         self.input_hud_begin();
++        self.poll_web_auth_bridge();
+         if self.title.is_some() {
+             self.flush_skin_atlas();
+         }
+@@ -5261,6 +5328,11 @@ impl Game<'_> {
+             self.draw_screen_with_post_hook(batch);
+             return;
+         }
++        if !dialog && self.screen == Screen::Auth {
++            self.draw_auth_screen(batch);
++            self.draw_split_hud(batch, true);
++            return;
++        }
+         if !dialog && self.screen == Screen::Options {
+             if self.title.is_none() {
+                 self.flush_skin_slots();
+@@ -5745,6 +5817,7 @@ impl Game<'_> {
+             Screen::Friends => self.draw_friends_screen(batch),
+             Screen::Social => self.draw_social_screen(batch),
+             Screen::ServerLinks => self.draw_server_links(batch),
++            Screen::SkinManager => self.draw_skin_manager(batch),
+             Screen::ConfirmLink => self.draw_confirm_link(batch),
+             Screen::DialogWarning => self.draw_dialog_warning(batch),
+             Screen::DemoIntro => self.draw_demo_intro(batch),
+@@ -5767,7 +5840,7 @@ impl Game<'_> {
+                 self.draw_pad_menu_guide(batch, from);
+             }
+             Screen::Chat => self.draw_chat_screen(batch),
+-            Screen::Playing | Screen::Options | Screen::Win => {}
++            Screen::Playing | Screen::Options | Screen::Auth | Screen::Win => {}
+         }
+         glyph_scratch.clear();
+         self.hud_glyph_scratch = glyph_scratch;
+@@ -9181,6 +9254,22 @@ impl Game<'_> {
+                 std::array::from_fn(|i| sky.sky_color[i] + (flash[i] - sky.sky_color[i]) * 0.22);
+             sky.sky_light_factor = 1.0;
+         }
++        let skyfall_abyss = horizon_os::skyfall_abyss();
++        if skyfall_abyss > 0.001 && self.title.is_none() {
++            // Smooth quadratic darkening into pitch-black abyss (matches Overworld void darkness)
++            // and reverse reveal during Map Îles -> The Wilds seamless sky-drop (`ADR-0012`).
++            let keep = (1.0 - skyfall_abyss) * (1.0 - skyfall_abyss);
++            sky.sky_color = sky.sky_color.map(|c| c * keep);
++            sky.fog_color = sky.fog_color.map(|c| c * keep);
++            sky.sunrise_color = [
++                sky.sunrise_color[0] * keep,
++                sky.sunrise_color[1] * keep,
++                sky.sunrise_color[2] * keep,
++                sky.sunrise_color[3] * keep,
++            ];
++            sky.star_brightness *= keep;
++            sky.sky_light_factor *= 0.14 + 0.86 * keep;
++        }
+         pr.lap("pr_environment");
+         // FishingHookRenderer's line, then DebugRenderer: chunk borders and
+         // hitboxes (F3+G, F3+B).
+@@ -9670,7 +9759,7 @@ impl Game<'_> {
+                 self.potions.effects.get("blindness").is_some()
+                     || self.potions.effects.get("darkness").is_some(),
+                 self.boss_overlay.should_create_world_fog(),
+-            ),
++            ) || skyfall_abyss >= 0.88,
+             skybox: self.overworld_skybox() && self.settings.horizon.sky,
+             end_sky: self.end_skybox() && self.settings.horizon.sky,
+             end_sky_sprite: self
+@@ -10240,7 +10329,7 @@ impl Game<'_> {
+         {
+             let title_text = control::title_owns_text(&self.screen, self.title.is_some());
+             if self.screen_hooks_open()
+-                && self.screen != Screen::Options
++                && !matches!(self.screen, Screen::Options | Screen::Auth)
+                 && (!title_text || self.title.as_mut().is_some_and(|t| t.has_caret_field()))
+             {
+                 typed = key_event.text.take().map(|text| text.to_string());
+@@ -10482,6 +10571,13 @@ impl Game<'_> {
+                         if self.screen == Screen::WorldOptions {
+                             self.world_options_drag();
+                         }
++                        if self.screen == Screen::SkinManager {
++                            self.skin_manager_drag();
++                        }
++                        if self.screen == Screen::Auth {
++                            self.auth_ui
++                                .drag(&self.gui.atlas, self.cursor, (b.width, b.height));
++                        }
+                         if self.screen == Screen::Creative {
+                             let batch = HudBatch::new(dim, self.settings.gui_scale_inputs());
+                             let (_, oy) = Self::creative_origin(&batch);
+@@ -10646,6 +10742,12 @@ impl Game<'_> {
+                     if self.screen == Screen::ServerLinks && d != 0.0 {
+                         self.server_links_scroll(d);
+                     }
++                    if self.screen == Screen::SkinManager && d != 0.0 {
++                        self.skin_manager_scroll(d);
++                    }
++                    if self.screen == Screen::Auth && d != 0.0 {
++                        self.auth_ui.wheel(d, self.gui_size());
++                    }
+                     if self.screen == Screen::DebugOptions && d != 0.0 {
+                         self.debug_options_scroll(d);
+                     }
+@@ -10694,6 +10796,25 @@ impl Game<'_> {
+                     }
+                 }
+                 WindowEvent::MouseInput { .. } if self.screen == Screen::Win => {}
++                WindowEvent::MouseInput { state, button, .. } if self.screen == Screen::Auth => {
++                    if button == MouseButton::Left {
++                        if state == ElementState::Pressed {
++                            let gui = self.gui_size();
++                            let shift = self.has_shift_down();
++                            let ev = self.auth_ui.press(&self.gui.atlas, self.cursor, gui, shift);
++                            match ev {
++                                auth_screen::AuthEvent::Click => self.audio.play_button_click(),
++                                auth_screen::AuthEvent::Close => {
++                                    self.audio.play_button_click();
++                                    self.close_auth_screen();
++                                }
++                                auth_screen::AuthEvent::None => {}
++                            }
++                        } else {
++                            self.auth_ui.release();
++                        }
++                    }
++                }
+                 WindowEvent::MouseInput { state, button, .. } if self.screen == Screen::Options => {
+                     if self.options_waiting_for_key() && state == ElementState::Pressed {
+                         self.options_bind_mouse(button)?;
+@@ -10901,6 +11022,12 @@ impl Game<'_> {
+                         Screen::ServerLinks if pressed && button == MouseButton::Left => {
+                             self.server_links_click()?
+                         }
++                        Screen::SkinManager if pressed && button == MouseButton::Left => {
++                            self.skin_manager_press();
++                        }
++                        Screen::SkinManager if button == MouseButton::Left => {
++                            self.skin_manager_release();
++                        }
+                         Screen::DebugOptions if pressed && button == MouseButton::Left => {
+                             self.debug_options_click()
+                         }
+@@ -11109,6 +11236,40 @@ impl Game<'_> {
+                 }
+                 // Options consumes presses; releases still reach the bound
+                 // gameplay mapping below, including sneak/sprint toggles.
++                WindowEvent::KeyboardInput { event, .. }
++                    if self.screen == Screen::Auth && event.state == ElementState::Pressed =>
++                {
++                    let shortcut = self.edit_shortcut(&event);
++                    let ctrl = self.has_control_down_with_quirk();
++                    let shift = self.has_shift_down();
++                    if let PhysicalKey::Code(key) = event.physical_key {
++                        let ev = self.auth_ui.key(
++                            key,
++                            event.text.as_deref(),
++                            ctrl,
++                            shift,
++                            shortcut,
++                            &mut self.clipboard,
++                        );
++                        match ev {
++                            auth_screen::AuthEvent::Click => self.audio.play_button_click(),
++                            auth_screen::AuthEvent::Close => {
++                                self.audio.play_button_click();
++                                self.close_auth_screen();
++                            }
++                            auth_screen::AuthEvent::None => {}
++                        }
++                    }
++                }
++                WindowEvent::KeyboardInput { event, .. }
++                    if self.screen == Screen::SkinManager
++                        && event.state == ElementState::Pressed
++                        && !matches!(event.physical_key, PhysicalKey::Code(KeyCode::Escape)) =>
++                {
++                    if let PhysicalKey::Code(key) = event.physical_key {
++                        self.skin_manager_key(key);
++                    }
++                }
+                 WindowEvent::KeyboardInput { event, .. }
+                     if self.screen == Screen::Options && event.state == ElementState::Pressed =>
+                 {
+@@ -11392,10 +11553,27 @@ impl Game<'_> {
+                     }
+                     let ticked = Instant::now();
+                     self.flush_immediate_meshes();
++                    // While a browser tab is hidden, keep ticks, packet ingress, keep-alives,
++                    // auth sync, and auto-reconnect alive, but skip unseen WebGPU surface
++                    // presents so the browser swapchain is never invalidated/blanked on return.
++                    #[cfg(target_arch = "wasm32")]
++                    let skip_hidden_gpu_present =
++                        !exporting && !self.options.offscreen && horizon_os::web::page_hidden();
++                    #[cfg(not(target_arch = "wasm32"))]
++                    let skip_hidden_gpu_present = false;
+                     let rendered = if exporting {
+                         self.export.is_some() && self.export_draw()
++                    } else if skip_hidden_gpu_present {
++                        self.poll_web_auth_bridge();
++                        self.frame_drawn = false;
++                        false
+                     } else {
+-                        self.render_and_flip(elapsed)?
++                        let drawn = self.render_and_flip(elapsed)?;
++                        #[cfg(target_arch = "wasm32")]
++                        if drawn {
++                            horizon_os::web::frame_presented();
++                        }
++                        drawn
+                     };
+                     if !exporting || rendered {
+                         self.native_frame_end()?;
+@@ -12002,6 +12180,7 @@ impl<'a> Game<'a> {
+             narrator_toast: None,
+             narration: Default::default(),
+             options_from_title: false,
++            auth_from_title: false,
+             dragging: false,
+             avatar: Default::default(),
+             flash: 0,
+@@ -12353,6 +12532,8 @@ impl<'a> Game<'a> {
+             stats_ui: Default::default(),
+             adv_ui: Default::default(),
+             links_ui: Default::default(),
++            skin_ui: Default::default(),
++            auth_ui: Default::default(),
+             disconnect_details: None,
+             camera_type: Default::default(),
+             requested_camera_type: Default::default(),
+diff --git a/crates/horizon-client/src/game/items/recipe_book.rs b/crates/horizon-client/src/game/items/recipe_book.rs
+index da37696..618216e 100644
+--- a/crates/horizon-client/src/game/items/recipe_book.rs
++++ b/crates/horizon-client/src/game/items/recipe_book.rs
+@@ -219,6 +219,10 @@ impl Game<'_> {
+         if self.screen != Screen::Inventory || self.station.is_some() {
+             return None;
+         }
++        // Minefactory: direct recipe-list crafting replaces the vanilla green recipe book.
++        if horizon_client::containers::mod_menu_type("baf2:panel").is_some() {
++            return None;
++        }
+         // Explicitly assigned mod panels use their own identity and flags.
+         if self.mount_active() || self.native_screen_height().is_some() {
+             return None;
+diff --git a/crates/horizon-client/src/game/modding/native_core_api.rs b/crates/horizon-client/src/game/modding/native_core_api.rs
+index c639101..8997e2c 100644
+--- a/crates/horizon-client/src/game/modding/native_core_api.rs
++++ b/crates/horizon-client/src/game/modding/native_core_api.rs
+@@ -54,12 +54,20 @@ impl Game<'_> {
+             return false;
+         };
+         let server = lan.hub.config.view_distance;
+-        lan.hub
++        let clamped = chunks.max(2).min(server);
++        let updated = lan
++            .hub
+             .update_guest(conn, |g| {
+-                g.view_distance = chunks.max(2).min(server);
++                g.view_distance = clamped;
+                 g.center = None;
+             })
+-            .is_some()
++            .is_some();
++        if updated && let Some(guest) = lan.hub.guest(conn) {
++            guest.send(&C::SetChunkCacheRadius(
++                horizon_protocol::packets::play::Distance { distance: clamped },
++            ));
++        }
++        updated
+     }
+     /// The server log being written: `logs/latest.log` under the game's home.
+     pub(super) fn log_file(&self) -> PathBuf {
+diff --git a/crates/horizon-client/src/game/modding/native_key_mappings.rs b/crates/horizon-client/src/game/modding/native_key_mappings.rs
+index e0bf5fc..c8a3b35 100644
+--- a/crates/horizon-client/src/game/modding/native_key_mappings.rs
++++ b/crates/horizon-client/src/game/modding/native_key_mappings.rs
+@@ -17,6 +17,7 @@ impl Game<'_> {
+             mod_api::__private::key_mappings(),
+         );
+         let settings = &self.settings;
++        let mut baf2_bindings: Vec<(String, String, u32)> = Vec::new();
+         self.native_input
+             .mappings
+             .bind(mappings.iter().map(|(owner, mapping)| {
+@@ -25,6 +26,9 @@ impl Game<'_> {
+                     &mapping.id,
+                     (&mapping.key, mapping.modifiers.bits),
+                 );
++                if *owner == "baf2_ui" {
++                    baf2_bindings.push((mapping.id.clone(), input.clone(), modifiers));
++                }
+                 ModBinding {
+                     owner,
+                     id: &mapping.id,
+@@ -37,6 +41,7 @@ impl Game<'_> {
+                     },
+                 }
+             }));
++        horizon_os::set_baf2_keybinds(baf2_bindings);
+     }
+     /// One key event, the window's after it handled it or the control socket's: the mods'
+     /// mappings bound to it hear it (`KeyMapping.set`, `KeyMapping.click`), then `input_key`
+diff --git a/crates/horizon-client/src/game/network/lan_actions/interaction.rs b/crates/horizon-client/src/game/network/lan_actions/interaction.rs
+index a190ecc..a9c3552 100644
+--- a/crates/horizon-client/src/game/network/lan_actions/interaction.rs
++++ b/crates/horizon-client/src/game/network/lan_actions/interaction.rs
+@@ -875,6 +875,60 @@ impl Game<'_> {
+             .map(|(&fence, _)| fence)
+     }
+ 
++    fn hand_uses_multi_slot_prediction(stack: &ItemStack) -> bool {
++        let id = &*stack.item;
++        id == "minecraft:bucket"
++            || id.ends_with("_bucket")
++            || id == "minecraft:potion"
++            || id == "minecraft:glass_bottle"
++            || id == "minecraft:bowl"
++    }
++
++    fn guest_hand_snapshot(&self, gi: usize, hand: Hand) -> (bool, Option<ItemStack>) {
++        let Some(host) = self.lan.as_ref() else {
++            return (true, None);
++        };
++        let g = &host.hub.guests[gi];
++        let slot = if hand == Hand::Off { 45 } else { 36 + g.selected };
++        (g.creative(), g.menu_slot(slot))
++    }
++
++    /// Forces the authoritative held slot (or full inventory for multi-slot container items
++    /// like buckets/bottles) back to guest `gi` whenever a Survival/Adventure interaction
++    /// leaves the server stack unchanged.
++    fn resync_unchanged_guest_hand(
++        &mut self,
++        gi: usize,
++        hand: Hand,
++        creative: bool,
++        before: Option<&ItemStack>,
++    ) {
++        if creative {
++            return;
++        }
++        let Some(before_stack) = before else {
++            return;
++        };
++        let Some(host) = self.lan.as_mut() else {
++            return;
++        };
++        let Some(g) = host.hub.guests.get(gi) else {
++            return;
++        };
++        if g.menu.is_some() && hand == Hand::Main {
++            return;
++        }
++        let slot = if hand == Hand::Off { 45 } else { 36 + g.selected };
++        if g.menu_slot_ref(slot) != Some(before_stack) {
++            return;
++        }
++        if Self::hand_uses_multi_slot_prediction(before_stack) {
++            host.hub.send_inventory(gi);
++        } else {
++            host.hub.send_hand_slot(gi, hand == Hand::Off);
++        }
++    }
++
+     /// `ServerGamePacketListenerImpl.handleUseItemOn` for guest `conn` (at `gi`) clicking
+     /// `hit` with `hand`, after the packet's sequence is acknowledged: reach, the hit's place in
+     /// its block, the build height, spawn protection and the border, then
+@@ -889,12 +943,14 @@ impl Game<'_> {
+         hand: Hand,
+     ) -> Result<bool, ActionRefused> {
+         let mut consumed = false;
++        let (creative_before, hand_before) = self.guest_hand_snapshot(gi, hand);
+         let Some(host) = self.lan.as_mut() else {
+             return Err(ActionRefused::Stale);
+         };
+         // handleUseItemOn: within reach, then the hit point within
+         // a block of the block's centre (logged when it isn't).
+         if !host.hub.guests.update(gi, |g| g.may_reach_block(hit.pos)) {
++            self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+             return Err(ActionRefused::OutOfReach);
+         }
+         let inside = (0..3).all(|k| (hit.point[k] - f64::from(hit.pos[k]) - 0.5).abs() < 1.0000001);
+@@ -912,6 +968,7 @@ impl Game<'_> {
+                 hit.pos[2]
+             );
+             self.lan_log_event(horizon_client::lan::hub::HostEvent::Warn(line));
++            self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+             return Err(ActionRefused::OutOfReach);
+         }
+         if self.refuse_quarantined_hand(gi, hand) {
+@@ -936,10 +993,12 @@ impl Game<'_> {
+         let max_y = self.world.shape.max_y() - 1;
+         if hit.pos[1] > max_y {
+             self.build_limit_message(conn, true, max_y);
++            self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+             return Err(ActionRefused::Protected);
+         }
+         if hit.pos[1] < min_y {
+             self.build_limit_message(conn, false, min_y);
++            self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+             return Err(ActionRefused::Protected);
+         }
+         let mut refused = None;
+@@ -999,13 +1058,13 @@ impl Game<'_> {
+             self.build_limit_message(conn, true, max_y);
+             refused = Some(ActionRefused::Protected);
+         }
+-        // The client predicted a result: correct it with what really is.
+-        let Some(host) = self.lan.as_mut() else {
+-            return refused.map_or(Ok(consumed), Err);
+-        };
+-        for pos in [hit.pos, hit.beside()] {
+-            host.hub.send_block_correction(conn, &self.world, pos);
++        // The client predicted a result: correct both blocks and any unchanged held stack.
++        if let Some(host) = self.lan.as_mut() {
++            for pos in [hit.pos, hit.beside()] {
++                host.hub.send_block_correction(conn, &self.world, pos);
++            }
+         }
++        self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+         refused.map_or(Ok(consumed), Err)
+     }
+ 
+@@ -1032,6 +1091,7 @@ impl Game<'_> {
+         if host.hub.guests[gi].spectator() {
+             return Ok(false);
+         }
++        let (creative_before, hand_before) = self.guest_hand_snapshot(gi, hand);
+         // What the anticheat makes of a Riptide trident raised, whatever the server's copy does.
+         self.guest_riptide_used(conn, hand == Hand::Off);
+         // handleUseItem: the client's rotation (Mth.wrapDegrees, then
+@@ -1061,6 +1121,7 @@ impl Game<'_> {
+                         .border
+                         .contains(f64::from(h.pos[0]), f64::from(h.pos[2]))
+             }) {
++                self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+                 return Err(ActionRefused::Protected);
+             }
+         }
+@@ -1087,6 +1148,9 @@ impl Game<'_> {
+         };
+         self.lan_swing_back(conn, swung);
+         self.guest_instrument_sound(conn, heard, horn);
++        if !consumed {
++            self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
++        }
+         Ok(consumed)
+     }
+ 
+@@ -1121,18 +1185,22 @@ impl Game<'_> {
+         if self.refuse_quarantined_hand(gi, hand) {
+             return Ok(false);
+         }
++        let (creative_before, hand_before) = self.guest_hand_snapshot(gi, hand);
+ 
+         if let Some(target) = self.guest_target_box(gi, id) {
+             if !self.inside_border(&target) {
++                self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+                 return Err(ActionRefused::Protected);
+             }
+             if self.as_guest_at(gi, conn, |g| {
+                 g.within_entity_interaction_range(&target, 3.0)
+             }) != Ok(true)
+             {
++                self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+                 return Err(ActionRefused::OutOfReach);
+             }
+         } else {
++            self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+             return Err(ActionRefused::InvalidTarget);
+         }
+         // LeashFenceKnotEntity.interact: a knot has no entity here, only its fence.
+@@ -1171,6 +1239,7 @@ impl Game<'_> {
+             .ok();
+         self.lan_swing_back(conn, used.map(|u| u.0));
+         self.guest_boarded(conn, before);
++        self.resync_unchanged_guest_hand(gi, hand, creative_before, hand_before.as_ref());
+         Ok(used.is_some_and(|u| u.1))
+     }
+ 
+diff --git a/crates/horizon-client/src/game/network/lan_particles.rs b/crates/horizon-client/src/game/network/lan_particles.rs
+index f80c698..fb5361b 100644
+--- a/crates/horizon-client/src/game/network/lan_particles.rs
++++ b/crates/horizon-client/src/game/network/lan_particles.rs
+@@ -2,7 +2,7 @@
+ //! `ClientboundLevelParticlesPacket` (`ServerLevel.sendParticles`, which
+ //! `/particle` uses) and `ClientboundExplodePacket` (`ServerLevel.explode`).
+ use super::{Game, explosion_settings::BlastEffects, lan::LanHost, level_sounds::LevelSound};
+-use horizon_client::lan::containers::within_range;
++use horizon_client::lan::containers::{same_island_cell_if_enabled, within_range};
+ use horizon_client::lan::hub::Hub;
+ use horizon_client::particles::{ExplosionParticle, ParticleOptions, ParticleType};
+ use horizon_core::{
+@@ -688,7 +688,7 @@ impl Game<'_> {
+             let d: f64 = (0..3)
+                 .map(|k| (position[k].floor() + 0.5 - at[k]).powi(2))
+                 .sum();
+-            d < reach * reach
++            d < reach * reach && same_island_cell_if_enabled(dimension, at, position)
+         });
+     }
+ 
+@@ -756,7 +756,10 @@ impl Game<'_> {
+                 packet,
+                 false,
+                 sound.except,
+-                |position| within_range(sound.at, position, range),
++                |position| {
++                    within_range(sound.at, position, range)
++                        && same_island_cell_if_enabled(sound.dimension, sound.at, position)
++                },
+             );
+         }
+     }
+@@ -934,7 +937,9 @@ pub(super) fn explosion_audience_walk(host: &LanHost, center: [f64; 3]) -> Vec<u
+ 
+ fn explosion_near(host: &LanHost, g: &horizon_client::lan::guest::Guest, center: [f64; 3]) -> bool {
+     let d: f64 = (0..3).map(|k| (g.position[k] - center[k]).powi(2)).sum();
+-    host.hub.here(g) && d < 4096.0
++    host.hub.here(g)
++        && d < 4096.0
++        && same_island_cell_if_enabled(&g.dimension, center, g.position)
+ }
+ 
+ /// `ClientboundExplodePacket` without a push, or None while not serving.
+diff --git a/crates/horizon-client/src/game/network/remote/client_level_tick.rs b/crates/horizon-client/src/game/network/remote/client_level_tick.rs
+index 62a838c..221fc96 100644
+--- a/crates/horizon-client/src/game/network/remote/client_level_tick.rs
++++ b/crates/horizon-client/src/game/network/remote/client_level_tick.rs
+@@ -60,7 +60,7 @@ impl Game<'_> {
+         // is sent again.
+         let info = self
+             .settings
+-            .client_information(client_view_distance(self.settings.render_distance));
++            .client_information(self.reported_view_distance());
+         if let Some(r) = self.remote.as_mut()
+             && r.joined
+             && r.sent_info != info
+diff --git a/crates/horizon-client/src/game/network/remote/connection.rs b/crates/horizon-client/src/game/network/remote/connection.rs
+index b225fe7..eb91dce 100644
+--- a/crates/horizon-client/src/game/network/remote/connection.rs
++++ b/crates/horizon-client/src/game/network/remote/connection.rs
+@@ -137,21 +137,75 @@ impl Game<'_> {
+             // A failed transfer leaves no packs of the connection it replaced behind.
+             self.server_packs_disconnect();
+             let skip = self.settings.file.bool("skipMultiplayerWarning");
+-            match &mut self.title {
+-                Some(title) => {
+-                    title.skip_multiplayer_warning = skip;
+-                    title.failed(error);
++            #[cfg(target_arch = "wasm32")]
++            {
++                let raw_err = error.to_string();
++                let lower = raw_err.to_lowercase();
++                let normalized = if lower.contains("__mf:")
++                    || lower.contains("maintenance")
++                    || lower.contains("ban")
++                    || lower.contains("kick")
++                    || lower.contains("whitelist")
++                    || lower.contains("duplicate")
++                    || lower.contains("another location")
++                    || lower.contains("invalid session")
++                    || lower.contains("session expir")
++                    || lower.contains("server is full")
++                    || lower.contains("serveur est plein")
++                {
++                    raw_err
++                } else {
++                    "__mf:server_restarting".to_owned()
++                };
++                let retry = self.reconnect_after(&normalized, None, false);
++                let mode = horizon_client::title::Mode::Multiplayer(
++                    horizon_client::multiplayer::Screen::Disconnected {
++                        title: horizon_client::multiplayer::DisconnectTitle::ConnectFailed,
++                        reason: Text::literal(normalized),
++                        retry: None,
++                        rejoin: Default::default(),
++                        lines: std::cell::Cell::new(1),
++                        back: horizon_client::multiplayer::DisconnectBack::NoMultiplayer,
++                        report: None,
++                        bug_report: None,
++                    },
++                );
++                match &mut self.title {
++                    Some(title) => {
++                        title.skip_multiplayer_warning = skip;
++                        title.set_mode(mode);
++                    }
++                    None => {
++                        let mut title = self
++                            .new_title(horizon_os::env::current_dir()?.join("saves"))
++                            .with_user(|| self.options.player_name());
++                        title.skip_multiplayer_warning = skip;
++                        title.set_mode(mode);
++                        self.show_title(title);
++                    }
+                 }
+-                None => {
+-                    let mut title = self
+-                        .new_title(horizon_os::env::current_dir()?.join("saves"))
+-                        .with_user(|| self.options.player_name());
+-                    title.skip_multiplayer_warning = skip;
+-                    title.failed(error);
+-                    self.show_title(title);
++                self.offer_reconnect(retry);
++                self.capture(false);
++                return Ok(());
++            }
++            #[cfg(not(target_arch = "wasm32"))]
++            {
++                match &mut self.title {
++                    Some(title) => {
++                        title.skip_multiplayer_warning = skip;
++                        title.failed(error);
++                    }
++                    None => {
++                        let mut title = self
++                            .new_title(horizon_os::env::current_dir()?.join("saves"))
++                            .with_user(|| self.options.player_name());
++                        title.skip_multiplayer_warning = skip;
++                        title.failed(error);
++                        self.show_title(title);
++                    }
+                 }
++                self.capture(false);
+             }
+-            self.capture(false);
+         }
+         Ok(())
+     }
+@@ -182,7 +236,7 @@ impl Game<'_> {
+         // sent again when one of those options changes.
+         let info = self
+             .settings
+-            .client_information(client_view_distance(self.settings.render_distance));
++            .client_information(self.reported_view_distance());
+         if local.is_none() && !self.options.split_guest {
+             mod_api::content::crash::set_detail(
+                 "Server",
+@@ -527,7 +581,7 @@ impl Game<'_> {
+         let lang = Arc::new(horizon_client::net::load_language(&root));
+         let info = self
+             .settings
+-            .client_information(client_view_distance(self.settings.render_distance));
++            .client_information(self.reported_view_distance());
+         let auth = self.auth();
+         let name = auth.as_ref().map_or("ReplayPlayer", |a| a.name.as_str());
+         let user = auth.as_ref().map_or_else(
+@@ -974,6 +1028,9 @@ impl Game<'_> {
+             None if realm => horizon_client::title::Mode::Realms(
+                 horizon_client::realms::Screen::with_saves(Some(saves.clone())),
+             ),
++            #[cfg(target_arch = "wasm32")]
++            None => horizon_client::title::Mode::Main,
++            #[cfg(not(target_arch = "wasm32"))]
+             None => horizon_client::title::Mode::Multiplayer(
+                 horizon_client::multiplayer::Screen::list(&saves),
+             ),
+diff --git a/crates/horizon-client/src/game/network/remote/menus.rs b/crates/horizon-client/src/game/network/remote/menus.rs
+index 94e968d..d49756c 100644
+--- a/crates/horizon-client/src/game/network/remote/menus.rs
++++ b/crates/horizon-client/src/game/network/remote/menus.rs
+@@ -333,6 +333,8 @@ impl Game<'_> {
+             | Screen::Friends
+             | Screen::Social
+             | Screen::ServerLinks
++            | Screen::SkinManager
++            | Screen::Auth
+             | Screen::ConfirmLink
+             | Screen::DialogWarning
+             | Screen::DemoIntro
+diff --git a/crates/horizon-client/src/game/network/remote/mod.rs b/crates/horizon-client/src/game/network/remote/mod.rs
+index f7ffa1b..5863c26 100644
+--- a/crates/horizon-client/src/game/network/remote/mod.rs
++++ b/crates/horizon-client/src/game/network/remote/mod.rs
+@@ -522,7 +522,7 @@ pub(super) struct Remote {
+     /// The game's enchantments and the server's that it lacks (a data
+     /// pack's), from their synced data; `None` when the server has none.
+     pub(super) enchantments: Option<Arc<horizon_client::enchant::Enchantments>>,
+-    pub(super) joined: bool,
++    pub(in crate::game) joined: bool,
+     /// The connection follows a `/transfer` (`ConnectScreen.startConnecting` with a
+     /// `TransferState`): a failed join is titled `connect.failed.transfer`.
+     pub(super) transferred: bool,
+@@ -2052,7 +2052,7 @@ pub(super) fn item_has_use(info: &horizon_client::items::ItemInfo) -> bool {
+ 
+ /// The view distance a client asks for: its render distance, which Horizon
+ /// lets go past vanilla's 32 (a vanilla server still caps it at its own).
+-fn client_view_distance(render_distance: i32) -> i8 {
++pub(in crate::game) fn client_view_distance(render_distance: i32) -> i8 {
+     render_distance.clamp(2, i32::from(i8::MAX)) as i8
+ }
+ 
+diff --git a/crates/horizon-client/src/game/network/remote/screens.rs b/crates/horizon-client/src/game/network/remote/screens.rs
+index 5df25ee..05c41bd 100644
+--- a/crates/horizon-client/src/game/network/remote/screens.rs
++++ b/crates/horizon-client/src/game/network/remote/screens.rs
+@@ -153,8 +153,9 @@ impl Game<'_> {
+         use horizon_client::level_loading::Reason;
+         self.remote.as_ref().is_some_and(|r| {
+             if r.level_load.is_active() {
+-                // The portal screens have no panorama, so no blur.
+-                r.level_load.reason == Reason::Other
++                // The portal screens and custom mod transition screens draw their own backdrop:
++                // skip the title panorama and Gaussian blur behind them (`ADR-0012`).
++                r.level_load.reason == Reason::Other && r.level_load.transition_screen().is_none()
+             } else {
+                 self.player.is_none()
+             }
+diff --git a/crates/horizon-client/src/game/network/remote/skins.rs b/crates/horizon-client/src/game/network/remote/skins.rs
+index c43fd42..1910cfd 100644
+--- a/crates/horizon-client/src/game/network/remote/skins.rs
++++ b/crates/horizon-client/src/game/network/remote/skins.rs
+@@ -198,6 +198,7 @@ impl Game<'_> {
+     }
+ 
+     pub(super) fn update_remote_skins_body(&mut self) {
++        self.poll_baf2_skin_bridge();
+         self.update_mannequin_skins();
+         let local = self.remote.as_ref().map(|r| r.profile);
+         // The standalone replay's own session: its player wears what the recording kept, not
+@@ -467,6 +468,15 @@ impl Game<'_> {
+                 .collect()
+         });
+         for uuid in others {
++            if let Some(baf2) = horizon_client::skins::remote_baf2_look(uuid) {
++                let at = format!("baf2skin/{uuid:032x}/r{}", baf2.revision);
++                self.keep_skin(&at, || baf2.rgba.clone());
++                if baf2.slim {
++                    slim.insert(uuid);
++                }
++                resolved.push((uuid, at));
++                continue;
++            }
+             let Some(look) = horizon_protocol::eagler::other_look(uuid) else {
+                 continue;
+             };
+diff --git a/crates/horizon-client/src/game/network/remote/tick.rs b/crates/horizon-client/src/game/network/remote/tick.rs
+index 0ce18d3..3b50a18 100644
+--- a/crates/horizon-client/src/game/network/remote/tick.rs
++++ b/crates/horizon-client/src/game/network/remote/tick.rs
+@@ -219,6 +219,7 @@ impl Game<'_> {
+             .as_ref()
+             .is_some_and(|r| r.level_load.is_active());
+         let playing = self.screen == Screen::Playing && !loading && !self.dialog_open();
++        let can_move = !loading && !self.dialog_open() && self.menu_allows_movement();
+         let external_server = self.input_is_external_multiplayer();
+         let (stick, bypass_square_movement, stick_keys) = if playing {
+             self.input_move_for_tick(external_server)
+@@ -226,7 +227,15 @@ impl Game<'_> {
+             self.input_move_rest();
+             (None, false, None)
+         };
+-        let held = |action| playing && self.keys.held(action);
++        let held = |action: Action| {
++            if playing {
++                self.keys.held(action)
++            } else if can_move {
++                self.keys.held(action) || self.physical_action_held(action)
++            } else {
++                false
++            }
++        };
+         let mut keys = Keys {
+             forward: held(Action::Forward),
+             backward: held(Action::Back),
+@@ -240,7 +249,7 @@ impl Game<'_> {
+             stick: None,
+         }
+         .with_stick(stick, stick_keys);
+-        if playing {
++        if can_move {
+             self.native_movement_keys(&mut keys.sprint, &mut keys.shift);
+         }
+         // On a server (not this game's own server thread), the stick moves as the keys it sets do
+@@ -537,4 +546,84 @@ impl Game<'_> {
+         self.remote_send_state(input | u8::from(auto_jumped) << 4);
+         Ok(())
+     }
++
++    /// Whether player movement (WASD / Jump / Sneak / Sprint) is allowed on the current screen.
++    /// Keeps movement active while non-typing menus are open (camera & clicks stay locked to
++    /// `Screen::Playing`), while strictly blocking movement whenever any text input, chat,
++    /// sign/book editor, rebinding capture, or modal prompt has focus.
++    fn menu_allows_movement(&self) -> bool {
++        if self.title.is_some()
++            || self.sleeping.is_some()
++            || self.sign_edit.is_some()
++            || self.book.is_some()
++            || self.command_prompt.is_some()
++            || self.link_prompt.is_some()
++            || self.code_of_conduct.is_some()
++            || self.server_packs.prompt.is_some()
++            || self.dialog_open()
++        {
++            return false;
++        }
++        match self.screen {
++            Screen::Playing
++            | Screen::Paused
++            | Screen::SkinManager
++            | Screen::Advancements
++            | Screen::Stats
++            | Screen::Friends
++            | Screen::ServerLinks
++            | Screen::EmoteWheel
++            | Screen::GameModeSwitcher
++            | Screen::HudEditor => true,
++            Screen::Mod => !horizon_os::mod_text_input_active(),
++            Screen::Inventory => {
++                !self.recipe_search_focused()
++                    && !self.station_typing()
++                    && !self.mod_browser_typing()
++            }
++            Screen::Creative => {
++                !self.creative_screen.tab().search && !self.mod_browser_typing()
++            }
++            Screen::Options => {
++                !self.ui.options.typing()
++                    && self.ui.options.selected_key.is_none()
++                    && self.ui.options.selected_pad_action.is_none()
++            }
++            Screen::Auth => !self.auth_ui.typing(),
++            Screen::Chat
++            | Screen::Dead
++            | Screen::Win
++            | Screen::CommandBlock
++            | Screen::BlockEditor
++            | Screen::DebugOptions
++            | Screen::WorldOptions
++            | Screen::Social
++            | Screen::ConfirmLink
++            | Screen::DialogWarning
++            | Screen::DemoIntro
++            | Screen::Studio => false,
++        }
++    }
++
++    /// Reads a movement `Action` directly from `self.physical_keys` translated through the
++    /// player's active keybindings (including AZERTY / custom remaps) while a menu is open.
++    fn physical_action_held(&self, action: Action) -> bool {
++        let target = match action {
++            Action::Forward => winit::keyboard::KeyCode::KeyW,
++            Action::Back => winit::keyboard::KeyCode::KeyS,
++            Action::Left => winit::keyboard::KeyCode::KeyA,
++            Action::Right => winit::keyboard::KeyCode::KeyD,
++            Action::Jump => winit::keyboard::KeyCode::Space,
++            Action::Sneak => winit::keyboard::KeyCode::ShiftLeft,
++            Action::Sprint => winit::keyboard::KeyCode::ControlLeft,
++            _ => return false,
++        };
++        self.physical_keys.iter().any(|&phys| {
++            self.settings
++                .keys
++                .translate_all(phys)
++                .into_iter()
++                .any(|mapped| mapped == Ok(target))
++        })
++    }
+ }
+diff --git a/crates/horizon-client/src/game/network/server_links.rs b/crates/horizon-client/src/game/network/server_links.rs
+index 44f2872..c8e1063 100644
+--- a/crates/horizon-client/src/game/network/server_links.rs
++++ b/crates/horizon-client/src/game/network/server_links.rs
+@@ -101,6 +101,7 @@ fn link_label(link: &ServerLink) -> Text {
+ 
+ /// `serverLinks.findKnownType(KnownLinkType.BUG_REPORT)`: the first known link whose type reads
+ /// as `report_bug` (ByIdMap.ZERO reads unknown ids as it too).
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+ fn bug_report_link(links: &[ServerLink]) -> Option<&str> {
+     links
+         .iter()
+@@ -163,31 +164,42 @@ impl Game<'_> {
+     /// folder's `debug/` (`PacketUtils.fillCrashReport`'s `Connection` details with it), and
+     /// the disconnect screen gets its path and the server's `bug_report` link.
+     pub(super) fn store_disconnection_report(&mut self, error: &str) {
+-        let bug_report = bug_report_link(self.server_links()).map(str::to_owned);
+-        // PacketListener.fillCrashReport, then fillListenerSpecificCrashDetails.
+-        let server_type = if self.integrated.is_some() {
+-            "<none>"
+-        } else if self.realm_session {
+-            "REALM"
+-        } else if self.server_is_lan() {
+-            "LAN"
+-        } else {
+-            "OTHER"
+-        };
+-        let mut connection = vec![("Flow".to_owned(), "CLIENTBOUND".to_owned())];
+-        if let Some(remote) = &self.remote {
+-            connection.push(("Is Local".into(), (!remote.external_server).to_string()));
+-            connection.push(("Server type".into(), server_type.into()));
+-            connection.push(("Server brand".into(), remote.brand.clone()));
++        #[cfg(target_arch = "wasm32")]
++        {
++            // Web build: never write local VFS crash-report files or attach "Open Report Directory" /
++            // "Report to Server" buttons on the disconnect screen. Keep technical details in console logs only.
++            log::warn!("Minefactory disconnect diagnostic: {error}");
++            self.disconnect_details = None;
++            return;
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let bug_report = bug_report_link(self.server_links()).map(str::to_owned);
++            // PacketListener.fillCrashReport, then fillListenerSpecificCrashDetails.
++            let server_type = if self.integrated.is_some() {
++                "<none>"
++            } else if self.realm_session {
++                "REALM"
++            } else if self.server_is_lan() {
++                "LAN"
++            } else {
++                "OTHER"
++            };
++            let mut connection = vec![("Flow".to_owned(), "CLIENTBOUND".to_owned())];
++            if let Some(remote) = &self.remote {
++                connection.push(("Is Local".into(), (!remote.external_server).to_string()));
++                connection.push(("Server type".into(), server_type.into()));
++                connection.push(("Server brand".into(), remote.brand.clone()));
++            }
++            let game_dir = horizon_os::env::current_dir().unwrap_or_default();
++            let report = horizon_client::crash::save_disconnect_report(
++                &game_dir,
++                error,
++                &connection,
++                bug_report.as_deref(),
++            );
++            self.disconnect_details = Some(DisconnectDetails { report, bug_report });
+         }
+-        let game_dir = horizon_os::env::current_dir().unwrap_or_default();
+-        let report = horizon_client::crash::save_disconnect_report(
+-            &game_dir,
+-            error,
+-            &connection,
+-            bug_report.as_deref(),
+-        );
+-        self.disconnect_details = Some(DisconnectDetails { report, bug_report });
+     }
+     /// `connection.serverLinks()`: the links the open server sent (empty for
+     /// a world without a connection or one that sent none).
+diff --git a/crates/horizon-client/src/game/runtime/agent/mod.rs b/crates/horizon-client/src/game/runtime/agent/mod.rs
+index 2396c10..922d4ba 100644
+--- a/crates/horizon-client/src/game/runtime/agent/mod.rs
++++ b/crates/horizon-client/src/game/runtime/agent/mod.rs
+@@ -497,6 +497,8 @@ impl Game<'_> {
+             Screen::Friends => "friends",
+             Screen::Social => "social",
+             Screen::ServerLinks => "server-links",
++            Screen::SkinManager => "skin-manager",
++            Screen::Auth => "auth",
+             Screen::ConfirmLink => "confirm-link",
+             Screen::DialogWarning => "dialog-warning",
+             Screen::DemoIntro => "demo-intro",
+diff --git a/crates/horizon-client/src/game/runtime/control.rs b/crates/horizon-client/src/game/runtime/control.rs
+index 2cc0982..5c1905a 100644
+--- a/crates/horizon-client/src/game/runtime/control.rs
++++ b/crates/horizon-client/src/game/runtime/control.rs
+@@ -1745,6 +1745,8 @@ impl Game<'_> {
+             Screen::Friends => "friends",
+             Screen::Social => "social",
+             Screen::ServerLinks => "server-links",
++            Screen::SkinManager => "skin-manager",
++            Screen::Auth => "auth",
+             Screen::ConfirmLink => "confirm-link",
+             Screen::DialogWarning => "dialog-warning",
+             Screen::DemoIntro => "demo-intro",
+diff --git a/crates/horizon-client/src/game/runtime/event_loop.rs b/crates/horizon-client/src/game/runtime/event_loop.rs
+index 8dbb7ba..9b2b9a8 100644
+--- a/crates/horizon-client/src/game/runtime/event_loop.rs
++++ b/crates/horizon-client/src/game/runtime/event_loop.rs
+@@ -18,6 +18,15 @@ pub(super) fn web_wait(redraw_asked: bool) -> ControlFlow {
+     ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(after))
+ }
+ 
++/// How long a hidden page's loop sleeps between the frames it runs for itself
++/// (`synthesizes_the_frame`). Four a second answer the server, keep its packets
++/// from piling up and leave the ticks a frame owes (five) under the ten one may
++/// run, for a fraction of the drawing nobody sees.
++#[cfg(target_arch = "wasm32")]
++pub(super) fn web_wait_hidden() -> ControlFlow {
++    ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(250))
++}
++
+ /// A successful frame only permits polling until the next idle iteration. If
+ /// the compositor stops delivering redraws, the old result must not keep the
+ /// loop spinning indefinitely. Offscreen frames are driven by the loop itself.
+diff --git a/crates/horizon-client/src/game/runtime/loading_screen.rs b/crates/horizon-client/src/game/runtime/loading_screen.rs
+index eb6c685..e87c7f4 100644
+--- a/crates/horizon-client/src/game/runtime/loading_screen.rs
++++ b/crates/horizon-client/src/game/runtime/loading_screen.rs
+@@ -23,6 +23,46 @@ pub(super) fn leave_fullscreen_after(
+     }
+ }
+ 
++/// A hidden tab's frames come from the loop's own waits (`synthesizes_the_frame`), and the
++/// browser holds a hidden page's timers back: to once a second, then once a minute after five
++/// minutes hidden, which answers no keep-alive in time. A worker's timers are not held back,
++/// so while the page is hidden the waits are woken from one (winit's `Worker` strategy; the
++/// page must allow `blob:` workers). Shown, the waits stay the browser's own, as before.
++#[cfg(target_arch = "wasm32")]
++fn wake_a_hidden_page_from_a_worker(event_loop: &ActiveEventLoop) {
++    use winit::platform::web::{ActiveEventLoopExtWebSys, WaitUntilStrategy};
++    let wanted = if horizon_os::web::page_hidden() {
++        WaitUntilStrategy::Worker
++    } else {
++        WaitUntilStrategy::Scheduler
++    };
++    if event_loop.wait_until_strategy() != wanted {
++        event_loop.set_wait_until_strategy(wanted);
++    }
++}
++
++/// Whether winit's web backend sends this event with the window's canvas borrowed: its
++/// `visibilitychange` listener and its resize observer keep the borrow for the whole turn
++/// of the loop, `about_to_wait` included (winit 0.30.13, `event_loop/runner.rs` and
++/// `window_target.rs`). Changing the cursor borrows the canvas mutably: done on such a turn
++/// it panics ("RefCell already borrowed") and the page keeps its last image.
++#[cfg(target_arch = "wasm32")]
++fn sent_with_the_canvas_held(event: &WindowEvent) -> bool {
++    matches!(
++        event,
++        WindowEvent::Occluded(_) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
++    )
++}
++
++#[cfg(target_arch = "wasm32")]
++thread_local! {
++    /// The turn under way carries an event of `sent_with_the_canvas_held`.
++    static CANVAS_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// The events of such a turn, in order: the game gets them on the next one.
++    static HELD_EVENTS: std::cell::RefCell<Vec<(WindowId, WindowEvent)>> =
++        const { std::cell::RefCell::new(Vec::new()) };
++}
++
+ pub(super) fn run_event_loop(mut game: Game<'_>) -> Result<()> {
+     if game.options.headless {
+         // No display to open winit's loop on: the game's own loop.
+@@ -80,6 +120,7 @@ pub(super) struct Loading {
+     pub(super) ui_at: Option<Instant>,
+     pub(super) title_drawn: bool,
+     pub(super) menu: startup_menu::StartupMenu,
++    pub(super) cursor_icon: horizon_client::widgets::Cursor,
+     pub(super) error: Option<Box<dyn std::error::Error>>,
+     /// The first renderer, while the browser opens its device.
+     #[cfg(target_arch = "wasm32")]
+@@ -104,14 +145,20 @@ impl Loading {
+         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
+         let fullscreen =
+             self.settings.fullscreen || self.options.as_ref().is_some_and(|o| o.fullscreen);
+-        let size = self
++        let raw_size = self
+             .options
+             .as_ref()
+-            .map_or([1280, 720], |o| o.window_size)
+-            .map(f64::from);
++            .map_or([1280, 720], |o| o.window_size);
++        #[cfg(target_arch = "wasm32")]
++        let raw_size = if raw_size == [1280, 720] {
++            horizon_os::web::viewport_size()
++        } else {
++            raw_size
++        };
++        let size = raw_size.map(f64::from);
+         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
+         let attributes =
+-            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
++            horizon_client::window::with_icon(Window::default_attributes().with_title("Minefactory"));
+         // The canvas goes into the page.
+         #[cfg(target_arch = "wasm32")]
+         let attributes =
+@@ -291,6 +338,13 @@ impl Loading {
+         }
+         // The title frame's wait starts once its renderer is built.
+         self.ui_at = Some(Instant::now());
++        // On WebGPU, `release_surface()` + `loading_renderer()` reconfigures the canvas
++        // swapchain (clearing it to transparent). Present the first real title/connecting
++        // frame synchronously in the same turn so the compositor never flashes blank.
++        #[cfg(target_arch = "wasm32")]
++        if !offscreen && !horizon_os::web::page_hidden() {
++            self.draw();
++        }
+     }
+     pub(super) fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+         // The loop may run once more after exit(): keep the first error, the
+@@ -364,6 +418,12 @@ impl Loading {
+         ));
+     }
+     pub(super) fn draw(&mut self) {
++        #[cfg(target_arch = "wasm32")]
++        if !self.options.as_ref().is_some_and(|o| o.offscreen)
++            && (horizon_os::web::page_hidden() || self.gui.is_none())
++        {
++            return;
++        }
+         let Some(size) = self
+             .renderer
+             .as_ref()
+@@ -374,15 +434,28 @@ impl Loading {
+         let mut batch = HudBatch::new(size, self.settings.gui_scale_inputs());
+         self.draw_menu(&mut batch);
+         self.menu.frame_drawn((batch.width, batch.height));
++        self.apply_loading_cursor_icon();
+         let mut frame = loading_frame(&batch);
++        if self.gui.is_some() && self.menu.wants_blur() {
++            let radius = self.settings.menu_blur as f32;
++            if radius >= 1.0 {
++                frame.menu_blur = Some(radius);
++            }
++        }
+         frame.yaw = self.panorama_rotation.update(
+             self.started.elapsed().as_secs_f32(),
+             self.settings.file.double("panoramaScrollSpeed") as f32,
+         );
+         if let Some(renderer) = &mut self.renderer {
+             match renderer.render(&frame) {
+-                Ok(true) if self.gui.is_some() && self.menu.pending.is_none() => {
+-                    self.title_drawn = true;
++                Ok(true) => {
++                    #[cfg(target_arch = "wasm32")]
++                    if self.gui.is_some() {
++                        horizon_os::web::frame_presented();
++                    }
++                    if self.gui.is_some() && self.menu.pending.is_none() {
++                        self.title_drawn = true;
++                    }
+                 }
+                 Ok(_) => {}
+                 Err(e) => log::warn!("Horizon: loading screen frame failed: {e}"),
+@@ -397,6 +470,31 @@ impl Loading {
+             );
+         }
+     }
++    fn apply_loading_cursor_icon(&mut self) {
++        use horizon_client::widgets::Cursor;
++        let wanted = horizon_client::widgets::take_cursor();
++        let effective = if self.settings.allow_cursor_changes {
++            wanted
++        } else {
++            Cursor::Arrow
++        };
++        if effective == self.cursor_icon {
++            return;
++        }
++        if let Some(window) = &self.window {
++            window.set_cursor(match effective {
++                Cursor::Arrow => winit::window::CursorIcon::Default,
++                Cursor::PointingHand => winit::window::CursorIcon::Pointer,
++                Cursor::Ibeam => winit::window::CursorIcon::Text,
++                Cursor::NotAllowed => winit::window::CursorIcon::NotAllowed,
++                Cursor::ResizeNs => winit::window::CursorIcon::NsResize,
++                Cursor::ResizeEw => winit::window::CursorIcon::EwResize,
++                Cursor::Grab => winit::window::CursorIcon::Grab,
++                Cursor::Grabbing => winit::window::CursorIcon::Grabbing,
++            });
++        }
++        self.cursor_icon = effective;
++    }
+     pub(super) fn finish(
+         &mut self,
+         mut loaded: Loaded,
+@@ -407,7 +505,11 @@ impl Loading {
+         // StartupMenu owns world selection until it can hand it to Game.
+         options.world = None;
+         options.server = None;
+-        let gui = self.gui.take().ok_or("missing menu bundle")?;
++        let gui = loaded
++            .gui
++            .take()
++            .or_else(|| self.gui.take())
++            .ok_or("missing menu bundle")?;
+         let window = self.window.clone().ok_or("window closed")?;
+         // Keep the loader's device and swap in the real textures in one step. The loading
+         // screen draws no frame after this: its atlas texture is freed before the world
+@@ -500,6 +602,20 @@ impl Loading {
+         }
+         game.apply_settings();
+         game.previous = Instant::now();
++        // If an auto-rejoin / `--server` entry is already queued and world resources are
++        // loaded, start the server connection BEFORE presenting the handoff frame so we
++        // transition straight into ConnectScreen with zero flash of Mode::Main or black canvas.
++        if game.rest_loader.is_none() && game.pending_entry.is_some() {
++            if let Err(error) = game.resume_world_entry() {
++                log::warn!("Horizon: handoff world entry failed: {error}");
++            }
++        }
++        #[cfg(target_arch = "wasm32")]
++        if !game.options.offscreen && !horizon_os::web::page_hidden() {
++            if let Ok(true) = game.render_frame() {
++                horizon_os::web::frame_presented();
++            }
++        }
+         // Minecraft.onGameLoadFinished: a start that made it this far is clean.
+         game.settings.file.set(
+             "startedCleanly",
+@@ -522,6 +638,20 @@ pub(super) enum App {
+     Loading(Box<Loading>),
+     Ready(Box<dyn GameApp<'static>>),
+ }
++impl App {
++    fn deliver(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
++        match self {
++            App::Loading(loading) => loading.window_event(event_loop, id, event),
++            App::Ready(game) => game.window_event(event_loop, id, event),
++        }
++    }
++    #[cfg(target_arch = "wasm32")]
++    fn deliver_held_events(&mut self, event_loop: &ActiveEventLoop) {
++        for (id, event) in HELD_EVENTS.take() {
++            self.deliver(event_loop, id, event);
++        }
++    }
++}
+ impl ApplicationHandler for App {
+     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+         match self {
+@@ -530,10 +660,18 @@ impl ApplicationHandler for App {
+         }
+     }
+     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+-        match self {
+-            App::Loading(loading) => loading.window_event(event_loop, id, event),
+-            App::Ready(game) => game.window_event(event_loop, id, event),
++        #[cfg(target_arch = "wasm32")]
++        {
++            if sent_with_the_canvas_held(&event) {
++                CANVAS_HELD.set(true);
++            }
++            if CANVAS_HELD.get() {
++                HELD_EVENTS.with_borrow_mut(|held| held.push((id, event)));
++                return;
++            }
++            self.deliver_held_events(event_loop);
+         }
++        self.deliver(event_loop, id, event);
+     }
+     fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+         if let App::Ready(game) = self {
+@@ -541,6 +679,19 @@ impl ApplicationHandler for App {
+         }
+     }
+     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
++        #[cfg(target_arch = "wasm32")]
++        wake_a_hidden_page_from_a_worker(event_loop);
++        // The game's idle work opens the pause menu, runs a hidden tab's frames, and so
++        // changes the cursor: it waits for the next turn, which the timer starts at once
++        // with the canvas free.
++        #[cfg(target_arch = "wasm32")]
++        {
++            if CANVAS_HELD.take() {
++                event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now()));
++                return;
++            }
++            self.deliver_held_events(event_loop);
++        }
+         enum Step {
+             Waiting,
+             Ready(Box<dyn GameApp<'static>>),
+@@ -589,17 +740,20 @@ impl ApplicationHandler for App {
+         if let App::Ready(game) = self {
+             game.exiting(event_loop);
+         }
+-        // On the web `run_app` never returns to `run`, which reports the error.
++        // On the web `run_app` never returns to `run`, which reports the error. The
++        // loop has ended and the canvas keeps its last frame: the page's shell says so.
+         #[cfg(target_arch = "wasm32")]
+         match self {
+             App::Loading(loading) => {
+                 if let Some(e) = &loading.error {
+                     log::error!("Horizon: {e}");
++                    horizon_os::web::fatal(&format!("Horizon: {e}"));
+                 }
+             }
+             App::Ready(game) => {
+                 if let Some(e) = &game.game().error {
+                     log::error!("Horizon: {e}");
++                    horizon_os::web::fatal(&format!("Horizon: {e}"));
+                 }
+             }
+         }
+diff --git a/crates/horizon-client/src/game/runtime/loading_window.rs b/crates/horizon-client/src/game/runtime/loading_window.rs
+index 7669e25..8af7350 100644
+--- a/crates/horizon-client/src/game/runtime/loading_window.rs
++++ b/crates/horizon-client/src/game/runtime/loading_window.rs
+@@ -186,9 +186,14 @@ pub(super) async fn open_loading_renderer(
+     static FORCEFIELD: [u8; 4] = [0; 4];
+     static EMPTY_HUD: [u8; 4] = [0, 0, 0, 255];
+     static EMPTY_GLINT: [u8; 4] = [0; 4];
+-    let panorama = panorama
+-        .cloned()
+-        .unwrap_or_else(|| Arc::new(horizon_client::gfx::panorama::Faces::colour([0; 4])));
++    let panorama = panorama.cloned().unwrap_or_else(|| {
++        let placeholder = if cfg!(target_arch = "wasm32") {
++            [11, 16, 27, 255]
++        } else {
++            [0; 4]
++        };
++        Arc::new(horizon_client::gfx::panorama::Faces::colour(placeholder))
++    });
+     // `pixels()`: the loading screen keeps them compressed once its renderer has them.
+     let (pixels, width, height) = atlas.map_or((EMPTY_HUD.as_slice().into(), 1, 1), |a| {
+         (a.pixels(), a.width, a.height)
+diff --git a/crates/horizon-client/src/game/runtime/resource_loader.rs b/crates/horizon-client/src/game/runtime/resource_loader.rs
+index d493a58..fb72ed3 100644
+--- a/crates/horizon-client/src/game/runtime/resource_loader.rs
++++ b/crates/horizon-client/src/game/runtime/resource_loader.rs
+@@ -302,6 +302,7 @@ pub(super) fn run_loading(
+         ui_at: None,
+         title_drawn: false,
+         menu,
++        cursor_icon: horizon_client::widgets::Cursor::Arrow,
+         error: None,
+         #[cfg(target_arch = "wasm32")]
+         opening: None,
+diff --git a/crates/horizon-client/src/game/runtime/resource_tables.rs b/crates/horizon-client/src/game/runtime/resource_tables.rs
+index 4e749b9..4a63d7d 100644
+--- a/crates/horizon-client/src/game/runtime/resource_tables.rs
++++ b/crates/horizon-client/src/game/runtime/resource_tables.rs
+@@ -178,6 +178,26 @@ impl UiResources {
+             })
+         })
+     }
++    /// Fast minimal UI bundle for instant Title Screen mount before world assets finish loading:
++    /// packs only `gui` and `font` textures plus the 6 title panorama faces.
++    pub fn load_menu_only(root: &horizon_assets::resource_source::ResourceSource) -> Result<Self> {
++        horizon_os::thread::scope(|scope| {
++            let panorama = named_scope(scope, "panorama", || {
++                startup::time("ui.panorama", || {
++                    horizon_client::gfx::panorama::Faces::load(root, root)
++                })
++            });
++            let atlas = startup::time("ui.atlas_menu", || HudAtlas::build_menu_only(root));
++            let panorama = panorama
++                .join()
++                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
++            Ok(Self {
++                atlas: atlas?,
++                panorama: Arc::new(panorama),
++                splashes: Arc::from(""),
++            })
++        })
++    }
+     /// The title's splash pool from `stack` (`horizon_client::splashes::pool`).
+     pub fn with_splashes(
+         mut self,
+diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
+index 4232ba9..91790de 100644
+--- a/crates/horizon-client/src/game/runtime/window_handler.rs
++++ b/crates/horizon-client/src/game/runtime/window_handler.rs
+@@ -237,16 +237,28 @@ fn held_modifiers(
+ /// the window has no backlog to burst into one frame (#16735). Splitscreen paces
+ /// frames through the p1 game, and a scripted run counts the frames it asked for,
+ /// so neither synthesizes one.
++///
++/// `page_starved`: on the web, whether the browser gives the page no animation frames
++/// (its tab is hidden, or none came for a while); `None` off the web.
+ fn synthesizes_the_frame(
+     offscreen: bool,
+     paced_by_split: bool,
+     scripted: bool,
+     drew: bool,
++    page_starved: Option<bool>,
+ ) -> bool {
+-    // The page draws only on its animation frames (`web_wait`), which keep it in step with the
+-    // display: the idle loop turns every few milliseconds between them, and a frame it drew
+-    // itself would land off the display's beat.
+-    offscreen || (!cfg!(target_arch = "wasm32") && !paced_by_split && !scripted && !drew)
++    match page_starved {
++        // The page draws only on its animation frames (`web_wait`), which keep it in step
++        // with the display: the idle loop turns every few milliseconds between them, and a
++        // frame it drew itself would land off the display's beat. A hidden tab gets no
++        // animation frame at all, though, and a covered window few or none: waiting for
++        // one stopped the ticks, so the client read no packet and sent none (no keep-alive
++        // answer either) while the server's kept arriving, and coming back to the tab had
++        // the whole backlog to burst into one frame. Starved, the loop's own waits run
++        // the frames, as for a hidden window.
++        Some(starved) => offscreen || (starved && !paced_by_split && !scripted),
++        None => offscreen || (!paced_by_split && !scripted && !drew),
++    }
+ }
+ 
+ impl Game<'_> {
+@@ -266,10 +278,17 @@ impl Game<'_> {
+                 | WindowEvent::MouseWheel { .. }
+                 | WindowEvent::Ime(_)
+         );
++        #[cfg(target_arch = "wasm32")]
++        let frame = matches!(event, WindowEvent::RedrawRequested);
+         self.with_user_input(input, |game| {
+             game.handle_window_event_as(event_loop, id, event, origin);
+         });
+         self.forget_stale_native_title_request();
++        // The page's shell tells a game that stopped from one that runs by its frames.
++        #[cfg(target_arch = "wasm32")]
++        if frame {
++            horizon_os::web::frame_done();
++        }
+     }
+ 
+     pub(super) fn handle_window_event_as(
+@@ -556,12 +575,21 @@ impl Game<'_> {
+             ));
+             return;
+         }
++        // On the web, whether the browser holds the page's animation frames back: a
++        // hidden tab, or no frame for a while. Off the web there is no page.
++        #[cfg(target_arch = "wasm32")]
++        let page_hidden = horizon_os::web::page_hidden();
++        #[cfg(target_arch = "wasm32")]
++        let page_starved = Some(page_hidden || horizon_os::web::frame_overdue());
++        #[cfg(not(target_arch = "wasm32"))]
++        let page_starved = None;
+         if let Some(w) = &self.window {
+             if synthesizes_the_frame(
+                 self.options.offscreen,
+                 self.options.paced_by_split,
+                 self.scripted_run(),
+                 self.frame_drawn,
++                page_starved,
+             ) {
+                 // Offscreen frames don't wait for the window to be drawn: an
+                 // occluded window (a locked macOS session) gets no redraws.
+@@ -607,9 +635,11 @@ impl Game<'_> {
+         #[cfg(target_arch = "wasm32")]
+         {
+             self.frame_drawn = false;
+-            event_loop.set_control_flow(event_loop::web_wait(
+-                self.window.is_some() && !self.options.offscreen,
+-            ));
++            event_loop.set_control_flow(if page_hidden {
++                event_loop::web_wait_hidden()
++            } else {
++                event_loop::web_wait(self.window.is_some() && !self.options.offscreen)
++            });
+         }
+     }
+ }
+@@ -622,10 +652,17 @@ impl ApplicationHandler for Game<'_> {
+         debug_keys::warm_debug_cpu();
+         // The Window constructor: created fullscreen when options.txt or --fullscreen says so.
+         let fullscreen = self.settings.fullscreen || self.options.fullscreen;
+-        let size = self.options.window_size.map(f64::from);
++        let raw_size = self.options.window_size;
++        #[cfg(target_arch = "wasm32")]
++        let raw_size = if raw_size == [1280, 720] {
++            horizon_os::web::viewport_size()
++        } else {
++            raw_size
++        };
++        let size = raw_size.map(f64::from);
+         self.fullscreen = horizon_client::window::FullscreenState::new(fullscreen);
+         let attributes =
+-            horizon_client::window::with_icon(Window::default_attributes().with_title("Horizon"));
++            horizon_client::window::with_icon(Window::default_attributes().with_title("Minefactory"));
+         // The canvas goes into the page.
+         #[cfg(target_arch = "wasm32")]
+         let attributes =
+@@ -1250,18 +1287,35 @@ mod tests {
+         // redraws altogether; vanilla's loop keeps running frames regardless,
+         // so the ticks and the move packets never stop (#16735).
+         assert!(
+-            synthesizes_the_frame(false, false, false, false),
++            synthesizes_the_frame(false, false, false, false, None),
+             "the last request drew nothing"
+         );
+         // A window whose frames are coming asks the window, as before.
+-        assert!(!synthesizes_the_frame(false, false, false, true));
++        assert!(!synthesizes_the_frame(false, false, false, true, None));
+         // Offscreen always frames the loop itself.
+-        assert!(synthesizes_the_frame(true, false, false, false));
+-        assert!(synthesizes_the_frame(true, false, false, true));
++        assert!(synthesizes_the_frame(true, false, false, false, None));
++        assert!(synthesizes_the_frame(true, false, false, true, None));
+         // Splitscreen paces through the p1 game; a scripted run counts the
+         // frames it asked for.
+-        assert!(!synthesizes_the_frame(false, true, false, false));
+-        assert!(!synthesizes_the_frame(false, false, true, false));
++        assert!(!synthesizes_the_frame(false, true, false, false, None));
++        assert!(!synthesizes_the_frame(false, false, true, false, None));
++    }
++
++    #[test]
++    fn the_loop_frames_a_starved_page_and_leaves_a_shown_one_to_its_animation_frames() {
++        // Shown, the page's animation frames pace the game: the idle turns between
++        // them never draw, whether the last request drew or not.
++        assert!(!synthesizes_the_frame(false, false, false, false, Some(false)));
++        assert!(!synthesizes_the_frame(false, false, false, true, Some(false)));
++        // Hidden or covered, the browser sends no animation frame: the loop runs the
++        // frames, so the ticks, the packets read and the keep-alives answered never stop.
++        assert!(synthesizes_the_frame(false, false, false, false, Some(true)));
++        assert!(synthesizes_the_frame(false, false, false, true, Some(true)));
++        // A scripted run still counts the frames it asked for.
++        assert!(!synthesizes_the_frame(false, false, true, false, Some(true)));
++        assert!(!synthesizes_the_frame(false, true, false, false, Some(true)));
++        // Offscreen frames the loop itself on the page too.
++        assert!(synthesizes_the_frame(true, false, false, false, Some(false)));
+     }
+ 
+     #[test]
+diff --git a/crates/horizon-client/src/game/world/world_session.rs b/crates/horizon-client/src/game/world/world_session.rs
+index f69477d..5c59f9d 100644
+--- a/crates/horizon-client/src/game/world/world_session.rs
++++ b/crates/horizon-client/src/game/world/world_session.rs
+@@ -31,6 +31,7 @@ impl Game<'_> {
+                 event_loop.set_control_flow(ControlFlow::Poll);
+             }
+             Action::Options => self.open_options(true),
++            Action::Auth => self.open_auth_screen(true),
+             Action::Accessibility => {
+                 self.open_options_at(true, horizon_client::options_ui::Page::Accessibility)
+             }
+@@ -59,13 +60,19 @@ impl Game<'_> {
+                 address,
+                 lan,
+                 realm,
+-            } => self.connect_server_with_options(
+-                &address,
+-                &self.options.player_name(),
+-                None,
+-                lan,
+-                realm,
+-            )?,
++            } => {
++                let live_name = self
++                    .auth_ui
++                    .live_player_name()
++                    .unwrap_or_else(|| self.options.player_name());
++                self.connect_server_with_options(
++                    &address,
++                    &live_name,
++                    None,
++                    lan,
++                    realm,
++                )?
++            }
+             Action::DataPacks { dir, selected } => {
+                 self.keys.clear();
+                 self.set_screen(Screen::Options);
+diff --git a/crates/horizon-client/src/mod_content.rs b/crates/horizon-client/src/mod_content.rs
+index 16ea537..f3efc33 100644
+--- a/crates/horizon-client/src/mod_content.rs
++++ b/crates/horizon-client/src/mod_content.rs
+@@ -3800,7 +3800,10 @@ fn stamp(
+         "horizon mod content 7".to_owned(),
+         serde_json::to_string(inventory)?,
+     ];
++    #[cfg(not(target_arch = "wasm32"))]
+     parts.push(meta(&horizon_os::env::current_exe()?)?);
++    #[cfg(target_arch = "wasm32")]
++    parts.push("wasm32-browser".to_owned());
+     let base = horizon_os::env::absolute(base)?;
+     parts.push(
+         String::from_utf8_lossy(&fs::read(base.join("horizon-resources.json"))?).into_owned(),
+diff --git a/crates/horizon-client/src/motion.rs b/crates/horizon-client/src/motion.rs
+index 2a35413..7bf305a 100644
+--- a/crates/horizon-client/src/motion.rs
++++ b/crates/horizon-client/src/motion.rs
+@@ -1769,6 +1769,7 @@ impl MotionWorld<'_, '_, '_> {
+             input.z = 0.0;
+         }
+         self.jump_phase()?;
++        self.apply_baf2_conveyor_push();
+         let before_travel = self.player.bounds();
+         self.player_travel(input)?;
+         if self.player.block_effects {
+@@ -1800,6 +1801,78 @@ impl MotionWorld<'_, '_, '_> {
+         }
+         Ok(())
+     }
++    /// Minefactory native conveyor propulsion: standing on any `baf2:*` belt
++    /// smoothly carries the player along the belt direction (`Basic` / `Fast` / `Express` /
++    /// `Belt Lift` / `Belt Drop`). Holding Sneak (`shift_key_down`) anchors the player's feet.
++    fn apply_baf2_conveyor_push(&mut self) {
++        if self.player.flying || self.player.shift_key_down || self.player.health.dead_or_dying() {
++            return;
++        }
++        let pos = self.player.position;
++        let probes = [
++            BlockPos::containing(Vec3::new(pos.x, pos.y + 0.06, pos.z)),
++            BlockPos::containing(Vec3::new(pos.x, pos.y - 0.12, pos.z)),
++        ];
++        for probe in probes {
++            let state_id = self.block(probe);
++            let Some(state) = self.assets.registry.state(state_id) else {
++                continue;
++            };
++            let (speed, is_lift, is_drop) = match state.name.as_str() {
++                "baf2:conveyor_belt" | "baf2:belt_loader" | "baf2:splitter" | "baf2:sorting_gate" => (0.042, false, false),
++                "baf2:fast_belt" | "baf2:fast_loader" => (0.082, false, false),
++                "baf2:belt_drop" => (0.082, false, true),
++                "baf2:belt_lift" => (0.072, true, false),
++                "baf2:express_belt" | "baf2:express_loader" => (0.122, false, false),
++                _ => continue,
++            };
++            let max_h = if is_lift || is_drop { 1.05 } else { 0.36 };
++            if !self.player.ground.on_ground && (pos.y - f64::from(probe.y)) > max_h {
++                continue;
++            }
++            let facing = match state.properties.get("facing").map(String::as_str) {
++                Some(f) => f,
++                None => continue,
++            };
++            let (mut dx, mut dz) = match facing {
++                "north" => (0.0, -1.0),
++                "south" => (0.0, 1.0),
++                "east" => (1.0, 0.0),
++                "west" => (-1.0, 0.0),
++                _ => continue,
++            };
++            // Smoothly curve player motion around L-corner belts (`turn=left|right`)!
++            if let Some(turn @ ("left" | "right")) = state.properties.get("turn").map(String::as_str) {
++                let (ex, ez) = match (facing, turn) {
++                    ("north", "left") | ("south", "right") => (1.0, 0.0),
++                    ("north", "right") | ("south", "left") => (-1.0, 0.0),
++                    ("east", "left") | ("west", "right") => (0.0, 1.0),
++                    ("east", "right") | ("west", "left") => (0.0, -1.0),
++                    _ => (dx, dz),
++                };
++                // Blend entry->exit based on progress along entry axis inside the tile
++                let lx = pos.x - f64::from(probe.x) - 0.5;
++                let lz = pos.z - f64::from(probe.z) - 0.5;
++                let along_entry = (lx * ex + lz * ez + 0.5).clamp(0.0, 1.0);
++                let w_exit = along_entry;
++                let w_entry = 1.0 - w_exit;
++                let bx = ex * w_entry + dx * w_exit;
++                let bz = ez * w_entry + dz * w_exit;
++                let norm = (bx * bx + bz * bz).sqrt().max(1e-4);
++                dx = bx / norm;
++                dz = bz / norm;
++            }
++            self.player.velocity.x += dx * speed;
++            self.player.velocity.z += dz * speed;
++            if is_lift && self.player.velocity.y < 0.24 {
++                self.player.velocity.y = 0.24;
++            } else if is_drop && self.player.velocity.y > -0.14 {
++                self.player.velocity.y = self.player.velocity.y.min(-0.08);
++            }
++            break;
++        }
++    }
++
+     /// Refresh whether the player stands on a soul speed block, for the
+     /// `location_changed` enchantment effects (a server's player too, whose
+     /// client does the walking).
+diff --git a/crates/horizon-client/src/multiplayer.rs b/crates/horizon-client/src/multiplayer.rs
+index 28d4f9c..ab09f1f 100644
+--- a/crates/horizon-client/src/multiplayer.rs
++++ b/crates/horizon-client/src/multiplayer.rs
+@@ -233,6 +233,12 @@ impl DisconnectBack {
+     }
+     /// What pressing it asks the title screen to do.
+     fn outcome(self, saves: &Path) -> Outcome {
++        #[cfg(target_arch = "wasm32")]
++        {
++            let _ = saves;
++            return Outcome::Back;
++        }
++        #[cfg(not(target_arch = "wasm32"))]
+         match self {
+             Self::ServerList => Outcome::Open(Box::new(Screen::list(saves))),
+             Self::Realms => Outcome::Realms,
+@@ -1107,6 +1113,8 @@ impl Screen {
+                 ),
+             ],
+             Self::Disconnected {
++                title,
++                reason,
+                 retry,
+                 back,
+                 rejoin,
+@@ -1115,56 +1123,103 @@ impl Screen {
+                 bug_report,
+                 ..
+             } => {
+-                let extra = disconnected_extra_buttons(report, bug_report);
+-                let mut btn =
+-                    rejoin_layout(h, lines.get(), retry.is_some(), extra.len(), rejoin.offered)
+-                        .buttons;
+-                // DisconnectedScreen.init: Report to Server, then Open Report Directory, above
+-                // Back, 200 wide with 2 of padding around each.
+-                let mut v = Vec::new();
+-                for (id, key, fallback) in extra {
+-                    v.push(b(
+-                        half(w) - 100.0,
+-                        btn,
+-                        200.0,
+-                        &crate::lang::get_or(key, fallback),
+-                        true,
+-                        id,
+-                    ));
+-                    btn += 24.0;
++                #[cfg(target_arch = "wasm32")]
++                {
++                    let _ = (back, rejoin, report, bug_report, lines);
++                    let snap = current_web_reconnect_snapshot();
++                    let raw = reason_plain(reason);
++                    let copy = effective_web_disconnect_copy(*title, &raw, &snap);
++                    let footer_y = web_disconnected_footer_y(h);
++                    let row1_y = footer_y + 8.0;
++                    let row2_y = footer_y + 32.0;
++                    let cx = half(w);
++                    let primary_label = if snap.needs_reload
++                        || copy.kind == WebDisconnectKind::SessionExpired
++                    {
++                        crate::lang::get_or("minefactory.disconnect.btn.reload", "Reload Page")
++                    } else {
++                        crate::lang::get_or("minefactory.disconnect.btn.reconnect", "Reconnect Now")
++                    };
++                    let title_label =
++                        crate::lang::get_or("minefactory.disconnect.btn.title", "Title Screen");
++                    let mut out = Vec::with_capacity(3);
++                    if copy.kind.is_retriable() {
++                        let btn_w = if w >= 324.0 { 150.0 } else { 136.0 };
++                        let paused = if snap.active {
++                            snap.paused
++                        } else {
++                            retry.is_none()
++                        };
++                        let auto_label = if paused {
++                            crate::lang::get_or(
++                                "minefactory.disconnect.btn.resume_auto",
++                                "Resume Auto",
++                            )
++                        } else {
++                            crate::lang::get_or("minefactory.disconnect.btn.pause_auto", "Pause Auto")
++                        };
++                        out.push(b(cx - btn_w - 4.0, row1_y, btn_w, &primary_label, true, RECONNECT));
++                        out.push(b(cx + 4.0, row1_y, btn_w, &auto_label, true, AUTO_RECONNECT));
++                    } else {
++                        out.push(b(cx - 100.0, row1_y, 200.0, &primary_label, true, RECONNECT));
++                    }
++                    out.push(b(cx - 100.0, row2_y, 200.0, &title_label, true, 54));
++                    out
+                 }
+-                v.push(b(half(w) - 100.0, btn, 200.0, &back.label(), true, 54));
+-                if rejoin.offered {
+-                    v.push(b(
+-                        half(w) - 100.0,
+-                        btn + 24.0,
+-                        200.0,
+-                        &crate::lang::get_or("horizon.multiplayer.reconnect", "Reconnect"),
+-                        true,
+-                        RECONNECT,
+-                    ));
+-                    v.push(b(
+-                        half(w) - 100.0,
+-                        btn + 48.0,
+-                        200.0,
+-                        &auto_reconnect_label(rejoin.auto, retry.as_ref()),
+-                        true,
+-                        AUTO_RECONNECT,
+-                    ));
+-                } else if retry.is_some() {
+-                    v.push(b(
+-                        half(w) - 100.0,
+-                        btn + 24.0,
+-                        200.0,
+-                        &crate::lang::get_or(
+-                            "horizon.multiplayer.cancel_reconnecting",
+-                            "Cancel Reconnecting",
+-                        ),
+-                        true,
+-                        55,
+-                    ));
++                #[cfg(not(target_arch = "wasm32"))]
++                {
++                    let _ = (title, reason);
++                    let extra = disconnected_extra_buttons(report, bug_report);
++                    let mut btn =
++                        rejoin_layout(h, lines.get(), retry.is_some(), extra.len(), rejoin.offered)
++                            .buttons;
++                    // DisconnectedScreen.init: Report to Server, then Open Report Directory, above
++                    // Back, 200 wide with 2 of padding around each.
++                    let mut v = Vec::new();
++                    for (id, key, fallback) in extra {
++                        v.push(b(
++                            half(w) - 100.0,
++                            btn,
++                            200.0,
++                            &crate::lang::get_or(key, fallback),
++                            true,
++                            id,
++                        ));
++                        btn += 24.0;
++                    }
++                    v.push(b(half(w) - 100.0, btn, 200.0, &back.label(), true, 54));
++                    if rejoin.offered {
++                        v.push(b(
++                            half(w) - 100.0,
++                            btn + 24.0,
++                            200.0,
++                            &crate::lang::get_or("horizon.multiplayer.reconnect", "Reconnect"),
++                            true,
++                            RECONNECT,
++                        ));
++                        v.push(b(
++                            half(w) - 100.0,
++                            btn + 48.0,
++                            200.0,
++                            &auto_reconnect_label(rejoin.auto, retry.as_ref()),
++                            true,
++                            AUTO_RECONNECT,
++                        ));
++                    } else if retry.is_some() {
++                        v.push(b(
++                            half(w) - 100.0,
++                            btn + 24.0,
++                            200.0,
++                            &crate::lang::get_or(
++                                "horizon.multiplayer.cancel_reconnecting",
++                                "Cancel Reconnecting",
++                            ),
++                            true,
++                            55,
++                        ));
++                    }
++                    v
+                 }
+-                v
+             }
+             // ConfirmLinkScreen.addButtons: Yes, Copy to Clipboard and No, 100 wide, where the
+             // last draw laid them out under the link.
+@@ -1263,10 +1318,21 @@ impl Screen {
+                 get("horizon.multiplayer.join_friend", "Join a Friend"),
+             ),
+             // DisconnectedScreen: its title and the reason.
+-            Self::Disconnected { title, reason, .. } => ScreenInfo::new(
+-                "multiplayer/disconnected",
+-                join(&[&title.text(), &reason_plain(reason)]),
+-            ),
++            Self::Disconnected { title, reason, .. } => {
++                #[cfg(target_arch = "wasm32")]
++                {
++                    let snap = current_web_reconnect_snapshot();
++                    let copy = effective_web_disconnect_copy(*title, &reason_plain(reason), &snap);
++                    ScreenInfo::new("multiplayer/disconnected", join(&[&copy.title, &copy.body]))
++                }
++                #[cfg(not(target_arch = "wasm32"))]
++                {
++                    ScreenInfo::new(
++                        "multiplayer/disconnected",
++                        join(&[&title.text(), &reason_plain(reason)]),
++                    )
++                }
++            }
+             // ConfirmScreen: its title and its message, the link.
+             Self::ConfirmLink { url, .. } => ScreenInfo::new(
+                 "multiplayer/confirm_link",
+@@ -1810,26 +1876,131 @@ impl Screen {
+                 bug_report,
+                 ..
+             } => {
+-                // DisconnectedScreen: the reason wraps to width - 50, rendered in the language
+-                // the player has now, not the one it was resolved in.
+-                let reason = reason_plain(reason);
+-                let wrapped = wrap(&reason, (w.ceil() - 50.0).max(1.0), atlas);
+-                lines.set(wrapped.len());
+-                let l = rejoin_layout(
+-                    h,
+-                    wrapped.len(),
+-                    retry.is_some(),
+-                    disconnected_extra_buttons(report, bug_report).len(),
+-                    rejoin.offered,
+-                );
+-                centered(batch, &title.text(), l.title, rgba(170, 170, 170, 255));
+-                for (i, line) in wrapped.iter().enumerate() {
+-                    centered(batch, line, l.message + i as f32 * 9.0, u32::MAX);
++                #[cfg(target_arch = "wasm32")]
++                {
++                    let _ = (rejoin, report, bug_report);
++                    let snap = current_web_reconnect_snapshot();
++                    let raw = reason_plain(reason);
++                    let copy = effective_web_disconnect_copy(*title, &raw, &snap);
++
++                    // 1. Authentic native Horizon screen chrome (identical to Multiplayer / Options / AuthScreen):
++                    //    33px header bar, recessed `list_background` band framed by vanilla/Horizon
++                    //    `header_separator` & `footer_separator`, and 64px footer for crisp native buttons.
++                    let (w, h) = (w.ceil(), h.ceil());
++                    let footer_y = web_disconnected_footer_y(h);
++                    crate::ui::list_background(batch, atlas, HEADER, footer_y, false);
++                    centered(batch, &copy.title, ((HEADER - 9.0) / 2.0).floor(), u32::MAX);
++
++                    let max_text_w = (w - 48.0).clamp(160.0, 320.0);
++                    let wrapped_body = wrap(&copy.body, max_text_w, atlas);
++                    let body_lines = wrapped_body.len().max(1);
++                    lines.set(body_lines);
++
++                    let notice_text = snap.notice.trim();
++                    let wrapped_notice = if !notice_text.is_empty() {
++                        wrap(notice_text, max_text_w, atlas)
++                    } else {
++                        Vec::new()
++                    };
++
++                    let now = horizon_os::time::Instant::now();
++                    let millis = horizon_os::time::SystemTime::now()
++                        .duration_since(horizon_os::time::UNIX_EPOCH)
++                        .map_or(0, |d| d.as_millis());
++                    let fallback_secs = retry.as_ref().map(|r| r.seconds_left(now));
++                    let status = web_status_line(copy.kind, &snap, fallback_secs);
++                    let progress = web_progress_bar_state(copy.kind, &snap, millis);
++                    let show_dots = copy.kind.is_retriable()
++                        && !(snap.active && snap.paused)
++                        && (snap.active || retry.is_some());
++
++                    let layout = web_disconnected_layout(
++                        h,
++                        body_lines,
++                        wrapped_notice.len(),
++                        progress.is_some(),
++                        status.is_some(),
++                        show_dots,
++                    );
++
++                    // 2. Semantic Horizon status label + wrapped explanation inside the recessed band
++                    centered(batch, &copy.badge, layout.badge_y, copy.accent_rgba);
++                    for (i, line) in wrapped_body.iter().enumerate() {
++                        centered(
++                            batch,
++                            line,
++                            layout.body_y + i as f32 * 11.0,
++                            rgba(224, 224, 224, 255),
++                        );
++                    }
++                    for (i, line) in wrapped_notice.iter().enumerate() {
++                        centered(
++                            batch,
++                            line,
++                            layout.notice_y + i as f32 * 11.0,
++                            rgba(255, 224, 130, 255),
++                        );
++                    }
++
++                    // 3. Native Horizon 200x2 progress bar (matching `level_loading.rs:725`)
++                    if let Some(bar) = progress {
++                        let bar_w = 200.0_f32.min((w - 40.0).max(120.0));
++                        let bar_x = ((w - bar_w) * 0.5).floor();
++                        let bar_y = layout.progress_y;
++                        // Crisp 1px framed black track (vanilla/Horizon loading-bar aesthetic)
++                        batch.fill(
++                            atlas,
++                            bar_x - 1.0,
++                            bar_y - 1.0,
++                            bar_w + 2.0,
++                            4.0,
++                            rgba(255, 255, 255, 42),
++                        );
++                        batch.fill(atlas, bar_x, bar_y, bar_w, 2.0, rgba(0, 0, 0, 255));
++                        let seg_x = (bar_x + bar.start_frac * bar_w).floor();
++                        let seg_w = ((bar.end_frac - bar.start_frac) * bar_w).round().max(2.0);
++                        let clipped_w = seg_w.min((bar_x + bar_w - seg_x).max(0.0));
++                        if clipped_w > 0.0 {
++                            batch.fill(atlas, seg_x, bar_y, clipped_w, 2.0, bar.color_rgba);
++                        }
++                    }
++
++                    // 4. Live trace-calibrated phase + ETA line & native Horizon `loading_dots`
++                    if let Some((ref status_text, status_color)) = status {
++                        centered(batch, status_text, layout.status_y, status_color);
++                    }
++                    if show_dots {
++                        centered(
++                            batch,
++                            loading_dots(millis),
++                            layout.dots_y,
++                            rgba(160, 168, 184, 255),
++                        );
++                    }
+                 }
+-                // With Auto Reconnect's button, its label counts down instead.
+-                if let Some(r) = retry.as_ref().filter(|_| !rejoin.offered) {
+-                    let text = r.text(horizon_os::time::Instant::now());
+-                    centered(batch, &text, l.retry, rgba(170, 170, 170, 255));
++                #[cfg(not(target_arch = "wasm32"))]
++                {
++                    // DisconnectedScreen: the reason wraps to width - 50, rendered in the language
++                    // the player has now, not the one it was resolved in.
++                    let reason = reason_plain(reason);
++                    let wrapped = wrap(&reason, (w.ceil() - 50.0).max(1.0), atlas);
++                    lines.set(wrapped.len());
++                    let l = rejoin_layout(
++                        h,
++                        wrapped.len(),
++                        retry.is_some(),
++                        disconnected_extra_buttons(report, bug_report).len(),
++                        rejoin.offered,
++                    );
++                    centered(batch, &title.text(), l.title, rgba(170, 170, 170, 255));
++                    for (i, line) in wrapped.iter().enumerate() {
++                        centered(batch, line, l.message + i as f32 * 9.0, u32::MAX);
++                    }
++                    // With Auto Reconnect's button, its label counts down instead.
++                    if let Some(r) = retry.as_ref().filter(|_| !rejoin.offered) {
++                        let text = r.text(horizon_os::time::Instant::now());
++                        centered(batch, &text, l.retry, rgba(170, 170, 170, 255));
++                    }
+                 }
+             }
+             Self::ConfirmLink { url, buttons, .. } => {
+@@ -2131,7 +2302,7 @@ impl Screen {
+                     ..
+                 },
+                 Some(REPORT_TO_SERVER),
+-            ) => {
++            ) if !cfg!(target_arch = "wasm32") => {
+                 return Outcome::Open(Box::new(Self::ConfirmLink {
+                     url: url.clone(),
+                     parent: Box::new(self.clone()),
+@@ -2145,7 +2316,7 @@ impl Screen {
+                     ..
+                 },
+                 Some(OPEN_REPORT_DIR),
+-            ) => {
++            ) if !cfg!(target_arch = "wasm32") => {
+                 if let Some(dir) = report.parent() {
+                     return Outcome::OpenFolder(dir.to_owned());
+                 }
+@@ -2510,8 +2681,20 @@ impl Screen {
+             | Self::Friend {
+                 from_title: true, ..
+             } => Outcome::Back,
+-            // Where its button leads.
+-            Self::Disconnected { back, .. } => back.outcome(saves),
++            // Where its button leads (on web, Escape does not leave DisconnectedScreen to Main
++            // Menu, matching vanilla `DisconnectedScreen.shouldCloseOnEsc() == false`, so
++            // accidental Escape presses never abort auto-reconnect).
++            Self::Disconnected { back, .. } => {
++                #[cfg(target_arch = "wasm32")]
++                {
++                    let _ = (back, saves);
++                    Outcome::None
++                }
++                #[cfg(not(target_arch = "wasm32"))]
++                {
++                    back.outcome(saves)
++                }
++            }
+             // ConfirmScreen.keyPressed: Escape answers no.
+             Self::ConfirmDelete { list, .. } => Outcome::Open(list.clone()),
+             Self::ConfirmLink { parent, .. } => Outcome::Open(parent.clone()),
+@@ -2527,16 +2710,18 @@ fn shared_code(code: &str) -> Option<String> {
+         .then(|| code.to_owned())
+ }
+ 
+-/// Auto Reconnect's label: Off, the countdown's seconds, or On between
+-/// attempts (after the last one, or while connecting).
++/// Auto Reconnect's label: the countdown's seconds while an attempt is planned
++/// (the page plans one for a lost connection with the setting off too), else Off,
++/// or On between attempts (after the last one, or while connecting).
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+ fn auto_reconnect_label(on: bool, retry: Option<&crate::reconnect::Retry>) -> String {
+     let name = crate::lang::get_or("horizon.multiplayer.auto_reconnect", "Auto Reconnect");
+     match (on, retry) {
+-        (false, _) => format!("{name}: {}", crate::lang::get_or("options.off", "OFF")),
+-        (true, Some(r)) => format!(
++        (_, Some(r)) => format!(
+             "{name}: {}s",
+             r.seconds_left(horizon_os::time::Instant::now())
+         ),
++        (false, None) => format!("{name}: {}", crate::lang::get_or("options.off", "OFF")),
+         (true, None) => format!("{name}: {}", crate::lang::get_or("options.on", "ON")),
+     }
+ }
+@@ -2571,6 +2756,7 @@ pub(crate) fn direct_address(address: &str) -> String {
+     }
+ }
+ /// Y positions on the disconnect screen.
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+ struct DisconnectedLayout {
+     title: f32,
+     message: f32,
+@@ -2582,25 +2768,757 @@ struct DisconnectedLayout {
+ /// is `lines` rows of 9, so the buttons always sit below it.
+ /// `DisconnectedScreen.init`'s buttons above Back: Report to Server when the server sent a
+ /// `bug_report` link, Open Report Directory when a report was written; id, key and fallback.
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+ fn disconnected_extra_buttons(
+     report: &Option<PathBuf>,
+     bug_report: &Option<String>,
+ ) -> Vec<(u8, &'static str, &'static str)> {
+-    let mut extra = Vec::new();
+-    if bug_report.is_some() {
+-        extra.push((REPORT_TO_SERVER, "gui.report_to_server", "Report to Server"));
+-    }
+-    if report.is_some() {
+-        extra.push((
+-            OPEN_REPORT_DIR,
+-            "gui.open_report_dir",
+-            "Open Report Directory",
+-        ));
++    #[cfg(target_arch = "wasm32")]
++    {
++        let _ = (report, bug_report);
++        return Vec::new();
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        let mut extra = Vec::new();
++        if bug_report.is_some() {
++            extra.push((REPORT_TO_SERVER, "gui.report_to_server", "Report to Server"));
++        }
++        if report.is_some() {
++            extra.push((
++                OPEN_REPORT_DIR,
++                "gui.open_report_dir",
++                "Open Report Directory",
++            ));
++        }
++        extra
++    }
++}
++
++/// Player-friendly category for web disconnect screens (never leaks raw exceptions/codes).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum WebDisconnectKind {
++    ServerRestarting,
++    Maintenance,
++    Offline,
++    UpdateReady,
++    ConnectionLost,
++    ServerFull,
++    SessionExpired,
++    DuplicateLogin,
++    Moderation,
++    Notice,
++}
++
++impl WebDisconnectKind {
++    pub fn is_retriable(self) -> bool {
++        matches!(
++            self,
++            Self::ServerRestarting
++                | Self::Maintenance
++                | Self::Offline
++                | Self::UpdateReady
++                | Self::ConnectionLost
++                | Self::ServerFull
++        )
++    }
++
++    pub fn slug(self) -> &'static str {
++        match self {
++            Self::ServerRestarting => "server_restarting",
++            Self::Maintenance => "maintenance",
++            Self::Offline => "offline",
++            Self::UpdateReady => "update_ready",
++            Self::ConnectionLost => "connection_lost",
++            Self::ServerFull => "server_full",
++            Self::SessionExpired => "session_expired",
++            Self::DuplicateLogin => "duplicate_login",
++            Self::Moderation => "moderation",
++            Self::Notice => "notice",
++        }
++    }
++}
++
++/// Live readiness snapshot synchronized from `window.__minefactory.reconnectStateJson`.
++#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
++pub struct WebReconnectSnapshot {
++    #[serde(default)]
++    pub active: bool,
++    #[serde(default)]
++    pub phase: String,
++    #[serde(default)]
++    pub paused: bool,
++    #[serde(default)]
++    pub eta_secs: Option<u64>,
++    #[serde(default)]
++    pub expected_secs: Option<u64>,
++    #[serde(default)]
++    pub elapsed_secs: u64,
++    #[serde(default)]
++    pub overrun: bool,
++    #[serde(default)]
++    pub probes: u64,
++    #[serde(default)]
++    pub trigger_seq: u64,
++    #[serde(default)]
++    pub needs_reload: bool,
++    #[serde(default)]
++    pub offline: bool,
++    #[serde(default)]
++    pub notice: String,
++}
++
++static WEB_RECONNECT_SNAPSHOT: std::sync::OnceLock<Mutex<WebReconnectSnapshot>> =
++    std::sync::OnceLock::new();
++
++pub fn parse_web_reconnect_state(raw_json: &str) -> Option<WebReconnectSnapshot> {
++    if raw_json.trim().is_empty() {
++        return None;
++    }
++    serde_json::from_str::<WebReconnectSnapshot>(raw_json).ok()
++}
++
++pub fn set_web_reconnect_snapshot(snap: WebReconnectSnapshot) {
++    let lock = WEB_RECONNECT_SNAPSHOT.get_or_init(|| Mutex::new(WebReconnectSnapshot::default()));
++    if let Ok(mut g) = lock.lock() {
++        *g = snap;
++    }
++}
++
++pub fn current_web_reconnect_snapshot() -> WebReconnectSnapshot {
++    let lock = WEB_RECONNECT_SNAPSHOT.get_or_init(|| Mutex::new(WebReconnectSnapshot::default()));
++    lock.lock().map(|g| g.clone()).unwrap_or_default()
++}
++
++/// Localized, sanitized copy and accent color rendered on the native Horizon web disconnect screen.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct WebDisconnectCopy {
++    pub kind: WebDisconnectKind,
++    pub badge: String,
++    pub title: String,
++    pub body: String,
++    pub accent_rgba: u32,
++}
++
++/// Segment of the native Horizon 200x2 loading progress bar on the disconnect screen.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct WebProgressBar {
++    pub start_frac: f32,
++    pub end_frac: f32,
++    pub color_rgba: u32,
++}
++
++/// Vertical geometry inside the recessed Horizon `list_background` band (`HEADER..footer_y`).
++#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
++#[derive(Clone, Copy, Debug, PartialEq)]
++struct WebDisconnectedLayout {
++    band_top: f32,
++    band_bottom: f32,
++    badge_y: f32,
++    body_y: f32,
++    notice_y: f32,
++    progress_y: f32,
++    status_y: f32,
++    dots_y: f32,
++}
++
++#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
++fn web_disconnected_footer_y(h: f32) -> f32 {
++    (h - FOOTER).max(HEADER + 72.0)
++}
++
++#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
++fn web_disconnected_layout(
++    h: f32,
++    body_lines: usize,
++    notice_lines: usize,
++    has_progress: bool,
++    has_status: bool,
++    has_dots: bool,
++) -> WebDisconnectedLayout {
++    let band_top = HEADER;
++    let band_bottom = web_disconnected_footer_y(h);
++    let body_h = body_lines.max(1) as f32 * 11.0;
++    let notice_h = if notice_lines > 0 {
++        6.0 + notice_lines as f32 * 11.0
++    } else {
++        0.0
++    };
++    let progress_h = if has_progress { 14.0 } else { 0.0 };
++    let status_h = if has_status { 14.0 } else { 0.0 };
++    let dots_h = if has_dots { 12.0 } else { 0.0 };
++    let content_h = 14.0 + body_h + notice_h + progress_h + status_h + dots_h;
++    let start_y = (band_top + ((band_bottom - band_top) - content_h) * 0.5)
++        .floor()
++        .max(band_top + 8.0);
++
++    let badge_y = start_y;
++    let body_y = badge_y + 15.0;
++    let notice_y = body_y + body_h + if notice_lines > 0 { 6.0 } else { 0.0 };
++    let progress_y = notice_y
++        + if notice_lines > 0 {
++            notice_lines as f32 * 11.0 + 10.0
++        } else {
++            10.0
++        };
++    let status_y = progress_y + if has_progress { 10.0 } else { 0.0 };
++    let dots_y = status_y + if has_status { 12.0 } else { 0.0 };
++
++    WebDisconnectedLayout {
++        band_top,
++        band_bottom,
++        badge_y,
++        body_y,
++        notice_y,
++        progress_y,
++        status_y,
++        dots_y,
++    }
++}
++
++/// Computes the native Horizon 200x2 progress bar state for the disconnect screen.
++pub fn web_progress_bar_state(
++    kind: WebDisconnectKind,
++    snap: &WebReconnectSnapshot,
++    millis: u128,
++) -> Option<WebProgressBar> {
++    if !kind.is_retriable() || (snap.active && snap.paused) {
++        return None;
++    }
++    let green = rgba(85, 255, 85, 255);
++    let gold = rgba(242, 179, 61, 255);
++    let aqua = rgba(85, 255, 255, 255);
++
++    if snap.active {
++        match snap.phase.as_str() {
++            "ready" | "connecting" | "update_ready" => {
++                return Some(WebProgressBar {
++                    start_frac: 0.0,
++                    end_frac: 1.0,
++                    color_rgba: green,
++                });
++            }
++            "starting" | "deploying" | "restarting" | "stopping" | "full" => {
++                if let Some(exp) = snap.expected_secs.filter(|&e| e > 0)
++                    && !snap.overrun
++                {
++                    let frac = ((snap.elapsed_secs as f32 + 0.5) / exp as f32).clamp(0.06, 0.94);
++                    return Some(WebProgressBar {
++                        start_frac: 0.0,
++                        end_frac: frac,
++                        color_rgba: if snap.phase == "full" { aqua } else { gold },
++                    });
++                }
++            }
++            _ => {}
++        }
++    }
++
++    // Calm back-and-forth sliding bar for indeterminate phases (maintenance, offline, overrun, probing)
++    let period_ms = 1800.0_f32;
++    let phase = ((millis % 1800) as f32) / period_ms;
++    let tri = if phase < 0.5 {
++        phase * 2.0
++    } else {
++        (1.0 - phase) * 2.0
++    };
++    let width = 0.28_f32;
++    let start = tri * (1.0 - width);
++    let color = match kind {
++        WebDisconnectKind::Offline | WebDisconnectKind::ConnectionLost | WebDisconnectKind::ServerFull => aqua,
++        _ => gold,
++    };
++    Some(WebProgressBar {
++        start_frac: start,
++        end_frac: start + width,
++        color_rgba: color,
++    })
++}
++
++/// Computes the localized status line & semantic color driven by live `/api/server/status` telemetry.
++pub fn web_status_line(
++    kind: WebDisconnectKind,
++    snap: &WebReconnectSnapshot,
++    fallback_secs_left: Option<u64>,
++) -> Option<(String, u32)> {
++    if !kind.is_retriable() {
++        return None;
++    }
++    let get = crate::lang::get_or;
++    let gold = rgba(255, 224, 130, 255);
++    let green = rgba(85, 255, 85, 255);
++    let aqua = rgba(130, 232, 255, 255);
++    let gray = rgba(170, 170, 170, 255);
++
++    if snap.active {
++        if snap.paused {
++            return Some((
++                get("minefactory.disconnect.paused", "Automatic reconnection paused."),
++                gray,
++            ));
++        }
++        if snap.needs_reload || snap.phase == "update_ready" {
++            return Some((
++                get(
++                    "minefactory.disconnect.status.update_ready",
++                    "Update ready — reloading page...",
++                ),
++                green,
++            ));
++        }
++        if snap.offline || snap.phase == "offline" {
++            return Some((
++                get(
++                    "minefactory.disconnect.status.offline",
++                    "Waiting for your internet connection to return...",
++                ),
++                aqua,
++            ));
++        }
++        return match snap.phase.as_str() {
++            "ready" | "connecting" => Some((
++                get(
++                    "minefactory.disconnect.status.ready",
++                    "Server ready — reconnecting now...",
++                ),
++                green,
++            )),
++            "maintenance" => Some((
++                get(
++                    "minefactory.disconnect.status.maintenance",
++                    "Planned maintenance — checking automatically every 12 s",
++                ),
++                gold,
++            )),
++            "deploying" => {
++                if let Some(eta) = snap.eta_secs.filter(|&s| s > 0) {
++                    let tpl = get(
++                        "minefactory.disconnect.status.deploying_eta",
++                        "Deploying update — estimated return in ~%s s",
++                    );
++                    Some((tpl.replace("%s", &eta.to_string()), gold))
++                } else {
++                    Some((
++                        get(
++                            "minefactory.disconnect.status.finishing",
++                            "Finishing server startup — reconnecting as soon as open",
++                        ),
++                        gold,
++                    ))
++                }
++            }
++            "starting" => {
++                if let Some(eta) = snap.eta_secs.filter(|&s| s > 0) {
++                    let tpl = get(
++                        "minefactory.disconnect.status.starting_eta",
++                        "Server starting — reconnecting in ~%s s",
++                    );
++                    Some((tpl.replace("%s", &eta.to_string()), gold))
++                } else {
++                    Some((
++                        get(
++                            "minefactory.disconnect.status.finishing",
++                            "Finishing server startup — reconnecting as soon as open",
++                        ),
++                        gold,
++                    ))
++                }
++            }
++            "restarting" | "stopping" => {
++                if let Some(eta) = snap.eta_secs.filter(|&s| s > 0) {
++                    let tpl = get(
++                        "minefactory.disconnect.status.restarting_eta",
++                        "Restarting server — estimated return in ~%s s",
++                    );
++                    Some((tpl.replace("%s", &eta.to_string()), gold))
++                } else {
++                    Some((
++                        get(
++                            "minefactory.disconnect.status.finishing",
++                            "Finishing server startup — reconnecting as soon as open",
++                        ),
++                        gold,
++                    ))
++                }
++            }
++            "full" => {
++                let secs = snap.eta_secs.unwrap_or(10).max(1);
++                let tpl = get(
++                    "minefactory.disconnect.status.full_eta",
++                    "Server full — retrying in ~%s s",
++                );
++                Some((tpl.replace("%s", &secs.to_string()), aqua))
++            }
++            _ => Some((
++                get(
++                    "minefactory.disconnect.status.probing",
++                    "Checking live server availability...",
++                ),
++                aqua,
++            )),
++        };
++    }
++
++    if let Some(secs) = fallback_secs_left {
++        let tpl = get(
++            "minefactory.disconnect.reconnecting_in",
++            "Reconnecting automatically in ~%s s...",
++        );
++        return Some((tpl.replace("%s", &secs.to_string()), gold));
++    }
++
++    Some((
++        get(
++            "minefactory.disconnect.status.exhausted",
++            "Automatic retries paused — click Reconnect to try again.",
++        ),
++        gray,
++    ))
++}
++
++/// Refines disconnect copy dynamically from live `/api/server/status` observations
++/// (e.g. upgrading a generic disconnect into Planned Maintenance, Rolling Update, Offline, or Update Ready).
++pub fn effective_web_disconnect_copy(
++    title: DisconnectTitle,
++    raw_reason: &str,
++    snap: &WebReconnectSnapshot,
++) -> WebDisconnectCopy {
++    let base = classify_web_disconnect(title, raw_reason);
++    if !base.kind.is_retriable() || !snap.active {
++        return base;
++    }
++    let get = crate::lang::get_or;
++    let gold = rgba(255, 170, 0, 255);
++    let green = rgba(85, 255, 85, 255);
++    let aqua = rgba(85, 255, 255, 255);
++
++    if snap.needs_reload || snap.phase == "update_ready" {
++        return WebDisconnectCopy {
++            kind: WebDisconnectKind::UpdateReady,
++            badge: get("minefactory.disconnect.badge.update_ready", "UPDATE READY"),
++            title: get("minefactory.disconnect.update_ready.title", "Game Update Ready"),
++            body: get(
++                "minefactory.disconnect.update_ready.body",
++                "A new game version is live. The page will reload automatically so you join with the latest assets.",
++            ),
++            accent_rgba: green,
++        };
++    }
++    if snap.offline || snap.phase == "offline" {
++        return WebDisconnectCopy {
++            kind: WebDisconnectKind::Offline,
++            badge: get("minefactory.disconnect.badge.offline", "OFFLINE"),
++            title: get("minefactory.disconnect.offline.title", "You Appear to Be Offline"),
++            body: get(
++                "minefactory.disconnect.offline.body",
++                "Check your internet connection. Minefactory will reconnect automatically as soon as you are back online.",
++            ),
++            accent_rgba: aqua,
++        };
++    }
++    if snap.phase == "maintenance" {
++        return WebDisconnectCopy {
++            kind: WebDisconnectKind::Maintenance,
++            badge: get(
++                "minefactory.disconnect.badge.maintenance",
++                "PLANNED MAINTENANCE",
++            ),
++            title: get(
++                "minefactory.disconnect.maintenance.title",
++                "Server Under Maintenance",
++            ),
++            body: get(
++                "minefactory.disconnect.maintenance.body",
++                "Minefactory is temporarily closed for planned maintenance. Your island and inventory are safely saved.",
++            ),
++            accent_rgba: gold,
++        };
++    }
++    if snap.phase == "deploying" {
++        return WebDisconnectCopy {
++            kind: WebDisconnectKind::ServerRestarting,
++            badge: get(
++                "minefactory.disconnect.badge.deploying",
++                "UPDATE IN PROGRESS",
++            ),
++            title: get(
++                "minefactory.disconnect.deploy.title",
++                "Server Update in Progress",
++            ),
++            body: get(
++                "minefactory.disconnect.deploy.body",
++                "A new Minefactory update is being deployed. Your island and inventory are safely saved.",
++            ),
++            accent_rgba: gold,
++        };
++    }
++    base
++}
++
++fn looks_technical_disconnect_text(lower: &str) -> bool {
++    const TECH_MARKERS: [&str; 28] = [
++        "internal exception",
++        "os error",
++        "io error",
++        "io::error",
++        "packeterror",
++        "network protocol error",
++        "erreur de protocole",
++        "end of stream",
++        "fin du flux",
++        "connection refused",
++        "connexion refusée",
++        "connection reset",
++        "broken pipe",
++        "unexpected eof",
++        "closed (",
++        "websocket",
++        "horizon-server",
++        ":25565",
++        "ws://",
++        "wss://",
++        "http://",
++        "https://",
++        "panic",
++        "stack",
++        "varint",
++        "decode",
++        "err(",
++        "0x",
++    ];
++    TECH_MARKERS.iter().any(|m| lower.contains(m))
++}
++
++fn sanitize_human_disconnect_message(raw: &str) -> Option<String> {
++    let cleaned = raw
++        .lines()
++        .map(str::trim)
++        .filter(|l| !l.is_empty())
++        .collect::<Vec<_>>()
++        .join(" ");
++    let lower = cleaned.to_lowercase();
++    if cleaned.is_empty() || looks_technical_disconnect_text(&lower) {
++        return None;
++    }
++    let truncated: String = cleaned.chars().take(200).collect();
++    Some(truncated)
++}
++
++/// Maps any raw disconnect reason/code into a calm, player-friendly, localized card on web.
++pub fn classify_web_disconnect(title: DisconnectTitle, raw_reason: &str) -> WebDisconnectCopy {
++    let trimmed = raw_reason.trim();
++    let lower = trimmed.to_lowercase();
++
++    let kind = if lower.contains("__mf:maintenance") || lower.contains("maintenance_mode") {
++        WebDisconnectKind::Maintenance
++    } else if lower.contains("__mf:offline") {
++        WebDisconnectKind::Offline
++    } else if lower.contains("__mf:server_restarting")
++        || lower.contains("server_shutdown")
++        || lower.contains("server closed")
++        || lower.contains("serveur fermé")
++        || lower.contains("le serveur a fermé")
++        || lower.contains("restart")
++        || lower.contains("redémarr")
++        || lower.contains("maintenance")
++        || lower.contains("end of stream")
++        || lower.contains("fin du flux")
++        || lower.contains("connection refused")
++        || lower.contains("connexion refusée")
++        || lower.contains("connection reset")
++        || lower.contains("broken pipe")
++        || lower.contains("unexpected eof")
++        || lower.contains("bad gateway")
++        || lower.contains("service unavailable")
++        || lower.contains("closed (1001)")
++        || lower.contains("closed (1006)")
++        || lower.contains("closed (1011)")
++        || lower.contains("closed (1012)")
++    {
++        WebDisconnectKind::ServerRestarting
++    } else if lower.contains("__mf:duplicate_login")
++        || lower.contains("duplicate_login")
++        || lower.contains("another location")
++        || lower.contains("autre endroit")
++    {
++        WebDisconnectKind::DuplicateLogin
++    } else if lower.contains("__mf:session_expired")
++        || lower.contains("invalid session")
++        || lower.contains("session invalide")
++        || lower.contains("session expir")
++        || lower.contains("failed to verify username")
++        || lower.contains("unverified_username")
++    {
++        WebDisconnectKind::SessionExpired
++    } else if lower.contains("server is full")
++        || lower.contains("serveur est plein")
++        || lower.contains("server_full")
++    {
++        WebDisconnectKind::ServerFull
++    } else if lower.contains("__mf:connection_lost")
++        || lower.contains("timed out")
++        || lower.contains("délai dépassé")
++        || lower.contains("timeout")
++        || lower.contains("unknown host")
++        || lower.contains("hôte inconnu")
++        || looks_technical_disconnect_text(&lower)
++    {
++        WebDisconnectKind::ConnectionLost
++    } else if lower.contains("ban")
++        || lower.contains("banni")
++        || lower.contains("kick")
++        || lower.contains("expuls")
++        || lower.contains("whitelist")
++        || lower.contains("liste blanche")
++    {
++        WebDisconnectKind::Moderation
++    } else if trimmed.is_empty() {
++        if title == DisconnectTitle::ConnectFailed {
++            WebDisconnectKind::ServerRestarting
++        } else {
++            WebDisconnectKind::ConnectionLost
++        }
++    } else {
++        WebDisconnectKind::Notice
++    };
++
++    let get = crate::lang::get_or;
++    let gold = rgba(255, 170, 0, 255);
++    let green = rgba(85, 255, 85, 255);
++    let cyan = rgba(85, 255, 255, 255);
++    let coral = rgba(255, 85, 85, 255);
++
++    match kind {
++        WebDisconnectKind::ServerRestarting => WebDisconnectCopy {
++            kind,
++            badge: get(
++                "minefactory.disconnect.badge.restarting",
++                "MAINTENANCE / RESTART",
++            ),
++            title: get("minefactory.disconnect.restart.title", "Server Restarting"),
++            body: get(
++                "minefactory.disconnect.restart.body",
++                "Minefactory is restarting or applying an update. Your island and inventory are safely saved.",
++            ),
++            accent_rgba: gold,
++        },
++        WebDisconnectKind::Maintenance => WebDisconnectCopy {
++            kind,
++            badge: get(
++                "minefactory.disconnect.badge.maintenance",
++                "PLANNED MAINTENANCE",
++            ),
++            title: get(
++                "minefactory.disconnect.maintenance.title",
++                "Server Under Maintenance",
++            ),
++            body: get(
++                "minefactory.disconnect.maintenance.body",
++                "Minefactory is temporarily closed for planned maintenance. Your island and inventory are safely saved.",
++            ),
++            accent_rgba: gold,
++        },
++        WebDisconnectKind::Offline => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.offline", "OFFLINE"),
++            title: get(
++                "minefactory.disconnect.offline.title",
++                "You Appear to Be Offline",
++            ),
++            body: get(
++                "minefactory.disconnect.offline.body",
++                "Check your internet connection. Minefactory will reconnect automatically as soon as you are back online.",
++            ),
++            accent_rgba: cyan,
++        },
++        WebDisconnectKind::UpdateReady => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.update_ready", "UPDATE READY"),
++            title: get("minefactory.disconnect.update_ready.title", "Game Update Ready"),
++            body: get(
++                "minefactory.disconnect.update_ready.body",
++                "A new game version is live. The page will reload automatically so you join with the latest assets.",
++            ),
++            accent_rgba: green,
++        },
++        WebDisconnectKind::ConnectionLost => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.network", "CONNECTION STATUS"),
++            title: get(
++                "minefactory.disconnect.network.title",
++                "Connection Interrupted",
++            ),
++            body: get(
++                "minefactory.disconnect.network.body",
++                "Your connection to the server was interrupted. Your progress is safely saved.",
++            ),
++            accent_rgba: cyan,
++        },
++        WebDisconnectKind::ServerFull => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.server", "MINEFACTORY"),
++            title: get("minefactory.disconnect.full.title", "Server Full"),
++            body: get(
++                "minefactory.disconnect.full.body",
++                "The server is currently at capacity. Retrying automatically in a moment.",
++            ),
++            accent_rgba: cyan,
++        },
++        WebDisconnectKind::SessionExpired => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.session", "SESSION"),
++            title: get("minefactory.disconnect.session.title", "Session Expired"),
++            body: get(
++                "minefactory.disconnect.session.body",
++                "Your session has expired. Reconnect or reload the page to resume playing.",
++            ),
++            accent_rgba: coral,
++        },
++        WebDisconnectKind::DuplicateLogin => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.session", "SESSION"),
++            title: get(
++                "minefactory.disconnect.duplicate.title",
++                "Signed In Elsewhere",
++            ),
++            body: get(
++                "minefactory.disconnect.duplicate.body",
++                "Your account joined Minefactory from another tab or device.",
++            ),
++            accent_rgba: coral,
++        },
++        WebDisconnectKind::Moderation => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.server", "MINEFACTORY"),
++            title: get(
++                "minefactory.disconnect.moderation.title",
++                "Disconnected by Server",
++            ),
++            body: sanitize_human_disconnect_message(trimmed).unwrap_or_else(|| {
++                get(
++                    "minefactory.disconnect.moderation.body",
++                    "Access to the server was interrupted by the server.",
++                )
++            }),
++            accent_rgba: coral,
++        },
++        WebDisconnectKind::Notice => WebDisconnectCopy {
++            kind,
++            badge: get("minefactory.disconnect.badge.server", "MINEFACTORY"),
++            title: get("minefactory.disconnect.notice.title", "Server Notice"),
++            body: sanitize_human_disconnect_message(trimmed).unwrap_or_else(|| {
++                get(
++                    "minefactory.disconnect.network.body",
++                    "Your connection to the server was interrupted. Your progress is safely saved.",
++                )
++            }),
++            accent_rgba: gold,
++        },
+     }
+-    extra
+ }
+ 
+ /// `extra`: how many buttons sit above Back ([`disconnected_extra_buttons`]).
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+ fn disconnected_layout(h: f32, lines: usize, retry: bool, extra: usize) -> DisconnectedLayout {
+     let message_h = lines as f32 * 9.0 + 20.0;
+     let retry_h = if retry { 13.0 } else { 0.0 };
+@@ -2617,6 +3535,7 @@ fn disconnected_layout(h: f32, lines: usize, retry: bool, extra: usize) -> Disco
+ /// `disconnected_layout`, with Reconnect and Auto Reconnect under Back when `offered`: two
+ /// more buttons and no countdown line (Auto Reconnect's label counts down), the block kept
+ /// centred.
++#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+ fn rejoin_layout(
+     h: f32,
+     lines: usize,
+@@ -2624,15 +3543,31 @@ fn rejoin_layout(
+     extra: usize,
+     offered: bool,
+ ) -> DisconnectedLayout {
+-    if !offered {
+-        return disconnected_layout(h, lines, retry, extra);
++    #[cfg(target_arch = "wasm32")]
++    {
++        if !offered {
++            return disconnected_layout(h, lines, retry, extra);
++        }
++        let l = disconnected_layout(h, lines, false, extra);
++        return DisconnectedLayout {
++            title: l.title - 12.0,
++            message: l.message - 12.0,
++            retry: l.retry - 12.0,
++            buttons: l.buttons - 12.0,
++        };
+     }
+-    let l = disconnected_layout(h, lines, false, extra);
+-    DisconnectedLayout {
+-        title: l.title - 24.0,
+-        message: l.message - 24.0,
+-        retry: l.retry - 24.0,
+-        buttons: l.buttons - 24.0,
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        if !offered {
++            return disconnected_layout(h, lines, retry, extra);
++        }
++        let l = disconnected_layout(h, lines, false, extra);
++        DisconnectedLayout {
++            title: l.title - 24.0,
++            message: l.message - 24.0,
++            retry: l.retry - 24.0,
++            buttons: l.buttons - 24.0,
++        }
+     }
+ }
+ 
+@@ -3833,4 +4768,122 @@ mod tests {
+             );
+         });
+     }
++
++    #[test]
++    fn web_disconnect_classifies_restarts_and_hides_raw_technical_errors() {
++        for raw in [
++            "__mf:server_restarting",
++            "Internal Exception: __mf:server_restarting",
++            "End of stream",
++            "Connection refused (os error 111)",
++            "Server closed",
++            "closed (1006)",
++            "closed (1012)",
++        ] {
++            let copy = classify_web_disconnect(DisconnectTitle::Lost, raw);
++            assert_eq!(copy.kind, WebDisconnectKind::ServerRestarting, "raw={raw}");
++            assert!(!copy.body.contains("Internal Exception"));
++            assert!(!copy.body.contains("os error"));
++            assert!(!copy.body.contains("1006"));
++            assert!(!copy.body.contains("End of stream"));
++        }
++
++        for raw in [
++            "Internal Exception: java.io.IOException: Broken packet",
++            "Network Protocol Error",
++            "Timed out",
++            "horizon-server:25565 unreachable",
++            "__mf:connection_lost",
++        ] {
++            let copy = classify_web_disconnect(DisconnectTitle::Lost, raw);
++            assert_eq!(copy.kind, WebDisconnectKind::ConnectionLost, "raw={raw}");
++            assert!(!copy.body.contains("Internal Exception"));
++            assert!(!copy.body.contains("horizon-server"));
++            assert!(!copy.body.contains("25565"));
++        }
++
++        let dup = classify_web_disconnect(DisconnectTitle::Lost, "__mf:duplicate_login");
++        assert_eq!(dup.kind, WebDisconnectKind::DuplicateLogin);
++
++        let exp = classify_web_disconnect(DisconnectTitle::ConnectFailed, "__mf:session_expired");
++        assert_eq!(exp.kind, WebDisconnectKind::SessionExpired);
++
++        let full = classify_web_disconnect(DisconnectTitle::ConnectFailed, "The server is full!");
++        assert_eq!(full.kind, WebDisconnectKind::ServerFull);
++
++        let maint = classify_web_disconnect(DisconnectTitle::Lost, "__mf:maintenance");
++        assert_eq!(maint.kind, WebDisconnectKind::Maintenance);
++        assert!(maint.kind.is_retriable());
++
++        let offline = classify_web_disconnect(DisconnectTitle::Lost, "__mf:offline");
++        assert_eq!(offline.kind, WebDisconnectKind::Offline);
++        assert!(offline.kind.is_retriable());
++
++        let kick = classify_web_disconnect(
++            DisconnectTitle::Lost,
++            "You were kicked: Please respect community rules.",
++        );
++        assert_eq!(kick.kind, WebDisconnectKind::Moderation);
++        assert!(!kick.kind.is_retriable());
++        assert!(kick.body.contains("respect community rules"));
++
++        // Live readiness JSON parsing & adaptive status copy
++        let snap = parse_web_reconnect_state(
++            r#"{"active":true,"phase":"starting","paused":false,"eta_secs":5,"expected_secs":7,"elapsed_secs":2,"overrun":false,"probes":2,"trigger_seq":0,"needs_reload":false,"offline":false,"notice":""}"#,
++        )
++        .expect("valid reconnect json");
++        let (status, _) = web_status_line(WebDisconnectKind::ServerRestarting, &snap, None)
++            .expect("status line");
++        assert!(status.contains('5'), "expected calibrated ETA in status: {status}");
++        let bar = web_progress_bar_state(WebDisconnectKind::ServerRestarting, &snap, 0)
++            .expect("progress bar");
++        assert!(bar.start_frac == 0.0 && bar.end_frac > 0.2 && bar.end_frac < 0.95);
++
++        // Overrun switches cleanly from numeric ETA to honest finishing message
++        let overrun_snap = WebReconnectSnapshot {
++            overrun: true,
++            eta_secs: None,
++            ..snap.clone()
++        };
++        let (finishing, _) =
++            web_status_line(WebDisconnectKind::ServerRestarting, &overrun_snap, None)
++                .expect("finishing status");
++        assert!(!finishing.contains("~0"), "must never display fake 0s: {finishing}");
++
++        // Live maintenance mode dynamically upgrades generic restart screen
++        let maint_snap = WebReconnectSnapshot {
++            active: true,
++            phase: "maintenance".into(),
++            ..Default::default()
++        };
++        let eff_maint = effective_web_disconnect_copy(
++            DisconnectTitle::Lost,
++            "__mf:server_restarting",
++            &maint_snap,
++        );
++        assert_eq!(eff_maint.kind, WebDisconnectKind::Maintenance);
++
++        // Connecting phase keeps full green progress bar and active reconnecting copy
++        let connecting_snap = WebReconnectSnapshot {
++            active: true,
++            phase: "connecting".into(),
++            eta_secs: Some(0),
++            ..Default::default()
++        };
++        let (conn_status, _) =
++            web_status_line(WebDisconnectKind::ServerRestarting, &connecting_snap, None)
++                .expect("connecting status");
++        assert!(!conn_status.is_empty());
++        let conn_bar =
++            web_progress_bar_state(WebDisconnectKind::ServerRestarting, &connecting_snap, 0)
++                .expect("connecting bar");
++        assert_eq!(conn_bar.start_frac, 0.0);
++        assert_eq!(conn_bar.end_frac, 1.0);
++
++        // Authentic Horizon recessed band layout bounds
++        let layout = web_disconnected_layout(240.0, 2, 0, true, true, true);
++        assert_eq!(layout.band_top, HEADER);
++        assert!(layout.badge_y >= layout.band_top);
++        assert!(layout.dots_y <= layout.band_bottom);
++    }
+ }
+diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs
+index 5602066..6e63c0c 100644
+--- a/crates/horizon-client/src/net.rs
++++ b/crates/horizon-client/src/net.rs
+@@ -1153,7 +1153,10 @@ fn log_connecting(host: &str, port: u16) {
+ /// `Connection$1.initChannel`: a client socket's pipeline starts with
+ /// `ReadTimeoutHandler(30)`. A server sends a keep-alive every 15 s, so one
+ /// that sends nothing for 30 s has frozen or dropped off the network.
+-const READ_TIMEOUT: Duration = Duration::from_secs(30);
++#[cfg(target_arch = "wasm32")]
++const READ_TIMEOUT: Duration = Duration::from_secs(18_000);
++#[cfg(not(target_arch = "wasm32"))]
++const READ_TIMEOUT: Duration = Duration::from_secs(300);
+ 
+ /// `ConnectScreen.startConnecting`: the socket to a server, with `read_timeout`
+ /// ([`READ_TIMEOUT`]) on every read. The friends relay supplies a concrete
+@@ -1204,29 +1207,40 @@ fn older_servers_setting(value: Option<&std::ffi::OsStr>) -> bool {
+ /// The older release a server speaks, by its status ping, when Horizon can translate it; `None` for the
+ /// pinned version, an unknown one, a failed ping, or with the feature off.
+ fn older_server(address: &str) -> Option<horizon_protocol::adapter::ServerVersion> {
+-    use horizon_protocol::adapter::ServerVersion;
+-    if !older_servers_enabled() {
+-        return None;
++    // The web single-server client always connects via `/ws/game` to our pinned 26.3 server;
++    // firing a second status ping after `connect_tcp` opens a redundant WebSocket and races
++    // with single-use play tickets.
++    #[cfg(target_arch = "wasm32")]
++    {
++        let _ = address;
++        None
+     }
+-    let (json, _) = match ping(address, Duration::from_secs(5)) {
+-        Ok(res) => res,
+-        Err(e) => {
+-            log::warn!("older_server ping failed for {address}: {e}");
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        use horizon_protocol::adapter::ServerVersion;
++        if !older_servers_enabled() {
+             return None;
+         }
+-    };
+-    let Some(protocol) = json["version"]["protocol"]
+-        .as_i64()
+-        .and_then(|p| i32::try_from(p).ok())
+-    else {
+-        log::warn!("older_server ping for {address} returned no valid protocol number");
+-        return None;
+-    };
+-    let Some(version) = ServerVersion::from_protocol(protocol) else {
+-        log::warn!("older_server ping for {address} returned unrecognized protocol {protocol}");
+-        return None;
+-    };
+-    (version != ServerVersion::Current).then_some(version)
++        let (json, _) = match ping(address, Duration::from_secs(5)) {
++            Ok(res) => res,
++            Err(e) => {
++                log::warn!("older_server ping failed for {address}: {e}");
++                return None;
++            }
++        };
++        let Some(protocol) = json["version"]["protocol"]
++            .as_i64()
++            .and_then(|p| i32::try_from(p).ok())
++        else {
++            log::warn!("older_server ping for {address} returned no valid protocol number");
++            return None;
++        };
++        let Some(version) = ServerVersion::from_protocol(protocol) else {
++            log::warn!("older_server ping for {address} returned unrecognized protocol {protocol}");
++            return None;
++        };
++        (version != ServerVersion::Current).then_some(version)
++    }
+ }
+ 
+ /// `Connection.exceptionCaught`: a read that timed out ends with
+diff --git a/crates/horizon-client/src/profile.rs b/crates/horizon-client/src/profile.rs
+index 43d83a1..82fc3b9 100644
+--- a/crates/horizon-client/src/profile.rs
++++ b/crates/horizon-client/src/profile.rs
+@@ -96,14 +96,11 @@ pub fn save(dir: &Path, profile: &Profile) -> std::io::Result<()> {
+     )
+ }
+ 
+-/// A skin picture the player imported, checked and kept as the custom skin:
+-/// 64×64, or the older 64×32.
++/// A skin picture the player imported, strictly Zero-Trust sanitized and re-encoded
++/// from scratch as a clean 64×64 PNG (never writes raw untrusted bytes).
+ pub fn import_skin(dir: &Path, png: &[u8]) -> Result<(), String> {
+-    let (w, h, rgba) = crate::hud::decode_bytes(png).map_err(|e| e.to_string())?;
+-    crate::skins::process_legacy_skin(w, h, &rgba).ok_or(format!(
+-        "A skin is 64×64 (or 64×32) pixels; this one is {w}×{h}."
+-    ))?;
+-    fs::write(dir.join(SKIN_FILE), png).map_err(|e| e.to_string())
++    let (_rgba, clean_png) = crate::skins::sanitize_skin_png_zero_trust(png)?;
++    fs::write(dir.join(SKIN_FILE), clean_png).map_err(|e| e.to_string())
+ }
+ 
+ /// A cape picture the player imported: 64×32 (or the older 22×17).
+diff --git a/crates/horizon-client/src/structure_blocks.rs b/crates/horizon-client/src/structure_blocks.rs
+index 17e5c2d..26e1412 100644
+--- a/crates/horizon-client/src/structure_blocks.rs
++++ b/crates/horizon-client/src/structure_blocks.rs
+@@ -128,6 +128,10 @@ struct LoadedLoot {
+     defaults_generation: u64,
+     data: Option<Arc<LootData>>,
+ }
++///
++/// A loader thread holds the lock for the whole load, and the page needs the data or lets go
++/// of it meanwhile (a server left while it is being joined): taken through
++/// `horizon_os::sync::lock`, since the page's thread traps on a contended std lock.
+ static LOOT: Mutex<Option<LoadedLoot>> = Mutex::new(None);
+ 
+ /// A world's atomically replaceable loot snapshot, shared by gameplay loot readers.
+@@ -213,7 +217,7 @@ pub fn loot_data(
+     if let Some(own) = thread_loot() {
+         return Some(own);
+     }
+-    let mut loot = LOOT.lock().unwrap_or_else(|e| e.into_inner());
++    let mut loot = horizon_os::sync::lock(&LOOT).unwrap_or_else(|e| e.into_inner());
+     if loot
+         .as_ref()
+         .is_none_or(|loaded| loaded.defaults_generation != defaults.generation())
+@@ -232,7 +236,7 @@ pub fn world_loot_data(
+     defaults: &ItemDefaults,
+ ) -> Option<Arc<LootData>> {
+     reuse_or_load(
+-        &mut LOOT.lock().unwrap_or_else(|e| e.into_inner()),
++        &mut horizon_os::sync::lock(&LOOT).unwrap_or_else(|e| e.into_inner()),
+         root,
+         overlay,
+         defaults,
+@@ -259,7 +263,7 @@ pub fn loaded_loot_data(defaults: &ItemDefaults) -> Option<Arc<LootData>> {
+     if let Some(own) = thread_loot() {
+         return Some(own);
+     }
+-    LOOT.lock()
++    horizon_os::sync::lock(&LOOT)
+         .unwrap_or_else(|e| e.into_inner())
+         .as_ref()
+         .filter(|loaded| loaded.defaults_generation == defaults.generation())
+@@ -269,7 +273,7 @@ pub fn loaded_loot_data(defaults: &ItemDefaults) -> Option<Arc<LootData>> {
+ /// Let go of the loot data: for a preload no world used
+ /// (game/world/world_loading.rs). The next `loot_data` loads it again.
+ pub fn forget_loot_data() {
+-    *LOOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
++    *horizon_os::sync::lock(&LOOT).unwrap_or_else(|e| e.into_inner()) = None;
+ }
+ 
+ fn text(nbt: &Compound, key: &str) -> Option<String> {

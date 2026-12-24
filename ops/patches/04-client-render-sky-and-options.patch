@@ -1,0 +1,1900 @@
+diff --git a/crates/horizon-client-render/src/chat.rs b/crates/horizon-client-render/src/chat.rs
+index 4100296..de579bc 100644
+--- a/crates/horizon-client-render/src/chat.rs
++++ b/crates/horizon-client-render/src/chat.rs
+@@ -778,6 +778,13 @@ impl Chat {
+         }
+         self.history_file = Some(file);
+     }
++
++    /// Replaces in-memory command history cleanly from disk/VFS (used on Sign In / Sign Out).
++    pub fn reload_history(&mut self, game_folder: &std::path::Path) {
++        self.commands.clear();
++        self.recent.clear();
++        self.load_history(game_folder);
++    }
+     /// `ChatComponent.addRecentChat`: a command also goes to the saved history.
+     #[horizon_mod_api_macros::replaceable]
+     pub fn add_recent(&mut self, message: &str) {
+diff --git a/crates/horizon-client-render/src/extras.rs b/crates/horizon-client-render/src/extras.rs
+index cda4e42..c77e970 100644
+--- a/crates/horizon-client-render/src/extras.rs
++++ b/crates/horizon-client-render/src/extras.rs
+@@ -173,6 +173,39 @@ pub struct Extras {
+     /// painted texel of a player's outer layer drawn as a slab
+     /// (`horizon_client::mobs::skin_layers`).
+     pub three_d_skin_layers: bool,
++    /// Instant 1-block step-up (`instantStep`, Options → Controls, default ON):
++    /// synced to `baf2-server` (`minecraft:step_height = 1.0625` vs vanilla `0.6`).
++    pub instant_step: bool,
++    /// Minefactory camera zoom behavior (`false` = Hold, `true` = Toggle).
++    pub mf_zoom_toggle: bool,
++    /// Minefactory default zoom magnification in tenths (`20` = 2.0x, `32` = 3.2x, `45` = 4.5x, `60` = 6.0x).
++    pub mf_zoom_default_tenths: u8,
++    /// Scroll wheel adjusts Minefactory zoom magnification while zoomed.
++    pub mf_zoom_scroll: bool,
++    /// Smooth FOV easing for Minefactory zoom.
++    pub mf_zoom_smooth: bool,
++    /// Show top-center WAILA block inspector pill.
++    pub mf_hud_waila: bool,
++    /// Show top-left Island Power & Tier HUD strip.
++    pub mf_hud_power_strip: bool,
++    /// Show top-right Quest tracker cards.
++    pub mf_hud_quests: bool,
++    /// Show Wilds biome & reset countdown mini-badge.
++    pub mf_hud_wilds_badge: bool,
++    /// Show shortcut hints inside the HUD strip.
++    pub mf_hud_hotkeys: bool,
++    /// Show 3D quest guide arrows and ground chevrons (synced to `baf2-server`).
++    pub mf_quest_guide_3d: bool,
++    /// Show client-side anti-grief protection toast hints.
++    pub mf_antigrief_toasts: bool,
++    /// Play local UI/quest chimes.
++    pub mf_quest_sounds: bool,
++    /// Staff-only HUD status pill mode (`0` = Full, `1` = Compact, `2` = Hidden).
++    pub mf_staff_pill_mode: u8,
++    /// Staff-only default Admin Lab zone on `/lab` (`0`..=`4`).
++    pub mf_staff_default_lab_zone: u8,
++    /// Staff-only inline confirmation guard on destructive Admin console actions.
++    pub mf_staff_confirm_destructive: bool,
+     /// The PvP & HUD page's options (`pvp`).
+     pub pvp: crate::pvp::Pvp,
+ }
+@@ -225,6 +258,22 @@ impl Default for Extras {
+             music_off: Vec::new(),
+             music_page: false,
+             three_d_skin_layers: false,
++            instant_step: true,
++            mf_zoom_toggle: false,
++            mf_zoom_default_tenths: 32,
++            mf_zoom_scroll: true,
++            mf_zoom_smooth: true,
++            mf_hud_waila: true,
++            mf_hud_power_strip: true,
++            mf_hud_quests: true,
++            mf_hud_wilds_badge: true,
++            mf_hud_hotkeys: true,
++            mf_quest_guide_3d: true,
++            mf_antigrief_toasts: true,
++            mf_quest_sounds: true,
++            mf_staff_pill_mode: 0,
++            mf_staff_default_lab_zone: 0,
++            mf_staff_confirm_destructive: true,
+             pvp: Default::default(),
+         }
+     }
+@@ -392,6 +441,38 @@ impl Extras {
+                 }
+                 "musicPage" => e.music_page = flag(e.music_page),
+                 SKIN_LAYERS_KEY => e.three_d_skin_layers = flag(e.three_d_skin_layers),
++                "instantStep" => e.instant_step = flag(e.instant_step),
++                "mfZoomToggle" => e.mf_zoom_toggle = flag(e.mf_zoom_toggle),
++                "mfZoomDefaultTenths" => {
++                    if let Ok(v) = value.parse::<u8>()
++                        && MF_ZOOM_LEVELS_TENTHS.contains(&v)
++                    {
++                        e.mf_zoom_default_tenths = v;
++                    }
++                }
++                "mfZoomScroll" => e.mf_zoom_scroll = flag(e.mf_zoom_scroll),
++                "mfZoomSmooth" => e.mf_zoom_smooth = flag(e.mf_zoom_smooth),
++                "mfHudWaila" => e.mf_hud_waila = flag(e.mf_hud_waila),
++                "mfHudPowerStrip" => e.mf_hud_power_strip = flag(e.mf_hud_power_strip),
++                "mfHudQuests" => e.mf_hud_quests = flag(e.mf_hud_quests),
++                "mfHudWildsBadge" => e.mf_hud_wilds_badge = flag(e.mf_hud_wilds_badge),
++                "mfHudHotkeys" => e.mf_hud_hotkeys = flag(e.mf_hud_hotkeys),
++                "mfQuestGuide3d" => e.mf_quest_guide_3d = flag(e.mf_quest_guide_3d),
++                "mfAntigriefToasts" => e.mf_antigrief_toasts = flag(e.mf_antigrief_toasts),
++                "mfQuestSounds" => e.mf_quest_sounds = flag(e.mf_quest_sounds),
++                "mfStaffPillMode" => {
++                    if let Ok(v) = value.parse::<u8>() {
++                        e.mf_staff_pill_mode = v.min(2);
++                    }
++                }
++                "mfStaffDefaultLabZone" => {
++                    if let Ok(v) = value.parse::<u8>() {
++                        e.mf_staff_default_lab_zone = v.min(4);
++                    }
++                }
++                "mfStaffConfirmDestructive" => {
++                    e.mf_staff_confirm_destructive = flag(e.mf_staff_confirm_destructive)
++                }
+                 key => {
+                     e.pvp.parse_line(key, value);
+                 }
+@@ -455,9 +536,49 @@ impl Extras {
+         );
+         text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
+         text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
++        text.push_str(&format!("instantStep:{}\n", bool_text(self.instant_step)));
++        text.push_str(&format!(
++            "mfZoomToggle:{}\nmfZoomDefaultTenths:{}\nmfZoomScroll:{}\nmfZoomSmooth:{}\nmfHudWaila:{}\nmfHudPowerStrip:{}\nmfHudQuests:{}\nmfHudWildsBadge:{}\nmfHudHotkeys:{}\nmfQuestGuide3d:{}\nmfAntigriefToasts:{}\nmfQuestSounds:{}\nmfStaffPillMode:{}\nmfStaffDefaultLabZone:{}\nmfStaffConfirmDestructive:{}\n",
++            bool_text(self.mf_zoom_toggle),
++            self.mf_zoom_default_tenths,
++            bool_text(self.mf_zoom_scroll),
++            bool_text(self.mf_zoom_smooth),
++            bool_text(self.mf_hud_waila),
++            bool_text(self.mf_hud_power_strip),
++            bool_text(self.mf_hud_quests),
++            bool_text(self.mf_hud_wilds_badge),
++            bool_text(self.mf_hud_hotkeys),
++            bool_text(self.mf_quest_guide_3d),
++            bool_text(self.mf_antigrief_toasts),
++            bool_text(self.mf_quest_sounds),
++            self.mf_staff_pill_mode,
++            self.mf_staff_default_lab_zone,
++            bool_text(self.mf_staff_confirm_destructive),
++        ));
+         self.pvp.serialize(&mut text);
+         text
+     }
++
++    /// Exports the Minefactory option subset into the shared `horizon_os` mirror consumed by `baf2-ui`.
++    pub fn minefactory_snapshot(&self) -> horizon_os::MinefactoryOptionsSnapshot {
++        horizon_os::MinefactoryOptionsSnapshot {
++            zoom_toggle: self.mf_zoom_toggle,
++            zoom_default_tenths: self.mf_zoom_default_tenths,
++            zoom_scroll: self.mf_zoom_scroll,
++            zoom_smooth: self.mf_zoom_smooth,
++            hud_waila: self.mf_hud_waila,
++            hud_power_strip: self.mf_hud_power_strip,
++            hud_quests: self.mf_hud_quests,
++            hud_wilds_badge: self.mf_hud_wilds_badge,
++            hud_hotkeys: self.mf_hud_hotkeys,
++            quest_guide_3d: self.mf_quest_guide_3d,
++            antigrief_toasts: self.mf_antigrief_toasts,
++            quest_sounds: self.mf_quest_sounds,
++            staff_pill_mode: self.mf_staff_pill_mode,
++            staff_default_lab_zone: self.mf_staff_default_lab_zone,
++            staff_confirm_destructive: self.mf_staff_confirm_destructive,
++        }
++    }
+     /// Adopts the settings `options.txt` held before they moved here, while
+     /// this file (`own`) has no line of its own: 3D skin layers and the emote key were
+     /// `options.txt` lines. Vanilla's `Options.save` drops lines it doesn't
+@@ -605,6 +726,8 @@ impl Cps {
+ pub const SPLIT_TWO: [&str; 3] = ["Auto", "Side by side", "Top and bottom"];
+ /// Three players sharing a window (`splitscreen_three`).
+ pub const SPLIT_THREE: [&str; 3] = ["One wide on top", "One tall on the left", "Side by side"];
++/// Allowed default zoom magnification presets in tenths (`2.0x`, `3.2x`, `4.5x`, `6.0x`).
++pub const MF_ZOOM_LEVELS_TENTHS: [u8; 4] = [20, 32, 45, 60];
+ 
+ /// The settings the Extras page shows, one per row.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -639,6 +762,22 @@ pub enum Item {
+     PackBrowser,
+     /// On the PvP & HUD page (`pvp::rows`).
+     Pvp(crate::pvp::Opt),
++    /// Minefactory options integrated natively into Controls, PvP & HUD, and Horizon Settings.
++    MfZoomToggle,
++    MfZoomDefault,
++    MfZoomScroll,
++    MfZoomSmooth,
++    MfHudWaila,
++    MfHudPowerStrip,
++    MfHudQuests,
++    MfHudWildsBadge,
++    MfHudHotkeys,
++    MfQuestGuide3d,
++    MfAntigriefToasts,
++    MfQuestSounds,
++    MfStaffPillMode,
++    MfStaffDefaultLabZone,
++    MfStaffConfirmDestructive,
+ }
+ /// The Extras page: headers (language keys) and items.
+ pub fn rows() -> Vec<Result<Item, &'static str>> {
+@@ -696,6 +835,21 @@ impl Item {
+             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_settings",
+             Item::PackBrowser => "horizon.extras.pack_browser",
+             Item::Pvp(o) => o.caption_key(),
++            Item::MfZoomToggle => "minefactory.options.zoom_mode",
++            Item::MfZoomDefault => "minefactory.options.zoom_default",
++            Item::MfZoomScroll => "minefactory.options.zoom_scroll",
++            Item::MfZoomSmooth => "minefactory.options.zoom_smooth",
++            Item::MfHudWaila => "minefactory.options.hud_waila",
++            Item::MfHudPowerStrip => "minefactory.options.hud_power_strip",
++            Item::MfHudQuests => "minefactory.options.hud_quests",
++            Item::MfHudWildsBadge => "minefactory.options.hud_wilds_badge",
++            Item::MfHudHotkeys => "minefactory.options.hud_hotkeys",
++            Item::MfQuestGuide3d => "minefactory.options.quest_guide_3d",
++            Item::MfAntigriefToasts => "minefactory.options.antigrief_toasts",
++            Item::MfQuestSounds => "minefactory.options.quest_sounds",
++            Item::MfStaffPillMode => "minefactory.options.staff_pill_mode",
++            Item::MfStaffDefaultLabZone => "minefactory.options.staff_default_lab_zone",
++            Item::MfStaffConfirmDestructive => "minefactory.options.staff_confirm_destructive",
+         }
+     }
+     /// The language key of the description shown as the row's tooltip.
+@@ -721,6 +875,21 @@ impl Item {
+             Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_list_settings.tooltip",
+             Item::PackBrowser => "horizon.extras.pack_browser.tooltip",
+             Item::Pvp(o) => o.description_key(),
++            Item::MfZoomToggle => "minefactory.options.zoom_mode.tooltip",
++            Item::MfZoomDefault => "minefactory.options.zoom_default.tooltip",
++            Item::MfZoomScroll => "minefactory.options.zoom_scroll.tooltip",
++            Item::MfZoomSmooth => "minefactory.options.zoom_smooth.tooltip",
++            Item::MfHudWaila => "minefactory.options.hud_waila.tooltip",
++            Item::MfHudPowerStrip => "minefactory.options.hud_power_strip.tooltip",
++            Item::MfHudQuests => "minefactory.options.hud_quests.tooltip",
++            Item::MfHudWildsBadge => "minefactory.options.hud_wilds_badge.tooltip",
++            Item::MfHudHotkeys => "minefactory.options.hud_hotkeys.tooltip",
++            Item::MfQuestGuide3d => "minefactory.options.quest_guide_3d.tooltip",
++            Item::MfAntigriefToasts => "minefactory.options.antigrief_toasts.tooltip",
++            Item::MfQuestSounds => "minefactory.options.quest_sounds.tooltip",
++            Item::MfStaffPillMode => "minefactory.options.staff_pill_mode.tooltip",
++            Item::MfStaffDefaultLabZone => "minefactory.options.staff_default_lab_zone.tooltip",
++            Item::MfStaffConfirmDestructive => "minefactory.options.staff_confirm_destructive.tooltip",
+         }
+     }
+     /// The caption in the current language (English when the key is missing).
+@@ -755,6 +924,21 @@ impl Item {
+             Item::WheelCyclesSettings => "Scroll wheel changes settings",
+             Item::PackBrowser => "Resource pack browser",
+             Item::Pvp(o) => o.caption(),
++            Item::MfZoomToggle => "Zoom Mode",
++            Item::MfZoomDefault => "Default Zoom",
++            Item::MfZoomScroll => "Scroll Wheel Zoom",
++            Item::MfZoomSmooth => "Smooth Zoom",
++            Item::MfHudWaila => "WAILA Block Info",
++            Item::MfHudPowerStrip => "Island Power HUD",
++            Item::MfHudQuests => "Quest Tracker HUD",
++            Item::MfHudWildsBadge => "Wilds Biome Badge",
++            Item::MfHudHotkeys => "HUD Shortcut Hints",
++            Item::MfQuestGuide3d => "3D Quest Guide",
++            Item::MfAntigriefToasts => "Anti-Grief Hints",
++            Item::MfQuestSounds => "Quest Sounds",
++            Item::MfStaffPillMode => "Staff Status Pill",
++            Item::MfStaffDefaultLabZone => "Default Lab Zone",
++            Item::MfStaffConfirmDestructive => "Confirm Critical Actions",
+         }
+     }
+     /// The switch this setting belongs to: it does nothing while that is off.
+@@ -768,7 +952,11 @@ impl Item {
+             Pvp(o) => return o.parent().map(Pvp),
+             Fullbright | DynamicLights | HideBlockParticles | MouseTweaks | Sort
+             | AutoReconnect | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
+-            | WheelCyclesSettings | MusicPage | PackBrowser | SpyglassPolarLook => {
++            | WheelCyclesSettings | MusicPage | PackBrowser | SpyglassPolarLook
++            | MfZoomToggle | MfZoomDefault | MfZoomScroll | MfZoomSmooth | MfHudWaila
++            | MfHudPowerStrip | MfHudQuests | MfHudWildsBadge | MfHudHotkeys
++            | MfQuestGuide3d | MfAntigriefToasts | MfQuestSounds | MfStaffPillMode
++            | MfStaffDefaultLabZone | MfStaffConfirmDestructive => {
+                 return None;
+             }
+         })
+@@ -830,6 +1018,51 @@ impl Item {
+             Item::PackBrowser => {
+                 "Select Resource Packs gets an Add button that searches Modrinth and installs a pack into your packs folder. Off, the game never contacts Modrinth."
+             }
++            Item::MfZoomToggle => {
++                "Choose whether the Minefactory zoom key activates while held or toggles on and off per press."
++            }
++            Item::MfZoomDefault => {
++                "Default magnification when opening the Minefactory camera zoom (2.0x to 6.0x)."
++            }
++            Item::MfZoomScroll => {
++                "Allow the mouse wheel to adjust magnification while zoomed without scrolling your hotbar."
++            }
++            Item::MfZoomSmooth => {
++                "Smoothly ease field-of-view transitions when entering or exiting camera zoom."
++            }
++            Item::MfHudWaila => {
++                "Show the top-center WAILA inspector pill describing the block or machine you look at."
++            }
++            Item::MfHudPowerStrip => {
++                "Show the top-left Minefactory Island Power, tier, and network balance strip."
++            }
++            Item::MfHudQuests => {
++                "Show the top-right active main and side quest tracker cards during gameplay."
++            }
++            Item::MfHudWildsBadge => {
++                "Show the Wilds biome, PvP status, and 3-hour regeneration countdown badge."
++            }
++            Item::MfHudHotkeys => {
++                "Show your active Craft, Quests, and Islands keybind reminders inside the HUD strip."
++            }
++            Item::MfQuestGuide3d => {
++                "Show 3D ground chevrons and floating target halos pointing toward your active quest objective."
++            }
++            Item::MfAntigriefToasts => {
++                "Show short toast notices when a block edit is blocked in a protected Hub, Wilds, or visitor zone."
++            }
++            Item::MfQuestSounds => {
++                "Play local audio feedback for Minefactory quest and UI milestones."
++            }
++            Item::MfStaffPillMode => {
++                "Controls the Staff status pill shown while Staff Mode, Vanish, God, or Admin Lab is active."
++            }
++            Item::MfStaffDefaultLabZone => {
++                "Default destination zone when entering the Admin Lab via /lab or the Staff console."
++            }
++            Item::MfStaffConfirmDestructive => {
++                "Require a 5-second inline confirmation before executing destructive Admin actions."
++            }
+         }
+     }
+     /// The frame-time cost the main switch of an extra shows.
+@@ -873,6 +1106,17 @@ impl Item {
+             Item::Splitscreen => e.splitscreen,
+             Item::WheelCyclesSettings => e.wheel_cycles_settings,
+             Item::PackBrowser => e.pack_browser,
++            Item::MfZoomScroll => e.mf_zoom_scroll,
++            Item::MfZoomSmooth => e.mf_zoom_smooth,
++            Item::MfHudWaila => e.mf_hud_waila,
++            Item::MfHudPowerStrip => e.mf_hud_power_strip,
++            Item::MfHudQuests => e.mf_hud_quests,
++            Item::MfHudWildsBadge => e.mf_hud_wilds_badge,
++            Item::MfHudHotkeys => e.mf_hud_hotkeys,
++            Item::MfQuestGuide3d => e.mf_quest_guide_3d,
++            Item::MfAntigriefToasts => e.mf_antigrief_toasts,
++            Item::MfQuestSounds => e.mf_quest_sounds,
++            Item::MfStaffConfirmDestructive => e.mf_staff_confirm_destructive,
+             Item::Pvp(o) => return o.switch(&e.pvp),
+             _ => return None,
+         })
+@@ -881,6 +1125,26 @@ impl Item {
+     pub fn value(self, e: &Extras) -> String {
+         match self {
+             Item::SortKey => crate::keybinds::display_name(&e.sort_key).plain(),
++            Item::MfZoomToggle => {
++                if e.mf_zoom_toggle {
++                    crate::lang::get_or("minefactory.options.zoom_mode.toggle", "Toggle")
++                } else {
++                    crate::lang::get_or("minefactory.options.zoom_mode.hold", "Hold")
++                }
++            }
++            Item::MfZoomDefault => format!("{:.1}x", f32::from(e.mf_zoom_default_tenths) / 10.0),
++            Item::MfStaffPillMode => match e.mf_staff_pill_mode {
++                1 => crate::lang::get_or("minefactory.options.staff_pill_mode.compact", "Compact"),
++                2 => crate::lang::get_or("minefactory.options.staff_pill_mode.hidden", "Hidden"),
++                _ => crate::lang::get_or("minefactory.options.staff_pill_mode.full", "Full"),
++            },
++            Item::MfStaffDefaultLabZone => match e.mf_staff_default_lab_zone {
++                1 => crate::lang::get_or("minefactory.options.lab_zone.machines", "Machines"),
++                2 => crate::lang::get_or("minefactory.options.lab_zone.bugs", "Bugs"),
++                3 => crate::lang::get_or("minefactory.options.lab_zone.pvp", "PvP"),
++                4 => crate::lang::get_or("minefactory.options.lab_zone.wilds", "Wilds"),
++                _ => crate::lang::get_or("minefactory.options.lab_zone.hub", "Hub"),
++            },
+             Item::Pvp(o) if o.switch(&e.pvp).is_none() => o.value(&e.pvp).unwrap_or_default(),
+             other => match other.switch(e) {
+                 Some(true) => crate::lang::get_or("On", "On"),
+@@ -910,6 +1174,43 @@ impl Item {
+             Item::Splitscreen => e.splitscreen = !e.splitscreen,
+             Item::WheelCyclesSettings => e.wheel_cycles_settings = !e.wheel_cycles_settings,
+             Item::PackBrowser => e.pack_browser = !e.pack_browser,
++            Item::MfZoomToggle => e.mf_zoom_toggle = !e.mf_zoom_toggle,
++            Item::MfZoomDefault => {
++                let idx = MF_ZOOM_LEVELS_TENTHS
++                    .iter()
++                    .position(|&v| v == e.mf_zoom_default_tenths)
++                    .unwrap_or(1);
++                let len = MF_ZOOM_LEVELS_TENTHS.len();
++                let next = if back { (idx + len - 1) % len } else { (idx + 1) % len };
++                e.mf_zoom_default_tenths = MF_ZOOM_LEVELS_TENTHS[next];
++            }
++            Item::MfZoomScroll => e.mf_zoom_scroll = !e.mf_zoom_scroll,
++            Item::MfZoomSmooth => e.mf_zoom_smooth = !e.mf_zoom_smooth,
++            Item::MfHudWaila => e.mf_hud_waila = !e.mf_hud_waila,
++            Item::MfHudPowerStrip => e.mf_hud_power_strip = !e.mf_hud_power_strip,
++            Item::MfHudQuests => e.mf_hud_quests = !e.mf_hud_quests,
++            Item::MfHudWildsBadge => e.mf_hud_wilds_badge = !e.mf_hud_wilds_badge,
++            Item::MfHudHotkeys => e.mf_hud_hotkeys = !e.mf_hud_hotkeys,
++            Item::MfQuestGuide3d => e.mf_quest_guide_3d = !e.mf_quest_guide_3d,
++            Item::MfAntigriefToasts => e.mf_antigrief_toasts = !e.mf_antigrief_toasts,
++            Item::MfQuestSounds => e.mf_quest_sounds = !e.mf_quest_sounds,
++            Item::MfStaffPillMode => {
++                e.mf_staff_pill_mode = if back {
++                    (e.mf_staff_pill_mode + 2) % 3
++                } else {
++                    (e.mf_staff_pill_mode + 1) % 3
++                };
++            }
++            Item::MfStaffDefaultLabZone => {
++                e.mf_staff_default_lab_zone = if back {
++                    (e.mf_staff_default_lab_zone + 4) % 5
++                } else {
++                    (e.mf_staff_default_lab_zone + 1) % 5
++                };
++            }
++            Item::MfStaffConfirmDestructive => {
++                e.mf_staff_confirm_destructive = !e.mf_staff_confirm_destructive
++            }
+             Item::Pvp(o) => o.cycle(&mut e.pvp, back),
+             Item::SortKey => {}
+         }
+@@ -1047,6 +1348,42 @@ mod tests {
+         assert_eq!(Extras::parse(&e.serialize()), e);
+     }
+ 
++    #[test]
++    fn minefactory_options_cycle_and_round_trip() {
++        let mut e = Extras::default();
++        assert!(!e.mf_zoom_toggle);
++        assert_eq!(e.mf_zoom_default_tenths, 32);
++        assert!(e.mf_hud_waila && e.mf_quest_guide_3d && e.mf_staff_confirm_destructive);
++
++        Item::MfZoomToggle.cycle(&mut e, false);
++        Item::MfZoomDefault.cycle(&mut e, false);
++        Item::MfZoomScroll.cycle(&mut e, false);
++        Item::MfZoomSmooth.cycle(&mut e, false);
++        Item::MfHudWaila.cycle(&mut e, false);
++        Item::MfHudPowerStrip.cycle(&mut e, false);
++        Item::MfHudQuests.cycle(&mut e, false);
++        Item::MfHudWildsBadge.cycle(&mut e, false);
++        Item::MfHudHotkeys.cycle(&mut e, false);
++        Item::MfQuestGuide3d.cycle(&mut e, false);
++        Item::MfAntigriefToasts.cycle(&mut e, false);
++        Item::MfQuestSounds.cycle(&mut e, false);
++        Item::MfStaffPillMode.cycle(&mut e, false);
++        Item::MfStaffDefaultLabZone.cycle(&mut e, false);
++        Item::MfStaffConfirmDestructive.cycle(&mut e, false);
++
++        assert!(e.mf_zoom_toggle);
++        assert_eq!(e.mf_zoom_default_tenths, 45);
++        assert_eq!(e.mf_staff_pill_mode, 1);
++        assert_eq!(e.mf_staff_default_lab_zone, 1);
++        assert_eq!(Extras::parse(&e.serialize()), e);
++
++        let snap = e.minefactory_snapshot();
++        assert_eq!(
++            horizon_os::MinefactoryOptionsSnapshot::unpack(snap.pack()),
++            snap
++        );
++    }
++
+     #[test]
+     fn bad_lines_keep_defaults() {
+         let e = Extras::parse("zoom:maybe\nzoomLevel:99\nfpsCorner:middle\nzoomKey:z\nnoise");
+diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
+index 0748d47..686b205 100644
+--- a/crates/horizon-client-render/src/gfx.rs
++++ b/crates/horizon-client-render/src/gfx.rs
+@@ -673,6 +673,7 @@ mod dx12_compiler;
+ mod end_sky;
+ pub mod entity_skin;
+ pub mod external;
++mod factory_sky;
+ mod flat;
+ mod frame_export;
+ mod frame_gen;
+@@ -9359,10 +9360,28 @@ impl Renderer {
+             }
+             Some(wgpu::CurrentSurfaceTexture::Outdated) => {
+                 self.configure_surface();
++                #[cfg(target_arch = "wasm32")]
++                {
++                    match self.surface.as_ref().map(|s| s.get_current_texture()) {
++                        Some(wgpu::CurrentSurfaceTexture::Success(f)) => (Some(f), false),
++                        Some(wgpu::CurrentSurfaceTexture::Suboptimal(f)) => (Some(f), true),
++                        _ => return self.refuse(NotDrawn::Outdated),
++                    }
++                }
++                #[cfg(not(target_arch = "wasm32"))]
+                 return self.refuse(NotDrawn::Outdated);
+             }
+             Some(wgpu::CurrentSurfaceTexture::Lost) => {
+                 self.recreate_surface()?;
++                #[cfg(target_arch = "wasm32")]
++                {
++                    match self.surface.as_ref().map(|s| s.get_current_texture()) {
++                        Some(wgpu::CurrentSurfaceTexture::Success(f)) => (Some(f), false),
++                        Some(wgpu::CurrentSurfaceTexture::Suboptimal(f)) => (Some(f), true),
++                        _ => return self.refuse(NotDrawn::Lost),
++                    }
++                }
++                #[cfg(not(target_arch = "wasm32"))]
+                 return self.refuse(NotDrawn::Lost);
+             }
+             Some(wgpu::CurrentSurfaceTexture::Validation) => {
+@@ -9575,7 +9594,7 @@ impl Renderer {
+                 frame.yaw,
+                 frame.pitch,
+             );
+-        } else {
++        } else if !cfg!(target_arch = "wasm32") {
+             self.panorama.release();
+         }
+         let view = views.primary().view;
+@@ -9586,6 +9605,22 @@ impl Renderer {
+         let sun = Vec3::new(0.0, sun_angle.cos(), -sun_angle.sin());
+         let (fog_color, fog) = fog_uniform(frame);
+         let sky_visible = sky_open(frame);
++        // Keep resource packs, non-surface skies, media and the desktop port intact.
++        // Both normal and depth-equal paths use this same sky base.
++        let solar = cfg!(target_arch = "wasm32")
++            && sky_visible
++            && frame.skybox
++            && !frame.title
++            && !frame.end_sky
++            && !frame.underwater
++            && frame.pack.has_skylight
++            && !frame.pack.has_ceiling
++            && frame.sky_layers.is_empty()
++            && self.custom_sky_draws.is_empty()
++            && self.core_sky.is_none()
++            && self.external.is_none()
++            && self.executor.is_none()
++            && self.pack_post.as_ref().is_none_or(|p| p.1.is_none());
+         let globals = Globals {
+             view_proj: jittered.to_cols_array_2d(),
+             fog_color,
+@@ -9594,7 +9629,8 @@ impl Renderer {
+                 frame.sky.sky_color[0],
+                 frame.sky.sky_color[1],
+                 frame.sky.sky_color[2],
+-                1.0,
++                // Reserved sky alpha selects Factory's procedural disc in fs_sky_base.
++                if solar { 0.0 } else { 1.0 },
+             ],
+             misc: [
+                 1.0 - frame.sky.sky_light_factor,
+@@ -9663,7 +9699,15 @@ impl Renderer {
+                 0,
+                 0,
+             ],
+-            sunrise_fan: if frame.sky.sunrise_color[3] > 0.001
++            sunrise_fan: if solar {
++                factory_sky::palette(
++                    &frame.sky,
++                    sun,
++                    frame.pack.rain,
++                    frame.pack.thunder,
++                    horizon_os::skyfall_abyss(),
++                )
++            } else if frame.sky.sunrise_color[3] > 0.001
+                 && !frame.title
+                 && frame.skybox
+                 && sky_visible
+@@ -9703,7 +9747,12 @@ impl Renderer {
+         // own view (no TAA jitter; the bob and the spin, as `fs_sky`'s `view_ray`),
+         // and its apex weight interpolates the barycentric the shader used to
+         // compute for every sky pixel.
+-        if frame.sky.sunrise_color[3] > 0.001 && !frame.title && frame.skybox && sky_visible {
++        if !solar
++            && frame.sky.sunrise_color[3] > 0.001
++            && !frame.title
++            && frame.skybox
++            && sky_visible
++        {
+             let sky_view_proj = views.primary().view_proj(pose);
+             let mut mesh = [[0.0f32; 5]; sunrise_fan::VERTICES];
+             for (to, from) in mesh
+@@ -11613,7 +11662,11 @@ impl Renderer {
+             &self.custom_sky_draws,
+             &globals,
+         );
+-        let celestial_vertices = frame.celestial.len().min(2048 * 4);
++        let celestial_vertices = if solar {
++            0
++        } else {
++            frame.celestial.len().min(2048 * 4)
++        };
+         // In vanilla frames (no shader pack, custom sky, core/sky, visbuffer,
+         // world primitives, MSAA, or GL depth remapping), draw the sky after solid
+         // terrain at reversed-Z `z = 0.0` with `CompareFunction::Equal` so
+@@ -12525,7 +12578,7 @@ impl Renderer {
+                     && !native_sky_pass
+                     && !native_sky
+                 {
+-                    self.draw_visible_sky_disc(&mut pass, frame, pack_sky_visibility);
++                    self.draw_visible_sky_disc(&mut pass, frame, pack_sky_visibility, solar);
+                     // OptiFine custom sky layers, over the disc and sunrise and under the
+                     // sun, moon and stars.
+                     if self.custom_sky.is_drawing() {
+@@ -12589,7 +12642,7 @@ impl Renderer {
+                     }
+                     pass.set_bind_group(0, &self.group, &[]);
+                 }
+-                let own_stars = self.executor.is_some_and(|c| c.hides_stars);
++                let own_stars = solar || self.executor.is_some_and(|c| c.hides_stars);
+                 if !frame.title
+                     && let Some((rotation, brightness)) = frame.stars
+                     && brightness > 0.0
+@@ -13137,7 +13190,7 @@ impl Renderer {
+                 if frame.skybox {
+                     pass.set_pipeline(&self.sky_base_after_solid);
+                     pass.draw(0..3, 0..1);
+-                    if frame.sky.sunrise_color[3] > 0.001 {
++                    if !solar && frame.sky.sunrise_color[3] > 0.001 {
+                         pass.set_pipeline(&self.sunrise_after_solid);
+                         pass.set_vertex_buffer(0, self.sunrise_buffer.slice(..));
+                         pass.draw(0..sunrise_fan::VERTICES as u32, 0..1);
+@@ -13161,7 +13214,8 @@ impl Renderer {
+                     pass.set_bind_group(0, &self.group, &[]);
+                 }
+                 // The deferred route never runs with a pack's core stars (`should_defer_sky`).
+-                if let Some((rotation, brightness)) = frame.stars
++                if !solar
++                    && let Some((rotation, brightness)) = frame.stars
+                     && self.stars.draw_stage(
+                         &self.device,
+                         &mut pass,
+diff --git a/crates/horizon-client-render/src/gfx/factory_sky.rs b/crates/horizon-client-render/src/gfx/factory_sky.rs
+new file mode 100644
+index 0000000..35884d0
+--- /dev/null
++++ b/crates/horizon-client-render/src/gfx/factory_sky.rs
+@@ -0,0 +1,106 @@
++//! Factory's clear atmosphere. Compute the cycle once per frame, in the same
++//! display space as sky_finished. Use the actual celestial angles, including
++//! clock overrides, so the sky neither drifts nor restarts on a world change.
++use super::sunrise_fan::TRIANGLES;
++use crate::environment::Sky;
++use glam::Vec3;
++type Palette = [[f32; 4]; 2 * TRIANGLES];
++
++fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
++    let t = ((x - lo) / (hi - lo)).clamp(0.0, 1.0);
++    t * t * (3.0 - 2.0 * t)
++}
++
++fn rgb(hex: u32) -> Vec3 {
++    Vec3::new(
++        (hex >> 16) as f32,
++        ((hex >> 8) & 255) as f32,
++        (hex & 255) as f32,
++    ) / 255.0
++}
++
++/// Reuse the otherwise idle fan uniforms. No new bindings, passes or resources.
++pub(super) fn palette(sky: &Sky, sun: Vec3, rain: f32, thunder: f32, abyss: f32) -> Palette {
++    // The fan stores east in z. Convert to the same world axes as the bodies.
++    let h = sun.y;
++    let east = smooth(-0.45, 0.45, sun.z);
++    let daylight = smooth(0.21, 0.62, h);
++    let twilight = smooth(-0.245, -0.035, h);
++    let warmth = smooth(-0.155, 0.045, h) * (1.0 - daylight);
++    // Fournaise through dawn and golden hour. In the west only, soften
++    // towards Ambre solaire as the sun drops through the last 13 degrees.
++    let furnace = east + (1.0 - east) * smooth(0.065, 0.225, h);
++    let ember = |amber, fire| rgb(amber).lerp(rgb(fire), furnace);
++    let top = rgb(0x020817)
++        .lerp(rgb(0x154886), twilight)
++        .lerp(ember(0x243663, 0x321f42), warmth)
++        .lerp(rgb(0x074399), daylight);
++    let belt = rgb(0x112544)
++        .lerp(rgb(0x516eac), twilight)
++        .lerp(ember(0xb25970, 0xbd3448), warmth)
++        .lerp(rgb(0x377bc6), daylight);
++    let rim = rgb(0x275885)
++        .lerp(rgb(0xdeaaa7), twilight)
++        .lerp(ember(0xff9a51, 0xff5a22), warmth)
++        .lerp(rgb(0xd0eeff), daylight);
++    let limb = ember(0xffbf55, 0xffb225);
++    let radius = 0.022 + warmth * (0.015 + 0.022 * furnace);
++    let (mx, my) = sky.moon_angle.to_radians().sin_cos();
++    let (phase_sin, phase_cos) = (sky.moon_phase as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
++    let (sx, sy) = sky.star_angle.to_radians().sin_cos();
++    let mut p = [[0.0; 4]; 2 * TRIANGLES];
++    p[0] = top.extend(daylight).to_array();
++    p[1] = belt.extend(warmth).to_array();
++    p[2] = rim.extend(radius).to_array();
++    p[3] = limb.extend(smooth(-0.10, 0.035, h)).to_array();
++    p[4] = [-mx, my, phase_sin, phase_cos];
++    p[5] = [rain.clamp(0.0, 1.0), thunder.clamp(0.0, 1.0), sx, sy];
++    // Match the native sky-fall fade even on a bright solar disc.
++    p[6][0] = (1.0 - abyss).powi(2);
++    p
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn at(degrees_from_noon: f32) -> Palette {
++        let (sin, cos) = degrees_from_noon.to_radians().sin_cos();
++        palette(&Sky::default(), Vec3::new(0.0, cos, -sin), 0.0, 0.0, 0.0)
++    }
++
++    #[test]
++    fn clear_cycle_has_two_distinct_horizons_and_a_cool_blue_hour() {
++        let dawn = at(-86.0);
++        let noon = at(0.0);
++        let gold = at(77.0);
++        let set = at(86.0);
++        let blue = at(100.0);
++        let night = at(180.0);
++        assert!(dawn[2][1] < 0.4 && gold[2][1] < 0.4);
++        assert!(set[2][1] > 0.55 && set[2][1] < 0.7);
++        assert!(noon[0][2] > 0.55 && noon[0][0] < 0.05);
++        assert!(blue[1][2] > blue[1][0] && blue[0][2] > night[0][2]);
++        assert!(night[0][2] < 0.1 && night[2][2] > 0.45);
++    }
++
++    #[test]
++    fn abyss_fades_the_whole_sky_quadratically() {
++        for (abyss, expected) in [(0.0, 1.0), (0.5, 0.25), (1.0, 0.0)] {
++            let p = palette(&Sky::default(), Vec3::Y, 0.0, 0.0, abyss);
++            assert_eq!(p[6][0], expected);
++        }
++    }
++
++    #[test]
++    fn continuous_over_a_full_orbit_including_midnight() {
++        let mut last = at(180.0);
++        for step in -12000..=12000 {
++            let next = at(step as f32 * 0.015);
++            for (a, b) in next.iter().flatten().zip(last.iter().flatten()) {
++                assert!((a - b).abs() < 0.004, "step {step}: {a} vs {b}");
++            }
++            last = next;
++        }
++    }
++}
+diff --git a/crates/horizon-client-render/src/gfx/pack_visibility.rs b/crates/horizon-client-render/src/gfx/pack_visibility.rs
+index a521eb4..aa5eb7d 100644
+--- a/crates/horizon-client-render/src/gfx/pack_visibility.rs
++++ b/crates/horizon-client-render/src/gfx/pack_visibility.rs
+@@ -16,6 +16,7 @@ impl Renderer {
+         pass: &mut wgpu::RenderPass<'_>,
+         frame: &Frame<'_>,
+         visibility: SkyVisibility,
++        solar: bool,
+     ) {
+         if !visibility.sky {
+             return;
+@@ -29,7 +30,7 @@ impl Renderer {
+                 draw_sky_part(pass, visibility, &self.sky_base, None, 3);
+             }
+         }
+-        if frame.sky.sunrise_color[3] > 0.001 {
++        if !solar && frame.sky.sunrise_color[3] > 0.001 {
+             match self.core_sky.as_ref().filter(|c| c.draws_sunrise()) {
+                 Some(core) => {
+                     core.draw_sunrise(pass);
+diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
+index c73e9bd..0f8d316 100644
+--- a/crates/horizon-client-render/src/graphics.rs
++++ b/crates/horizon-client-render/src/graphics.rs
+@@ -837,6 +837,10 @@ impl Graphics {
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Graphics {
+     pub preset: Preset,
++    /// Follow the server's per-map dynamic view distance (`SetChunkCacheRadius`, e.g. Hub 6 /
++    /// Islands 8 / Wilds 12 / Transit 4). Enabled by default; manually moving the Render Distance
++    /// slider disables it until toggled back on.
++    pub dynamic_render_distance: bool,
+     /// Distant surface terrain range, in chunks; 0 disables LODs.
+     pub lod_distance: u32,
+     /// How finely far terrain is drawn; Full unless the player picks Reduced.
+@@ -988,6 +992,7 @@ impl Default for Graphics {
+     fn default() -> Self {
+         Self {
+             preset: Preset::Custom,
++            dynamic_render_distance: true,
+             lod_distance: 0,
+             far_detail: FarDetail::Full,
+             cave_culling: true,
+@@ -1135,6 +1140,9 @@ impl Graphics {
+             let number = |d: u32| value.parse().unwrap_or(d);
+             match key.trim() {
+                 "preset" => g.preset = Preset::parse(value),
++                "dynamicRenderDistance" => {
++                    g.dynamic_render_distance = flag(g.dynamic_render_distance)
++                }
+                 "lodDistance" => {
+                     g.lod_distance = number(g.lod_distance).min(crate::lod::MAX_CHUNKS)
+                 }
+@@ -1341,6 +1349,10 @@ impl Graphics {
+             text += &format!("watchdogDriver:{driver}\n");
+         }
+         text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
++        text += &format!(
++            "dynamicRenderDistance:{}\n",
++            bool_text(self.dynamic_render_distance)
++        );
+         text
+     }
+     pub fn save(&self, dir: &Path) {
+@@ -1675,6 +1687,7 @@ mod tests {
+     fn round_trips() {
+         let g = Graphics {
+             preset: Preset::Balanced,
++            dynamic_render_distance: false,
+             lod_distance: 256,
+             far_detail: FarDetail::Reduced,
+             cave_culling: false,
+diff --git a/crates/horizon-client-render/src/graphics_preset.rs b/crates/horizon-client-render/src/graphics_preset.rs
+index 21be685..7c31ff7 100644
+--- a/crates/horizon-client-render/src/graphics_preset.rs
++++ b/crates/horizon-client-render/src/graphics_preset.rs
+@@ -73,7 +73,7 @@ fn table(preset: Preset) -> Option<Table> {
+         Preset::Balanced => Table {
+             render_distance: 12,
+             simulation_distance: 8,
+-            clouds: "fast",
++            clouds: "false",
+             particles: 1,
+             entity_shadows: true,
+             biome_blend: 1,
+@@ -90,7 +90,7 @@ fn table(preset: Preset) -> Option<Table> {
+         Preset::Quality => Table {
+             render_distance: 16,
+             simulation_distance: 12,
+-            clouds: "true",
++            clouds: "false",
+             particles: 0,
+             entity_shadows: true,
+             biome_blend: 2,
+@@ -107,7 +107,7 @@ fn table(preset: Preset) -> Option<Table> {
+         Preset::Ultra => Table {
+             render_distance: 24,
+             simulation_distance: 12,
+-            clouds: "true",
++            clouds: "false",
+             particles: 0,
+             entity_shadows: true,
+             biome_blend: 3,
+diff --git a/crates/horizon-client-render/src/graphics_ui.rs b/crates/horizon-client-render/src/graphics_ui.rs
+index 8cfa9e0..8066a86 100644
+--- a/crates/horizon-client-render/src/graphics_ui.rs
++++ b/crates/horizon-client-render/src/graphics_ui.rs
+@@ -104,6 +104,7 @@ impl Page {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum H {
+     Preset,
++    DynamicRenderDistance,
+     LodDistance,
+     FarDetail,
+     CaveCulling,
+@@ -222,6 +223,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+                 (
+                     "Distance",
+                     vec![
++                        h(
++                            H::DynamicRenderDistance,
++                            Low,
++                            "Follows the server's per-map view distance (Hub, Islands, Wilds).",
++                        ),
+                         v(
+                             Opt::RenderDistance,
+                             High,
+@@ -914,6 +920,9 @@ impl H {
+         let g = &s.horizon;
+         match self {
+             H::Preset => labelled("Horizon Preset", g.preset.label()),
++            H::DynamicRenderDistance => {
++                labelled("Dynamic Render Distance", on_off(g.dynamic_render_distance))
++            }
+             H::LodDistance => match g.lod_distance {
+                 0 => labelled("LOD Distance", "Off"),
+                 n => labelled("LOD Distance", lang::tr("%s chunks", &[&n])),
+@@ -1093,6 +1102,7 @@ impl H {
+         }
+         let g = &mut s.horizon;
+         match self {
++            H::DynamicRenderDistance => g.dynamic_render_distance = !g.dynamic_render_distance,
+             H::FarDetail => {
+                 g.far_detail = step(&[FarDetail::Full, FarDetail::Reduced], g.far_detail, back)
+             }
+@@ -1231,6 +1241,7 @@ fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
+ fn graphics_key_item(key: &str) -> Option<H> {
+     Some(match key {
+         "preset" => H::Preset,
++        "dynamicRenderDistance" => H::DynamicRenderDistance,
+         "lodDistance" => H::LodDistance,
+         "farDetail" => H::FarDetail,
+         "caveCulling" => H::CaveCulling,
+@@ -1467,6 +1478,7 @@ impl Item {
+     pub fn switch(self, s: &Settings) -> Option<bool> {
+         let g = &s.horizon;
+         Some(match self {
++            Item::Horizon(H::DynamicRenderDistance) => g.dynamic_render_distance,
+             Item::Horizon(H::CaveCulling) => g.cave_culling,
+             Item::Horizon(H::OpaqueIce) => g.opaque_ice,
+             Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
+@@ -1531,7 +1543,12 @@ impl Item {
+         }
+         match self {
+             // Options.applyGraphicsPreset, as Video Settings' slider does it.
+-            Item::Vanilla(o) => crate::options_ui::set_slider(o, s, v),
++            Item::Vanilla(o) => {
++                crate::options_ui::set_slider(o, s, v);
++                if o == Opt::RenderDistance {
++                    s.horizon.dynamic_render_distance = false;
++                }
++            }
+             Item::Horizon(h) => h.set_slider(s, v),
+             Item::Extra(_) | Item::Benchmark(_) => return,
+         }
+@@ -1556,6 +1573,7 @@ impl Item {
+             Item::Extra(_)
+                 | Item::Horizon(
+                     H::Preset
++                        | H::DynamicRenderDistance
+                         | H::Overlay
+                         | H::ScreenshotQuality
+                         | H::Pacing
+@@ -3390,6 +3408,16 @@ mod tests {
+         assert!(s.horizon.fxaa && !s.horizon.taa && !s.horizon.msaa4x);
+         assert_eq!(s.horizon.upscaling, Upscaling::Native);
+ 
++        // Dynamic Render Distance defaults ON, toggles via key/UI without breaking Preset,
++        // and moving the manual Render Distance slider turns it OFF.
++        assert!(s.horizon.dynamic_render_distance);
++        set_key(&mut s, "dynamicRenderDistance", "false").unwrap();
++        assert!(!s.horizon.dynamic_render_distance);
++        set_key(&mut s, "dynamicRenderDistance", "true").unwrap();
++        assert!(s.horizon.dynamic_render_distance);
++        Item::Vanilla(Opt::RenderDistance).set_slider(&mut s, 0.2, &NONE);
++        assert!(!s.horizon.dynamic_render_distance);
++
+         // HDR and GraphicsApi clear their startup/watchdog holds, and GraphicsApi syncs options.txt.
+         s.horizon.hdr_failed_start = Some("driver".into());
+         s.horizon.safe_start = Some("driver".into());
+diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
+index ebd9fc2..ff7eadd 100644
+--- a/crates/horizon-client-render/src/hud.rs
++++ b/crates/horizon-client-render/src/hud.rs
+@@ -1188,6 +1188,17 @@ impl HudAtlas {
+         ));
+         Ok(atlas)
+     }
++    /// Fast minimal HUD atlas for instant Title Screen mount (packs only `gui` and `font`
++    /// textures, skipping entity/block/item/particle/JEI/mod-slot generation).
++    pub fn build_menu_only(root: &ResourceSource) -> Result<Self> {
++        let mut atlas = Self::pack(root, root, &["gui", "font"], false, false)?;
++        pack_text::load_shaders(&mut atlas, root, root);
++        atlas.sprite_modifiers = std::sync::Arc::new(sprite_modifiers::SpriteModifiers::read(
++            root,
++            atlas.sprites.keys(),
++        ));
++        Ok(atlas)
++    }
+     /// Empty slots written at run time: map textures (game/blocks/maps/mod.rs), the
+     /// minimap, a native mod's own image, downloaded skins, world and pack
+     /// icons and the on-screen keyboard's text. Their pixels are already zero
+@@ -1775,6 +1786,12 @@ impl HudAtlas {
+         {
+             edition.3 = pixels;
+         }
++        // A single, uncut logo in both the early menu atlas and the full game atlas.
++        if folders.contains(&"gui") {
++            let (width, height, rgba) =
++                decode_bytes(include_bytes!("../../horizon-baf2-proto/src/brand/minefactory.png"))?;
++            images.push(("minefactory/title".into(), width, height, rgba));
++        }
+         images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
+         // The main menu's Mods button, unless a pack brought its own icon.
+         let mods_icon = crate::mods_screen::icon_image();
+diff --git a/crates/horizon-client-render/src/level_loading.rs b/crates/horizon-client-render/src/level_loading.rs
+index 952c1c7..b7261e8 100644
+--- a/crates/horizon-client-render/src/level_loading.rs
++++ b/crates/horizon-client-render/src/level_loading.rs
+@@ -501,7 +501,13 @@ pub fn draw_loading_overlay_with_style(
+     let (w, h) = (batch.width, batch.height);
+     batch.fill(atlas, 0.0, 0.0, w, h, swap_red_blue(style.background));
+     let (x, y, half_width, logo_height) = logo_layout(w, h);
+-    if !matches!(&style.logo, LoadingOverlayLogo::Hidden)
++    if matches!(&style.logo, LoadingOverlayLogo::Original)
++        && let Some(r) = atlas.sprites.get("minefactory/title").copied()
++    {
++        let width = (half_width * 2) as f32;
++        let height = width * 44.0 / 256.0;
++        batch.rect_uv(x as f32, (h - height) * 0.5, width, height, r, u32::MAX);
++    } else if !matches!(&style.logo, LoadingOverlayLogo::Hidden)
+         && let Some(r) = atlas.sprites.get(MOJANG_STUDIOS_LOGO).copied()
+     {
+         // blit(.., u, v, width, height, 120, 60, 120, 120): the left half
+@@ -613,7 +619,9 @@ fn styled_loading_overlay_blends_both_logo_halves_on_gpu() {
+     texels.extend([100, 200, 250, 255].repeat(120 * 60));
+     writer.write_image_data(&texels).unwrap();
+     writer.finish().unwrap();
+-    let atlas = HudAtlas::build(&ResourceSource::directory(dir.path().to_owned())).unwrap();
++    let mut atlas = HudAtlas::build(&ResourceSource::directory(dir.path().to_owned())).unwrap();
++    // Exercise the alternate pack fallback without the built-in title.
++    assert!(atlas.sprites.remove("minefactory/title").is_some());
+     assert!(atlas.sprites.contains_key(MOJANG_STUDIOS_LOGO));
+ 
+     let size = [320, 240];
+diff --git a/crates/horizon-client-render/src/options_file.rs b/crates/horizon-client-render/src/options_file.rs
+index 5945485..cf74b48 100644
+--- a/crates/horizon-client-render/src/options_file.rs
++++ b/crates/horizon-client-render/src/options_file.rs
+@@ -160,7 +160,7 @@ static TABLE: LazyLock<Vec<Def>> = LazyLock::new(|| {
+         id("narrator", 4, 0),
+         id("particles", 3, 0),
+         b("reducedDebugInfo", false),
+-        def("renderClouds", O(Clouds), V::Int(2)),
++        def("renderClouds", O(Clouds), V::Int(0)),
+         i("cloudRange", 2, 128, 128),
+         i("renderDistance", 2, MAX_RENDER_DISTANCE, 12),
+         i("simulationDistance", 5, 32, 12),
+@@ -853,7 +853,7 @@ mod control_tests {
+             (fov["type"].as_str(), fov["min"].as_i64()),
+             (Some("int"), Some(30))
+         );
+-        assert_eq!(f.describe("renderClouds").unwrap()["value"], "true");
++        assert_eq!(f.describe("renderClouds").unwrap()["value"], "false");
+         assert_eq!(
+             f.describe("key_key.forward").unwrap()["value"],
+             "key.keyboard.w"
+diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
+index 67c6dd2..bdc7557 100644
+--- a/crates/horizon-client-render/src/options_ui.rs
++++ b/crates/horizon-client-render/src/options_ui.rs
+@@ -158,6 +158,7 @@ pub(crate) fn vanilla_control_options() -> Vec<Opt> {
+         Opt::ToggleAttack,
+         Opt::ToggleUse,
+         Opt::AutoJump,
++        Opt::InstantStep,
+         Opt::SprintWindow,
+         Opt::QuitShortcuts,
+     ];
+@@ -291,6 +292,7 @@ impl Opt {
+             Opt::ToggleAttack => "key.attack",
+             Opt::ToggleUse => "key.use",
+             Opt::AutoJump => "options.autoJump",
++            Opt::InstantStep => "horizon.options.instant_step",
+             Opt::SprintWindow => "options.sprintWindow",
+             Opt::QuitShortcuts => "options.quitShortcuts",
+             Opt::CtrlClickEmulatesRightClick => "options.ctrlClickEmulatesRightClick",
+@@ -897,6 +899,7 @@ impl Opt {
+                 "options.key.hold"
+             }),
+             Opt::AutoJump => on_off(s.auto_jump),
++            Opt::InstantStep => on_off(s.extras.instant_step),
+             Opt::QuitShortcuts => on_off(s.quit_shortcuts),
+             Opt::CtrlClickEmulatesRightClick => on_off(s.ctrl_click_emulates_right_click),
+             Opt::OperatorItemsTab => on_off(s.operator_items_tab),
+@@ -1220,6 +1223,7 @@ impl Opt {
+             Opt::ToggleAttack => s.toggle_attack = !s.toggle_attack,
+             Opt::ToggleUse => s.toggle_use = !s.toggle_use,
+             Opt::AutoJump => s.auto_jump = !s.auto_jump,
++            Opt::InstantStep => s.extras.instant_step = !s.extras.instant_step,
+             Opt::QuitShortcuts => s.quit_shortcuts = !s.quit_shortcuts,
+             Opt::CtrlClickEmulatesRightClick => {
+                 s.ctrl_click_emulates_right_click = !s.ctrl_click_emulates_right_click
+@@ -1368,7 +1372,7 @@ pub fn apply_preset(s: &mut Settings) {
+             s.prioritize_chunk_updates = 0;
+             s.simulation_distance = 6;
+             s.smooth_lighting = false;
+-            s.clouds = "fast".into();
++            s.clouds = "false".into();
+             s.particles = 1;
+             s.mipmap_levels = 2;
+             s.entity_shadows = false;
+@@ -1386,7 +1390,7 @@ pub fn apply_preset(s: &mut Settings) {
+             s.prioritize_chunk_updates = 1;
+             s.simulation_distance = 12;
+             s.smooth_lighting = true;
+-            s.clouds = "true".into();
++            s.clouds = "false".into();
+             s.particles = 0;
+             s.mipmap_levels = 4;
+             s.entity_shadows = true;
+@@ -1441,6 +1445,12 @@ fn mod_mapping(s: &Settings, i: usize, k: usize) -> Option<(String, String)> {
+     Some((m.id.clone(), mapping.id.clone()))
+ }
+ 
++/// Stealth DA-16 gate: hides Staff-only mod keybinds from non-staff players in KeyBinds,
++/// conflict detection, and Reset All checks.
++pub(super) fn mod_key_hidden(category: &str) -> bool {
++    category == "key.categories.baf2_ui_staff" && !horizon_os::staff_ui_visible()
++}
++
+ fn key_conflicts(
+     s: &Settings,
+     owner: &str,
+@@ -1470,6 +1480,9 @@ fn key_conflicts(
+     }
+     for installed in &s.mods.installed {
+         for mapping in installed.native.iter().flat_map(|page| &page.mappings) {
++            if mod_key_hidden(&mapping.category) {
++                continue;
++            }
+             if installed.id == owner && mapping.id == id {
+                 continue;
+             }
+@@ -2074,12 +2087,19 @@ fn option_widget(s: &Settings, opt: Opt, x: f32, y: f32, w: f32) -> Widget {
+ }
+ /// The least GUI size a shell screen lays its keys out for, before it has been drawn at its own.
+ const MIN_KEY_GUI: (f32, f32) = (480.0, 240.0);
+-/// The PvP & HUD page's rows: its items under their headers.
++/// The PvP & HUD page's rows: its items under their headers, plus Minefactory HUD controls.
+ fn pvp_rows() -> Vec<Result<crate::extras::Item, &'static str>> {
+-    crate::pvp::rows()
++    let mut rows: Vec<Result<crate::extras::Item, &'static str>> = crate::pvp::rows()
+         .into_iter()
+         .map(|r| r.map(crate::extras::Item::Pvp))
+-        .collect()
++        .collect();
++    rows.push(Err("minefactory.options.header.hud"));
++    rows.push(Ok(crate::extras::Item::MfHudWaila));
++    rows.push(Ok(crate::extras::Item::MfHudPowerStrip));
++    rows.push(Ok(crate::extras::Item::MfHudQuests));
++    rows.push(Ok(crate::extras::Item::MfHudWildsBadge));
++    rows.push(Ok(crate::extras::Item::MfHudHotkeys));
++    rows
+ }
+ /// The items of PvP & HUD's rows whose label, with any of their first values, is wider than a
+ /// half-width button holds (`width` measures text with the screen's font): those take the
+@@ -2624,10 +2644,33 @@ impl OptionsUi {
+                         .filter(|opt| matches(*opt))
+                         .collect::<Vec<_>>(),
+                 ),
+-                // Keep navigation available regardless of the query.
++                // Keep navigation available regardless of the query; filter Minefactory option buttons cleanly.
+                 Row::Buttons(a, b) => {
+-                    filtered.push(Row::Buttons(a, b));
+-                    continue;
++                    let is_extra = |w: &Widget| {
++                        matches!(w.kind, WKind::Button { act: Act::Extra(_), .. })
++                    };
++                    if is_extra(&a) || b.as_ref().is_some_and(is_extra) {
++                        let mut kept: Vec<Widget> = [Some(a), b]
++                            .into_iter()
++                            .flatten()
++                            .filter(|w| match &w.kind {
++                                WKind::Button { label, .. } => {
++                                    label.plain().to_lowercase().contains(&query)
++                                }
++                                _ => true,
++                            })
++                            .collect();
++                        if kept.is_empty() {
++                            Vec::new()
++                        } else {
++                            let first = kept.remove(0);
++                            let second = kept.into_iter().next();
++                            vec![Row::Buttons(first, second)]
++                        }
++                    } else {
++                        filtered.push(Row::Buttons(a, b));
++                        continue;
++                    }
+                 }
+                 _ => Vec::new(),
+             };
+@@ -3068,6 +3111,16 @@ impl OptionsUi {
+                 )];
+                 let controls = vanilla_control_options();
+                 rows.extend(pairs(&controls));
++                // Minefactory camera zoom options, grouped cleanly under Controls.
++                rows.push(Row::Header("minefactory.options.header.zoom"));
++                rows.push(Row::Buttons(
++                    self.extra_button(s, crate::extras::Item::MfZoomToggle),
++                    Some(self.extra_button(s, crate::extras::Item::MfZoomDefault)),
++                ));
++                rows.push(Row::Buttons(
++                    self.extra_button(s, crate::extras::Item::MfZoomScroll),
++                    Some(self.extra_button(s, crate::extras::Item::MfZoomSmooth)),
++                ));
+                 // Horizon's controller page, after vanilla's rows.
+                 rows.push(Row::Buttons(
+                     button(
+@@ -9047,6 +9100,96 @@ mod tests {
+         assert_eq!(s.particles, 0);
+         ui.shift = false;
+     }
++
++    #[test]
++    fn staff_keybinds_and_options_respect_da16_stealth_gate() {
++        let mut s = Settings::default();
++        s.mods.installed.push(crate::mod_list::Installed {
++            id: "baf2_ui".into(),
++            title: "Minefactory Native UI".into(),
++            description: String::new(),
++            problem: None,
++            dev: false,
++            native: Some(crate::mod_list::NativePage {
++                mappings: vec![
++                    crate::mod_list::KeyMapping {
++                        id: "islands".into(),
++                        label: "key.baf2_ui.islands".into(),
++                        category: "key.categories.baf2_ui".into(),
++                        key: "key.keyboard.b".into(),
++                        modifiers: 0,
++                        context: crate::mod_list::KeyConflictContext::Universal,
++                    },
++                    crate::mod_list::KeyMapping {
++                        id: "admin_panel".into(),
++                        label: "key.baf2_ui.admin_panel".into(),
++                        category: "key.categories.baf2_ui_staff".into(),
++                        key: "key.keyboard.v".into(),
++                        modifiers: 0,
++                        context: crate::mod_list::KeyConflictContext::Universal,
++                    },
++                ],
++                ..Default::default()
++            }),
++        });
++
++        // Regular player (staff_ui_visible = false): ZERO Staff keybinds, ZERO conflicts, ZERO Staff options
++        horizon_os::set_staff_ui_visible(false);
++        let mut ui = OptionsUi::default();
++        ui.show(Page::KeyBinds);
++        let (widgets, ..) = ui.layout(&s, 480.0, 2000.0);
++        assert!(widgets.iter().any(|w| matches!(w.kind, WKind::Button { act: Act::ModKey(0, 0), .. })));
++        assert!(!widgets.iter().any(|w| matches!(w.kind, WKind::Button { act: Act::ModKey(0, 1), .. })));
++        let hidden_conflicts = key_conflicts(
++            &s,
++            "",
++            "key.jump",
++            "key.keyboard.v",
++            0,
++            crate::mod_list::KeyConflictContext::Universal,
++            false,
++        );
++        assert!(
++            !hidden_conflicts
++                .iter()
++                .any(|c| c.contains("admin_panel") || c.contains("Staff")),
++            "hidden Staff V key must never report a conflict for regular players: {hidden_conflicts:?}"
++        );
++
++        let mut h_ui = OptionsUi::default();
++        h_ui.show(Page::Horizon);
++        let (h_widgets, ..) = h_ui.layout(&s, 480.0, 2000.0);
++        assert!(h_widgets.iter().any(|w| matches!(
++            w.kind,
++            WKind::Button {
++                act: Act::Extra(crate::extras::Item::MfQuestGuide3d),
++                ..
++            }
++        )));
++        assert!(!h_widgets.iter().any(|w| matches!(
++            w.kind,
++            WKind::Button {
++                act: Act::Extra(crate::extras::Item::MfStaffPillMode),
++                ..
++            }
++        )));
++
++        // Staff (staff_ui_visible = true): Staff keybinds and Staff options appear cleanly
++        horizon_os::set_staff_ui_visible(true);
++        let (widgets_staff, ..) = ui.layout(&s, 480.0, 2000.0);
++        assert!(widgets_staff.iter().any(|w| matches!(w.kind, WKind::Button { act: Act::ModKey(0, 1), .. })));
++        let (h_widgets_staff, ..) = h_ui.layout(&s, 480.0, 2000.0);
++        assert!(h_widgets_staff.iter().any(|w| matches!(
++            w.kind,
++            WKind::Button {
++                act: Act::Extra(crate::extras::Item::MfStaffPillMode),
++                ..
++            }
++        )));
++
++        // Always restore default stealth state for other tests
++        horizon_os::set_staff_ui_visible(false);
++    }
+ }
+ 
+ fn preset_from_slider(v: f32) -> usize {
+diff --git a/crates/horizon-client-render/src/options_ui/layout.rs b/crates/horizon-client-render/src/options_ui/layout.rs
+index 24829e6..5134278 100644
+--- a/crates/horizon-client-render/src/options_ui/layout.rs
++++ b/crates/horizon-client-render/src/options_ui/layout.rs
+@@ -390,18 +390,28 @@ impl OptionsUi {
+                     let Some(page) = m.native.as_ref().filter(|p| !p.mappings.is_empty()) else {
+                         continue;
+                     };
++                    let visible_mappings: Vec<(usize, &_)> = page
++                        .mappings
++                        .iter()
++                        .enumerate()
++                        .filter(|(_, mapping)| {
++                            if mod_key_hidden(&mapping.category) {
++                                return false;
++                            }
++                            query.is_empty()
++                                || lang::get(&mapping.label).to_lowercase().contains(&query)
++                                || lang::get(&mapping.category).to_lowercase().contains(&query)
++                        })
++                        .collect();
++                    if visible_mappings.is_empty() {
++                        continue;
++                    }
+                     rows.begin(&out, y);
+                     out.push(section_title(Text::literal(m.title.clone()), y, w));
+                     y += 20.0;
+                     rows.end(&mut out, y);
+                     let mut last_category = "";
+-                    for (k, mapping) in page.mappings.iter().enumerate() {
+-                        if !query.is_empty()
+-                            && !lang::get(&mapping.label).to_lowercase().contains(&query)
+-                            && !lang::get(&mapping.category).to_lowercase().contains(&query)
+-                        {
+-                            continue;
+-                        }
++                    for (k, mapping) in visible_mappings {
+                         let category = mapping.category.as_str();
+                         if !category.is_empty() && category != last_category {
+                             last_category = category;
+@@ -487,6 +497,9 @@ impl OptionsUi {
+                             continue;
+                         };
+                         for mapping in &page.mappings {
++                            if mod_key_hidden(&mapping.category) {
++                                continue;
++                            }
+                             let (key, modifiers) = s.mods.binding(
+                                 &m.id,
+                                 &mapping.id,
+diff --git a/crates/horizon-client-render/src/options_ui_pages.rs b/crates/horizon-client-render/src/options_ui_pages.rs
+index 49c330a..3df92cd 100644
+--- a/crates/horizon-client-render/src/options_ui_pages.rs
++++ b/crates/horizon-client-render/src/options_ui_pages.rs
+@@ -137,6 +137,26 @@ impl OptionsUi {
+             Row::Buttons(open("horizon.mods.browse", Page::ModBrowser), None),
+         ];
+         self.added_entries(&mut rows);
++        rows.push(Row::Header("minefactory.options.header.gameplay"));
++        rows.push(Row::Buttons(
++            self.extra_button(s, crate::extras::Item::MfQuestGuide3d),
++            Some(self.extra_button(s, crate::extras::Item::MfAntigriefToasts)),
++        ));
++        rows.push(Row::Buttons(
++            self.extra_button(s, crate::extras::Item::MfQuestSounds),
++            None,
++        ));
++        if horizon_os::staff_ui_visible() {
++            rows.push(Row::Header("minefactory.options.header.staff"));
++            rows.push(Row::Buttons(
++                self.extra_button(s, crate::extras::Item::MfStaffPillMode),
++                Some(self.extra_button(s, crate::extras::Item::MfStaffDefaultLabZone)),
++            ));
++            rows.push(Row::Buttons(
++                self.extra_button(s, crate::extras::Item::MfStaffConfirmDestructive),
++                None,
++            ));
++        }
+         rows
+     }
+ 
+diff --git a/crates/horizon-client-render/src/pvp.rs b/crates/horizon-client-render/src/pvp.rs
+index 7cdbc53..24ae159 100644
+--- a/crates/horizon-client-render/src/pvp.rs
++++ b/crates/horizon-client-render/src/pvp.rs
+@@ -753,7 +753,7 @@ impl ChatOptions {
+ 
+ /// Combat feel (`docs/pvp.md`): how fights look. Legacy draws them as 1.8.9 did; what the
+ /// game sends to a server never changes, so a vanilla server and its anticheat see 26.3.
+-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct Combat {
+     /// Legacy (1.8.9) instead of Modern.
+     pub legacy: bool,
+@@ -766,6 +766,29 @@ pub struct Combat {
+     /// (`horizon_client::legacy_combat`). Never used as a client of a server.
+     pub rules: bool,
+ }
++impl Default for Combat {
++    fn default() -> Self {
++        #[cfg(target_arch = "wasm32")]
++        {
++            // Native invisible 1.8.9 PvP & interaction feel on the web build.
++            Self {
++                legacy: true,
++                indicator: false,
++                sounds: true,
++                rules: true,
++            }
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            Self {
++                legacy: false,
++                indicator: false,
++                sounds: false,
++                rules: false,
++            }
++        }
++    }
++}
+ impl Combat {
+     /// Whether this client leaves out sound `name` a server sent: under Legacy with its
+     /// sounds, the `entity.player.attack.*` family (strong, weak, crit, sweep, knockback,
+diff --git a/crates/horizon-client-render/src/settings.rs b/crates/horizon-client-render/src/settings.rs
+index 8428c55..e974780 100644
+--- a/crates/horizon-client-render/src/settings.rs
++++ b/crates/horizon-client-render/src/settings.rs
+@@ -280,7 +280,7 @@ impl Default for Settings {
+             vsync: true,
+             fullscreen: false,
+             smooth_lighting: true,
+-            clouds: "true".into(),
++            clouds: "false".into(),
+             cloud_range: 128,
+             particles: 0,
+             entity_distance: 1.0,
+@@ -460,9 +460,23 @@ impl Settings {
+                     mods,
+                     ..Self::default()
+                 };
+-                // The browser's first start picks the Performance preset.
++                // The browser's first start picks the Performance preset and native Minefactory defaults.
+                 #[cfg(target_arch = "wasm32")]
+-                crate::graphics::apply_preset(crate::graphics::Preset::Performance, &mut settings);
++                {
++                    crate::graphics::apply_preset(crate::graphics::Preset::Performance, &mut settings);
++                    settings.gui_scale = 3;
++                    settings.fov = 90.0;
++                    settings.mouse_wheel_sensitivity = 10.0;
++                    if let Some(i) = SOUND_SOURCES.iter().position(|&s| s == "music") {
++                        settings.volumes[i] = 0.0;
++                    }
++                    settings.attack_indicator = 0;
++                    settings.keys.set("key.sprint", "key.keyboard.left.shift");
++                    settings.keys.set("key.sneak", "key.keyboard.caps.lock");
++                    settings.keys.set("key.drop", "key.keyboard.z");
++                    settings.keys.set("key.inventory", "key.keyboard.tab");
++                    settings.keys.set("key.playerlist", "key.keyboard.u");
++                }
+                 settings
+             }
+         };
+@@ -935,6 +949,7 @@ pub enum Opt {
+     ToggleAttack,
+     ToggleUse,
+     AutoJump,
++    InstantStep,
+     SprintWindow,
+     QuitShortcuts,
+     CtrlClickEmulatesRightClick,
+diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
+index 3e5077c..43c4f59 100644
+--- a/crates/horizon-client-render/src/skins.rs
++++ b/crates/horizon-client-render/src/skins.rs
+@@ -1017,6 +1017,216 @@ pub fn own_look() -> Option<std::sync::Arc<OwnLook>> {
+     OWN_LOOK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+ }
+ 
++/// Live peer skin synchronized from the Minefactory gateway (Zero-Trust validated).
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct RemoteBaf2Look {
++    pub rgba: Vec<u8>,
++    pub slim: bool,
++    pub revision: u64,
++}
++
++static REMOTE_BAF2_LOOKS: std::sync::OnceLock<
++    std::sync::Mutex<std::collections::HashMap<u128, std::sync::Arc<RemoteBaf2Look>>>,
++> = std::sync::OnceLock::new();
++
++fn remote_baf2_map()
++-> &'static std::sync::Mutex<std::collections::HashMap<u128, std::sync::Arc<RemoteBaf2Look>>> {
++    REMOTE_BAF2_LOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
++}
++
++pub fn set_remote_baf2_look(uuid: u128, rgba: Vec<u8>, slim: bool, revision: u64) {
++    if rgba.len() != 64 * 64 * 4 {
++        return;
++    }
++    let mut map = remote_baf2_map().lock().unwrap_or_else(|e| e.into_inner());
++    if map.len() > 256 && !map.contains_key(&uuid) {
++        map.clear();
++    }
++    map.insert(
++        uuid,
++        std::sync::Arc::new(RemoteBaf2Look {
++            rgba,
++            slim,
++            revision,
++        }),
++    );
++}
++
++pub fn remote_baf2_look(uuid: u128) -> Option<std::sync::Arc<RemoteBaf2Look>> {
++    remote_baf2_map()
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .get(&uuid)
++        .cloned()
++}
++
++/// Strict Zero-Trust PNG Skin Sanitizer (client-side defense-in-depth matching gateway).
++/// Never trusts a single input bit: enforces <= 64 KiB cap, exact PNG magic, pre-validates
++/// chunk framing & 64x64/64x32 dimensions BEFORE zlib decompression, rejects APNG & trailing
++/// polyglot data, enforces opaque base body UVs, strips hidden alpha=0 RGB channels, and
++/// re-encodes a brand-new minimal PNG (`IHDR` + `IDAT` + `IEND` only) from scratch.
++pub fn sanitize_skin_png_zero_trust(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
++    const MAX_RAW: usize = 64 * 1024;
++    const SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
++
++    if raw.is_empty() {
++        return Err("Empty skin file.".into());
++    }
++    if raw.len() > MAX_RAW {
++        return Err("Skin file is too large (max 64 KiB).".into());
++    }
++    if raw.len() < 8 + 12 + 13 + 12 || raw[..8] != SIG {
++        return Err("Invalid PNG file signature.".into());
++    }
++
++    let mut pos = 8usize;
++    let mut seen_ihdr = false;
++    let mut seen_idat = false;
++    let mut seen_iend = false;
++    let mut pre_w = 0u32;
++    let mut pre_h = 0u32;
++
++    while pos < raw.len() {
++        if seen_iend {
++            return Err("Rejected PNG with trailing data after IEND.".into());
++        }
++        if pos.checked_add(12).is_none_or(|e| e > raw.len()) {
++            return Err("Malformed PNG chunk structure.".into());
++        }
++        let len = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
++        let ctype = &raw[pos + 4..pos + 8];
++        let dstart = pos + 8;
++        let dend = dstart
++            .checked_add(len)
++            .ok_or_else(|| "Malformed PNG chunk length.".to_owned())?;
++        let cend = dend
++            .checked_add(4)
++            .ok_or_else(|| "Malformed PNG chunk CRC.".to_owned())?;
++        if cend > raw.len() {
++            return Err("Truncated PNG chunk.".into());
++        }
++        if !seen_ihdr {
++            if ctype != b"IHDR" || len != 13 {
++                return Err("Missing IHDR header.".into());
++            }
++            let d = &raw[dstart..dend];
++            pre_w = u32::from_be_bytes([d[0], d[1], d[2], d[3]]);
++            pre_h = u32::from_be_bytes([d[4], d[5], d[6], d[7]]);
++            if pre_w != 64 || (pre_h != 64 && pre_h != 32) {
++                return Err(format!("Skin must be 64x64 or 64x32 (got {pre_w}x{pre_h})."));
++            }
++            let depth = d[8];
++            let color = d[9];
++            let valid_depth = match color {
++                0 | 3 => matches!(depth, 1 | 2 | 4 | 8),
++                2 | 4 | 6 => depth == 8,
++                _ => false,
++            };
++            if !valid_depth || d[10] != 0 || d[11] != 0 || d[12] > 1 {
++                return Err("Unsupported PNG format.".into());
++            }
++            seen_ihdr = true;
++        } else {
++            match ctype {
++                b"IHDR" => return Err("Duplicate IHDR chunk.".into()),
++                b"acTL" | b"fcTL" | b"fdAT" => return Err("Animated PNGs are not allowed.".into()),
++                b"IDAT" => seen_idat = true,
++                b"IEND" => {
++                    if len != 0 {
++                        return Err("Non-empty IEND chunk.".into());
++                    }
++                    seen_iend = true;
++                }
++                _ => {}
++            }
++        }
++        pos = cend;
++    }
++    if !seen_ihdr || !seen_idat || !seen_iend {
++        return Err("Incomplete PNG stream.".into());
++    }
++
++    let mut decoder = png::Decoder::new_with_limits(
++        std::io::Cursor::new(raw),
++        png::Limits { bytes: 128 * 1024 },
++    );
++    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
++    let mut reader = decoder
++        .read_info()
++        .map_err(|e| format!("PNG decode failed: {e}"))?;
++    let info = reader.info();
++    if info.width != pre_w || info.height != pre_h {
++        return Err("PNG header dimension mismatch.".into());
++    }
++    let buf_len = reader
++        .output_buffer_size()
++        .ok_or_else(|| "PNG buffer size overflow.".to_owned())?;
++    if buf_len > 64 * 64 * 4 {
++        return Err("PNG output exceeds 64x64 RGBA.".into());
++    }
++    let mut decoded = vec![0u8; buf_len];
++    let frame = reader
++        .next_frame(&mut decoded)
++        .map_err(|e| format!("PNG frame decode failed: {e}"))?;
++    let expected = (frame.width as usize) * (frame.height as usize) * 4;
++    if frame.buffer_size() != expected
++        || frame.color_type != png::ColorType::Rgba
++        || frame.bit_depth != png::BitDepth::Eight
++    {
++        return Err("Unsupported decoded PNG pixel layout.".into());
++    }
++    let mut rgba = process_legacy_skin(frame.width, frame.height, &decoded[..expected])
++        .ok_or_else(|| "Invalid skin pixel dimensions.".to_owned())?;
++
++    // Anti-invisibility enforcement on mandatory base body parts
++    let force_opaque = |buf: &mut [u8], x0: usize, y0: usize, w: usize, h: usize| {
++        for y in y0..(y0 + h) {
++            for x in x0..(x0 + w) {
++                let i = (y * 64 + x) * 4;
++                if buf[i + 3] == 0 {
++                    buf[i] = 48;
++                    buf[i + 1] = 52;
++                    buf[i + 2] = 60;
++                }
++                buf[i + 3] = 255;
++            }
++        }
++    };
++    force_opaque(&mut rgba, 8, 0, 16, 8);
++    force_opaque(&mut rgba, 0, 8, 32, 8);
++    force_opaque(&mut rgba, 4, 16, 8, 4);
++    force_opaque(&mut rgba, 0, 20, 16, 12);
++    force_opaque(&mut rgba, 20, 16, 16, 4);
++    force_opaque(&mut rgba, 16, 20, 24, 12);
++    force_opaque(&mut rgba, 44, 16, 8, 4);
++    force_opaque(&mut rgba, 40, 20, 16, 12);
++    force_opaque(&mut rgba, 20, 48, 8, 4);
++    force_opaque(&mut rgba, 16, 52, 16, 12);
++    force_opaque(&mut rgba, 36, 48, 8, 4);
++    force_opaque(&mut rgba, 32, 52, 16, 12);
++    for px in rgba.chunks_exact_mut(4) {
++        if px[3] == 0 {
++            px[0] = 0;
++            px[1] = 0;
++            px[2] = 0;
++        }
++    }
++
++    // Re-encode brand-new minimal PNG (IHDR + IDAT + IEND only) from scratch
++    let mut clean_png = Vec::with_capacity(4096);
++    {
++        let mut enc = png::Encoder::new(&mut clean_png, 64, 64);
++        enc.set_color(png::ColorType::Rgba);
++        enc.set_depth(png::BitDepth::Eight);
++        let mut wr = enc
++            .write_header()
++            .map_err(|e| format!("PNG encode failed: {e}"))?;
++        wr.write_image_data(&rgba)
++            .map_err(|e| format!("PNG encode failed: {e}"))?;
++    }
++    Ok((rgba, clean_png))
++}
++
+ /// The skin the launcher gives an offline name (`HORIZON_OFFLINE_SKIN`, a
+ /// PNG's path, and `HORIZON_OFFLINE_SKIN_MODEL`, `classic` or `slim`;
+ /// launcher/src/skins.rs): its 64x64 RGBA as `process_legacy_skin` lays it
+diff --git a/crates/horizon-client-render/src/terrain.wgsl b/crates/horizon-client-render/src/terrain.wgsl
+index e059ebc..4794846 100644
+--- a/crates/horizon-client-render/src/terrain.wgsl
++++ b/crates/horizon-client-render/src/terrain.wgsl
+@@ -1112,7 +1112,92 @@ fn sky_finished(color: vec3<f32>) -> vec4<f32> {
+ @fragment fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+     return sky_finished(sky_along_ray(view_ray(in.ndc)));
+ }
++// Clear sky for Factory. The daytime path needs no textures, noise or loops.
++fn factory_stars(p: vec2<f32>, density: f32) -> vec3<f32> {
++    let cell = floor(p);
++    var a = fract(cell.xyx * vec3(0.1031, 0.1030, 0.0973));
++    a += dot(a, a.yzx + vec3(33.33));
++    let b = fract((a.xxy + a.yzz) * a.zyx);
++    let r = fract(p) - (0.17 + 0.66 * b.xy);
++    let spot = exp2(-dot(r, r) * mix(55.0, 182.0, b.x));
++    let tint = mix(vec3(0.64, 0.81, 1.0), vec3(1.0, 0.90, 0.80), b.y);
++    return tint * spot * smoothstep(1.0 - density, 1.0, b.z);
++}
++
++fn factory_sky(d: vec3<f32>) -> vec3<f32> {
++    let top = globals.sunrise_fan[0];
++    let belt = globals.sunrise_fan[1];
++    let rim = globals.sunrise_fan[2];
++    let limb = globals.sunrise_fan[3];
++    let moon = globals.sunrise_fan[4];
++    let weather = globals.sunrise_fan[5];
++    let sun = vec3(globals.sun.zy, 0.0);
++    let y = max(d.y, 0.0);
++    let air = exp2(-y * 5.3);
++    let haze = exp2(-y * 13.0);
++    let facing = max(dot(d, sun), 0.0);
++    let focus = facing * facing;
++    let warmth = belt.a;
++    // Warmth is directional. Keep the antisolar arch cool, especially at dawn.
++    let strip = mix(belt.rgb, vec3(0.25, 0.31, 0.52), warmth * (1.0 - focus) * 0.68);
++    let horizon = mix(rim.rgb, limb.rgb, warmth * focus * focus);
++    var c = mix(top.rgb, strip, air);
++    c = mix(c, horizon, haze * (1.0 - warmth * (1.0 - focus) * 0.57));
++    c += focus * (0.115 * top.a + vec3(0.37, 0.115, 0.035) * warmth * air);
++    // The lower hemisphere is visible between islands. Continue the horizon to
++    // a darker nadir without a solid, cloud-like floor.
++    let underside = mix(belt.rgb, top.rgb, 0.47) * 0.82;
++    c = mix(c, underside, 1.0 - exp2(min(0.0, d.y) * 4.1));
++    let fog = exp2(-abs(d.y) * 19.0);
++    c = mix(c, globals.fog_color.rgb, fog * (0.30 - warmth * focus * 0.21));
++    let r = length(d - sun);
++    let clear = 1.0 - 0.92 * weather.x;
++    if limb.a > 0.0 {
++        let light = mix(vec3(1.0, 0.61, 0.23), vec3(0.86, 0.94, 1.0), top.a);
++        let corona = 0.135 * exp2(-5.6 * r) + 0.34 * exp2(-21.0 * r) + 0.48 * exp2(-49.0 * r);
++        // Warm forward scattering and a faint diffraction star close to a low sun.
++        // Evaluate the angular lobes by repeated double-angle identities.
++        let axis = vec2(d.z, dot(d.xy, vec2(-sun.y, sun.x)));
++        let v = axis * inverseSqrt(max(0.00001, dot(axis, axis)));
++        let cos2 = v.x * v.x - v.y * v.y;
++        let cos4 = 2.0 * cos2 * cos2 - 1.0;
++        let cos8 = 2.0 * cos4 * cos4 - 1.0;
++        let rays = cos8 * cos8 * cos8 * cos8 * exp2(-9.0 * r);
++        let backlight = warmth * (0.32 * exp2(-4.3 * r) + 0.11 * rays);
++        c += light * (corona + backlight) * clear * limb.a * smoothstep(-0.12, 0.02, d.y);
++        let disk = (1.0 - smoothstep(rim.a - 0.0014, rim.a + 0.0014, r))
++            * smoothstep(-0.002, 0.002, d.y);
++        c = mix(c, vec3(1.0, 1.0, 0.94 + 0.06 * top.a), disk * clear);
++    }
++    let night = 1.0 - smoothstep(-0.295, -0.066, sun.y);
++    if night > 0.0 && d.y > 0.0 {
++        // Rotate a projected star field about the polar axis, never the camera.
++        let p = d.xz / (1.0 + y);
++        let uv = vec2(dot(p, weather.wz), dot(p, vec2(-weather.z, weather.w)));
++        let stars = factory_stars(uv * 115.0, 0.15) + 0.62 * factory_stars(uv * 225.0, 0.22);
++        c += night * clear * smoothstep(0.0, 0.20, y) * stars;
++        let delta = (d - vec3(moon.xy, 0.0)) / 0.039;
++        let radius = length(delta);
++        let glow = exp2(-0.48 * radius) * (0.5 + 0.5 * moon.w);
++        c += vec3(0.17, 0.29, 0.52) * glow * night * smoothstep(0.0, 0.1, y);
++        if radius < 1.05 {
++            let z = sqrt(max(0.0, 1.0 - radius * radius));
++            let lit = smoothstep(-0.04, 0.04, z * moon.w + delta.z * moon.z);
++            let surface = vec2(delta.z, dot(delta.xy, vec2(-moon.y, moon.x)));
++            let detail = sin(11.0 * surface.x + sin(7.0 * surface.y)) * sin(13.0 * surface.y);
++            let albedo = vec3(0.86, 0.91, 1.0) * (0.85 + 0.15 * z + 0.052 * detail);
++            let cover = 1.0 - smoothstep(0.964, 1.036, radius);
++            c = mix(c, top.rgb + lit * albedo, cover * night * smoothstep(0.0, 0.01, y));
++        }
++    }
++    let overcast = mix(globals.sky_color.rgb, globals.fog_color.rgb, air);
++    c = mix(c, overcast, weather.x * 0.88) * (1.0 - 0.25 * weather.y);
++    return clamp(c, vec3(0.0), vec3(1.0)) * globals.sunrise_fan[6].x;
++}
+ @fragment fn fs_sky_base(in: SkyOut) -> @location(0) vec4<f32> {
++    if globals.sky_color.a == 0.0 {
++        return sky_finished(factory_sky(view_ray(in.ndc)));
++    }
+     return sky_finished(sky_along_ray_base(view_ray(in.ndc)));
+ }
+ // The sunrise/sunset fan as geometry: the clip position is projected by the
+diff --git a/crates/horizon-client-render/src/ui.rs b/crates/horizon-client-render/src/ui.rs
+index af02b8f..85ed338 100644
+--- a/crates/horizon-client-render/src/ui.rs
++++ b/crates/horizon-client-render/src/ui.rs
+@@ -1379,6 +1379,8 @@ pub struct EditBox {
+     /// Where a borderless box drawn in a frame of its own focuses: a controller's outline goes
+     /// round the frame, not over the text.
+     pub frame: Option<[f32; 4]>,
++    /// Render each character as `*` and suppress copy/cut/narration (password fields).
++    pub masked: bool,
+ }
+ /// The focused text field of a screen that keeps its values as `String`s
+ /// (the world list's search, world names, seeds, and the server screens): the `EditBox` state that
+@@ -1621,6 +1623,14 @@ impl EditBox {
+             message: String::new(),
+             invert_highlighted_text_color: true,
+             frame: None,
++            masked: false,
++        }
++    }
++    fn visual_value(&self) -> String {
++        if self.masked {
++            "*".repeat(char_len(&self.value))
++        } else {
++            self.value.clone()
+         }
+     }
+     pub fn inner_width(&self) -> f32 {
+@@ -1697,7 +1707,8 @@ impl EditBox {
+     /// EditBox.findClickedPositionInText: the character boundary under GUI `x`.
+     pub fn position_at(&mut self, atlas: &HudAtlas, x: f32) -> usize {
+         self.layout(atlas);
+-        let rest: String = self.value.chars().skip(self.display).collect();
++        let visual = self.visual_value();
++        let rest: String = visual.chars().skip(self.display).collect();
+         let shown: String = rest
+             .chars()
+             .take(atlas.font.fit(&rest, self.inner_width()))
+@@ -1753,7 +1764,7 @@ impl EditBox {
+     fn layout(&mut self, atlas: &HudAtlas) {
+         let len = char_len(&self.value);
+         self.display = self.display.min(len);
+-        let (value, inner) = (self.value.clone(), self.inner_width());
++        let (value, inner) = (self.visual_value(), self.inner_width());
+         let visible = |d: usize| -> usize {
+             let rest: String = value.chars().skip(d).collect();
+             atlas.font.fit(&rest, inner)
+@@ -1795,6 +1806,9 @@ impl EditBox {
+         clipboard: &mut dyn crate::clipboard::Clipboard,
+     ) -> bool {
+         use crate::clipboard::EditShortcut;
++        if self.masked && matches!(shortcut, EditShortcut::Copy | EditShortcut::Cut) {
++            return false;
++        }
+         if !self.editable {
+             match shortcut {
+                 // EditBox.keyPressed: Cut copies the selection, then does not
+@@ -1831,7 +1845,8 @@ impl EditBox {
+     /// After a draw: the first character shown and the GUI x of each shown character
+     /// boundary, from the start of the shown text to its end.
+     pub fn shown_edges(&self, atlas: &HudAtlas) -> (usize, Vec<f32>) {
+-        let rest: String = self.value.chars().skip(self.display).collect();
++        let visual = self.visual_value();
++        let rest: String = visual.chars().skip(self.display).collect();
+         let shown = atlas.font.fit(&rest, self.inner_width());
+         let edges = (0..=shown)
+             .map(|n| self.text_x() + atlas.font.width(&rest.chars().take(n).collect::<String>()))
+@@ -1875,7 +1890,12 @@ impl EditBox {
+             .unwrap_or([self.x, self.y, self.width, self.height]);
+         crate::widgets::target_as(rect, crate::widgets::Kind::Field);
+         crate::widgets::narratable(|| {
+-            crate::widgets::Narratable::edit_box(self.message.clone(), self.value.clone(), rect)
++            let spoken = if self.masked {
++                String::new()
++            } else {
++                self.value.clone()
++            };
++            crate::widgets::Narratable::edit_box(self.message.clone(), spoken, rect)
+                 .focused(self.focused)
+         });
+         if self.bordered {
+@@ -1900,7 +1920,8 @@ impl EditBox {
+         } else {
+             self.text_color_uneditable
+         };
+-        let rest: String = self.value.chars().skip(self.display).collect();
++        let visual = self.visual_value();
++        let rest: String = visual.chars().skip(self.display).collect();
+         let shown_len = atlas.font.fit(&rest, self.inner_width());
+         let displayed: String = rest.chars().take(shown_len).collect();
+         let rel_cursor = self.cursor as isize - self.display as isize;
+@@ -1989,7 +2010,8 @@ impl EditBox {
+     }
+     /// Character index under GUI x (mouse click).
+     pub fn index_at(&self, atlas: &HudAtlas, x: f32) -> usize {
+-        let rest: String = self.value.chars().skip(self.display).collect();
++        let visual = self.visual_value();
++        let rest: String = visual.chars().skip(self.display).collect();
+         self.display + atlas.font.fit(&rest, (x - self.text_x()).max(0.0))
+     }
+     /// GUI x of a character index (EditBox.getScreenX).
+@@ -1997,8 +2019,8 @@ impl EditBox {
+         if index > char_len(&self.value) {
+             return self.x;
+         }
+-        let shown: String = self
+-            .value
++        let visual = self.visual_value();
++        let shown: String = visual
+             .chars()
+             .skip(self.display)
+             .take(index.saturating_sub(self.display))
+diff --git a/crates/horizon-client-render/src/widgets.rs b/crates/horizon-client-render/src/widgets.rs
+index f34611c..c20027b 100644
+--- a/crates/horizon-client-render/src/widgets.rs
++++ b/crates/horizon-client-render/src/widgets.rs
+@@ -20,6 +20,10 @@ pub enum Cursor {
+     ResizeNs,
+     /// `CursorTypes.RESIZE_EW`: a slider held horizontally.
+     ResizeEw,
++    /// Open-hand hover affordance over a draggable 3D viewport (e.g. skin viewer).
++    Grab,
++    /// Closed-hand active drag affordance while rotating a 3D viewport.
++    Grabbing,
+ }
+ 
+ thread_local! {

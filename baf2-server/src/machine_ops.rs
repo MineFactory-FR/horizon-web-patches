@@ -1,0 +1,728 @@
+//! What the machines of an island do in one half-second step (10 ticks), and what they remember
+//! from one step to the next: outputs waiting for a belt, water asked and granted, fuel passed on.
+
+use crate::belts::{facing_delta, next_belt_pos};
+use crate::island_store::SlotCoord;
+use crate::{
+    FactoryRuntime, border_guard, emit_from_machine, native_slots, recipes, record_quest_event_at,
+};
+use horizon_baf2_proto::{BlockCategory, QuestEvent, classify_block};
+use mod_api::{Host, LevelRef, ServerHost};
+use std::collections::{HashMap, HashSet};
+
+/// Ticks between two runs of the machine loop.
+pub(crate) const STEP_TICKS: u32 = 10;
+
+/// Belts a machine looks along for another one to hand spare fuel to.
+const FUEL_LINE_REACH: usize = 64;
+
+/// What running machines keep in memory only: all of it is worked out again after a restart.
+#[derive(Default)]
+pub(crate) struct MachineLive {
+    /// Machines with items left in their output slots, sent out as fast as the belt takes them.
+    pub pending_outputs: HashSet<[i32; 3]>,
+    /// The draw of the operation under way in a Recycler or a Sky Tap. It holds until that
+    /// operation ends, so the room checked for its product is the room it needs.
+    pub seeds: HashMap<[i32; 3], u64>,
+    /// Recyclers whose last Machine Parts gave no Relay Coil.
+    pub coil_due: HashSet<[i32; 3]>,
+    /// Items each Belt Loader may still move, a fraction carried from step to step.
+    pub loader_credit: HashMap<[i32; 3], f32>,
+    /// Water a second each working machine asks of its line.
+    pub water_want: HashMap<[i32; 3], u32>,
+    /// Machines whose line had no water left for them in the last second.
+    pub water_short: HashSet<[i32; 3]>,
+    /// Condensers and Water Pumps somebody needs water from: they are the ones that draw power.
+    pub makers_busy: HashSet<[i32; 3]>,
+    /// Busy ones the island had no power for: they make nothing.
+    pub makers_unpowered: HashSet<[i32; 3]>,
+    /// Coolant Mixers making Cryo.
+    pub mixers_running: HashSet<[i32; 3]>,
+    /// Fluid networks that touch a Reactor Port.
+    pub reactor_lines: HashSet<u32>,
+    /// Night on the islands: Solar Panels give half.
+    pub night: bool,
+}
+
+impl MachineLive {
+    /// Forgets the machines that are gone.
+    pub fn retain(&mut self, keep: impl Fn(&[i32; 3]) -> bool) {
+        self.pending_outputs.retain(|p| keep(p));
+        self.seeds.retain(|p, _| keep(p));
+        self.coil_due.retain(|p| keep(p));
+        self.loader_credit.retain(|p, _| keep(p));
+        self.water_want.retain(|p, _| keep(p));
+        self.water_short.retain(|p| keep(p));
+        self.makers_busy.retain(|p| keep(p));
+        self.makers_unpowered.retain(|p| keep(p));
+        self.mixers_running.retain(|p| keep(p));
+    }
+}
+
+/// True from dusk to dawn, `day_time` being the world's clock in ticks.
+pub(crate) fn is_night(day_time: i64) -> bool {
+    (13_000..23_000).contains(&day_time.rem_euclid(24_000))
+}
+
+/// Power one Solar Panel gives a second.
+pub(crate) fn solar_power_per_s(night: bool) -> u32 {
+    if night { 2 } else { 4 }
+}
+
+/// Core tier of the island `pos` belongs to: it opens the atomic recipes.
+pub(crate) fn tier_at(rt: &FactoryRuntime, pos: [i32; 3]) -> u32 {
+    rt.slots
+        .island_at_slot(SlotCoord::from_world_xz(pos[0], pos[2]))
+        .and_then(|id| rt.island_progress.get(id))
+        .map_or(1, |p| p.core_tier.max(1))
+}
+
+/// Level of the Coupler on a machine, 0 without one.
+pub(crate) fn coupler_level_at(rt: &FactoryRuntime, pos: [i32; 3]) -> u8 {
+    rt.persisted
+        .coupler_levels
+        .get(&pos)
+        .copied()
+        .unwrap_or_else(|| u8::from(rt.persisted.electrified.contains(&pos)))
+}
+
+/// Shares one second of water between the machines that ask for some: `budget` is what each network
+/// can give, `wants` lists `(machine, network, water)` in the order they are served. A machine gets
+/// all it asks or nothing. Returns what each network gave and the machines left without.
+pub(crate) fn share_water(
+    budget: &HashMap<u32, u32>,
+    wants: &[([i32; 3], u32, u32)],
+) -> (HashMap<u32, u32>, HashSet<[i32; 3]>) {
+    let mut used: HashMap<u32, u32> = HashMap::new();
+    let mut short = HashSet::new();
+    for &(pos, net, want) in wants {
+        let given = used.entry(net).or_insert(0);
+        if *given + want <= budget.get(&net).copied().unwrap_or(0) {
+            *given += want;
+        } else {
+            short.insert(pos);
+        }
+    }
+    (used, short)
+}
+
+/// A number for one draw, different for each machine, tick and rank within the tick.
+fn draw_seed(tick: u64, pos: [i32; 3], rank: u32) -> u64 {
+    let [x, y, z] = pos.map(|c| u64::from(c.cast_unsigned()));
+    tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x << 40) ^ (z << 16) ^ (y << 8) ^ u64::from(rank)
+}
+
+/// Sends out one item left in the output slots of a machine, and keeps the machine on the list as
+/// long as some are left. `out` is the block in front, when it is on the same island.
+pub(crate) fn flush_output(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    out: Option<[i32; 3]>,
+) {
+    let waiting = native_slots::peek_first_output(&*host, level, pos, block_id);
+    let (Some(out), Some((item, count))) = (out, waiting) else {
+        rt.live.pending_outputs.remove(&pos);
+        return;
+    };
+    let sent = emit_from_machine(host, level, rt, out, &item)
+        && native_slots::try_pull_one_output(host, level, pos, block_id).is_some();
+    if sent && count == 1 {
+        rt.live.pending_outputs.remove(&pos);
+    } else {
+        rt.live.pending_outputs.insert(pos);
+    }
+}
+
+/// Hands over what a machine just made: to the block in front as far as it takes it, the rest to
+/// the output slots.
+pub(crate) fn give_output(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    out: Option<[i32; 3]>,
+    (item, count): (&str, u32),
+) {
+    let mut left = count;
+    if let Some(out) = out {
+        while left > 0 && emit_from_machine(host, level, rt, out, item) {
+            left -= 1;
+        }
+    }
+    if left > 0 {
+        let _ = native_slots::try_push_output(host, level, pos, block_id, item, left);
+        rt.live.pending_outputs.insert(pos);
+    }
+}
+
+/// Burns fuel for one step, lighting the next piece when the last one is spent. False when the
+/// machine has nothing to burn.
+pub(crate) fn burn_step(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+) -> bool {
+    let spent = rt.persisted.machine_slots.get(&pos).is_none_or(|m| m.burn_ticks == 0);
+    if spent && let Some((_, ticks, _)) = native_slots::consume_one_fuel(host, level, pos, block_id) {
+        rt.persisted.machine_slots.entry(pos).or_default().burn_ticks = ticks;
+        rt.dirty = true;
+    }
+    let m = rt.persisted.machine_slots.entry(pos).or_default();
+    if m.burn_ticks == 0 {
+        return false;
+    }
+    m.burn_ticks = m.burn_ticks.saturating_sub(STEP_TICKS);
+    true
+}
+
+/// Puts one item a machine just made into its own fuel slot, up to [`recipes::FUEL_KEEP`]: a Burner
+/// Drill on a Coal Deposit and a Tree Cutter keep themselves running.
+pub(crate) fn keep_as_fuel(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    block_id: &str,
+    item: &str,
+) -> bool {
+    let Some(fuel_slot) = native_slots::slot_layout(block_id).and_then(|lay| lay.fuel) else {
+        return false;
+    };
+    recipes::machine_fuel_ticks(block_id, item).is_some()
+        && native_slots::read_slot(&*host, level, pos, fuel_slot)
+            .is_none_or(|(held, count)| held == item && count < recipes::FUEL_KEEP)
+        && native_slots::push_into_range(host, level, pos, fuel_slot..(fuel_slot + 1), item, 1) > 0
+}
+
+/// Machines that burn what they are given.
+fn is_burner(block_id: &str) -> bool {
+    matches!(
+        block_id,
+        "baf2:burner_drill"
+            | "baf2:tree_cutter"
+            | "baf2:crusher"
+            | "baf2:smelter"
+            | "baf2:alloy_kiln"
+            | "baf2:generator"
+    )
+}
+
+/// The machine at the end of the line of belts that starts at `start`. A Splitter, a Sorting Gate or
+/// a Loader ends the line: no spare fuel goes past it.
+fn machine_down_the_line(host: &dyn Host, level: LevelRef, start: [i32; 3]) -> Option<([i32; 3], String)> {
+    let mut cur = start;
+    for _ in 0..FUEL_LINE_REACH {
+        let id = level.block(host, cur)?.id(host);
+        if !matches!(
+            id.as_str(),
+            "baf2:conveyor_belt"
+                | "baf2:fast_belt"
+                | "baf2:express_belt"
+                | "baf2:belt_lift"
+                | "baf2:belt_drop"
+                | "baf2:belt_tunnel"
+        ) {
+            return is_burner(&id).then_some((cur, id));
+        }
+        let facing = level.block_property(host, cur, "facing").unwrap_or_else(|| "east".to_owned());
+        let next = next_belt_pos(host, level, cur, &id, &facing);
+        if !border_guard::same_slot_xz(cur, next) {
+            return None;
+        }
+        cur = next;
+    }
+    None
+}
+
+/// A burner without a Coupler that holds more than [`recipes::FUEL_KEEP`] fuel sends one on to the
+/// next burner down the line, if that one runs low.
+pub(crate) fn pass_spare_fuel(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    out: Option<[i32; 3]>,
+) {
+    let Some(out) = out else {
+        return;
+    };
+    let Some(fuel_slot) = native_slots::slot_layout(block_id).and_then(|lay| lay.fuel) else {
+        return;
+    };
+    let Some((fuel, count)) = native_slots::read_slot(&*host, level, pos, fuel_slot) else {
+        return;
+    };
+    if count <= recipes::FUEL_KEEP {
+        return;
+    }
+    let Some((next, next_id)) = machine_down_the_line(&*host, level, out) else {
+        return;
+    };
+    // A log is an ingredient for a Smelter: it would land with the ore and stop the line.
+    let wanted = coupler_level_at(rt, next) == 0
+        && recipes::machine_fuel_ticks(&next_id, &fuel).is_some()
+        && recipes::processor_recipe(&next_id, &fuel, None, false, tier_at(rt, next)).is_none()
+        && native_slots::read_fuel_slot(&*host, level, next, &next_id)
+            .is_none_or(|(held, held_count)| held == fuel && held_count < recipes::FUEL_KEEP);
+    if wanted && emit_from_machine(host, level, rt, out, &fuel) {
+        native_slots::write_slot(host, level, pos, fuel_slot, Some((&fuel, count - 1)));
+    }
+}
+
+/// One operation a processor can start with what it holds.
+struct MachineOp {
+    out: (String, u32),
+    base_ticks: u32,
+    power_per_op: u32,
+    takes: Vec<(String, u32)>,
+}
+
+/// What a processor makes from `input`: `(product, count, ticks, power per operation)`.
+fn product_of(
+    rt: &FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    input: &str,
+    watered: bool,
+    tick: u64,
+) -> Option<(&'static str, u32, u32, u32)> {
+    let target = match block_id {
+        "baf2:synthesizer" => rt.persisted.synth_plants.get(&pos).map(String::as_str),
+        _ => None,
+    };
+    let tier = tier_at(rt, pos);
+    let mut made = recipes::processor_recipe(block_id, input, target, watered, tier)?;
+    if block_id == "baf2:recycler" && input == "baf2:machine_parts" {
+        let seed = rt.live.seeds.get(&pos).copied().unwrap_or_else(|| draw_seed(tick, pos, 0));
+        (made.0, made.1) = recipes::recycler_roll_machine_parts(seed, tier, rt.live.coil_due.contains(&pos));
+    }
+    Some(made)
+}
+
+/// Why a processor that holds `input` does nothing with it, fuel and water aside.
+pub(crate) fn idle_reason(
+    rt: &FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    (input, held): (&str, u32),
+    island_power: f64,
+    has_room: impl Fn(&str, u32) -> bool,
+) -> Option<String> {
+    if classify_block(block_id) != BlockCategory::Processor {
+        return None;
+    }
+    let Some((out, count, _, power_per_op)) = product_of(rt, pos, block_id, input, true, rt.tick) else {
+        return Some("Can't process this item".into());
+    };
+    let need = recipes::processor_input_cost(block_id, input);
+    if held < need {
+        return Some(format!("Needs {need} of this item"));
+    }
+    // A Coolant Mixer has no product slot: what it makes goes into the pipes.
+    if block_id != "baf2:coolant_mixer" && !has_room(out, count) {
+        return Some("Output full".into());
+    }
+    (power_per_op > 0 && island_power < 1.0).then(|| "No Island Power".into())
+}
+
+/// The next operation of a processor, or None when it lacks an ingredient or room for the product.
+fn next_op(
+    host: &dyn Host,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    tick: u64,
+) -> Option<MachineOp> {
+    let op = if block_id == "baf2:assembler" {
+        let target = rt.persisted.assembler_targets.get(&pos).map(String::as_str);
+        let target = target.unwrap_or(horizon_baf2_proto::ASSEMBLER_TARGETS[0]);
+        let recipe = horizon_baf2_proto::BENCH_RECIPES.iter().find(|r| r.output_item == target)?;
+        let ready = recipe
+            .ingredients
+            .iter()
+            .all(|&(item, need)| native_slots::count_in_inputs(host, level, pos, block_id, item) >= need);
+        ready.then(|| MachineOp {
+            out: (recipe.output_item.to_owned(), recipe.output_count),
+            base_ticks: 120,
+            power_per_op: 48,
+            takes: recipe.ingredients.iter().map(|&(item, need)| (item.to_owned(), need)).collect(),
+        })?
+    } else {
+        let (input, held) = native_slots::first_input_item(host, level, pos, block_id)?;
+        let watered = rt.watered.contains(&pos);
+        let (out, count, base_ticks, power_per_op) = product_of(rt, pos, block_id, &input, watered, tick)?;
+        let need = recipes::processor_input_cost(block_id, &input);
+        (held >= need).then(|| MachineOp {
+            out: (out.to_owned(), count),
+            base_ticks,
+            power_per_op,
+            takes: vec![(input, need)],
+        })?
+    };
+    native_slots::outputs_can_accept(host, level, pos, block_id, &op.out.0, op.out.1).then_some(op)
+}
+
+/// Runs a processor (Crusher, Smelter, Press, Assembler, Recycler...) for one step. Returns the
+/// power it drew, `island_power` being what the island holds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_processor(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    out: Option<[i32; 3]>,
+    tick: u64,
+    island_power: f64,
+) -> f64 {
+    let coupler = coupler_level_at(rt, pos);
+    let (speed, coupler_power) = recipes::coupler_divisor_and_power(coupler);
+    let burns = coupler == 0 && matches!(block_id, "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln");
+
+    flush_output(host, level, rt, pos, block_id, out);
+
+    // Coal Shift-clicked into the input slot of a burner slides over to its fuel slot.
+    if burns
+        && let Some((item, count)) = native_slots::read_slot(&*host, level, pos, 0)
+        && matches!(item.as_str(), "minecraft:coal" | "minecraft:charcoal")
+    {
+        let moved = native_slots::push_into_range(host, level, pos, 1..2, &item, count);
+        if moved > 0 {
+            let left = count - moved;
+            native_slots::write_slot(host, level, pos, 0, (left > 0).then_some((&item, left)));
+        }
+    }
+
+    // A draw is made once per operation, not once per step.
+    if block_id == "baf2:recycler" {
+        rt.live.seeds.entry(pos).or_insert_with(|| draw_seed(tick, pos, 0));
+    }
+    let Some(first) = next_op(&*host, level, rt, pos, block_id, tick) else {
+        rt.live.water_want.remove(&pos);
+        return 0.0;
+    };
+    if matches!(block_id, "baf2:centrifuge" | "baf2:synthesizer") {
+        rt.live.water_want.insert(pos, recipes::PROCESS_WATER_PER_S);
+        if rt.live.water_short.contains(&pos) {
+            return 0.0;
+        }
+    }
+
+    let mut drawn = 0.0;
+    if burns {
+        if !burn_step(host, level, rt, pos, block_id) {
+            return 0.0;
+        }
+    } else {
+        drawn = if coupler > 0 {
+            coupler_power * 0.5
+        } else {
+            recipes::power_per_step(first.power_per_op, first.base_ticks)
+        };
+        if island_power < drawn {
+            return 0.0;
+        }
+    }
+
+    {
+        let m = rt.persisted.machine_slots.entry(pos).or_default();
+        m.max_progress = first.base_ticks;
+        m.progress += STEP_TICKS * speed;
+    }
+    // A Nova Coupler finishes two bars in one step.
+    let mut op = Some(first);
+    let mut rank = 0u32;
+    while let Some(cur) = op.take() {
+        let m = rt.persisted.machine_slots.entry(pos).or_default();
+        if m.progress < cur.base_ticks {
+            break;
+        }
+        m.progress -= cur.base_ticks;
+        rank += 1;
+        for (item, need) in &cur.takes {
+            let _ = native_slots::consume_from_inputs(host, level, pos, block_id, item, *need);
+        }
+        give_output(host, level, rt, pos, block_id, out, (&cur.out.0, cur.out.1));
+        if block_id == "baf2:synthesizer" {
+            record_quest_event_at(rt, pos, QuestEvent::PlantSynthesized);
+        }
+        let input = cur.takes.first().map_or("", |(item, _)| item.as_str());
+        if let Some((bonus, percent)) = recipes::processor_bonus_drop(block_id, input)
+            && recipes::percent_roll(draw_seed(tick, pos, rank)) < percent
+        {
+            give_output(host, level, rt, pos, block_id, out, (bonus, 1));
+        }
+        if block_id == "baf2:recycler" {
+            rt.live.seeds.insert(pos, draw_seed(tick, pos, rank));
+            if input == "baf2:machine_parts" {
+                if cur.out.0 == "baf2:relay_coil" {
+                    rt.live.coil_due.remove(&pos);
+                } else {
+                    rt.live.coil_due.insert(pos);
+                }
+            }
+        }
+        rt.dirty = true;
+        op = next_op(&*host, level, rt, pos, block_id, tick);
+        if op.is_none() {
+            rt.persisted.machine_slots.entry(pos).or_default().progress = 0;
+        }
+    }
+    drawn
+}
+
+/// Runs a drill for one step and returns the power it drew. A drill with a full output spends
+/// neither fuel nor power. `always_on` is for the drill of the showcase island, which needs no fuel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_drill(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    out: Option<[i32; 3]>,
+    island_power: f64,
+    always_on: bool,
+) -> f64 {
+    flush_output(host, level, rt, pos, block_id, out);
+    let coupler = coupler_level_at(rt, pos);
+    let burns = block_id == "baf2:burner_drill" && coupler == 0;
+    if burns {
+        pass_spare_fuel(host, level, rt, pos, block_id, out);
+    }
+    let below = level
+        .block(&*host, [pos[0], pos[1] - 1, pos[2]])
+        .map(|k| k.id(&*host))
+        .unwrap_or_default();
+    let Some(ore) = recipes::deposit_to_raw_ore(&below) else {
+        return 0.0;
+    };
+    if !native_slots::outputs_can_accept(&*host, level, pos, block_id, ore, 1) {
+        return 0.0;
+    }
+    let (base_ticks, power_per_op) = recipes::drill_spec(block_id);
+    let mut interval = base_ticks;
+    let mut drawn = recipes::power_per_step(power_per_op, base_ticks);
+    if burns {
+        drawn = 0.0;
+        if !burn_step(host, level, rt, pos, block_id) && !always_on {
+            return 0.0;
+        }
+    } else {
+        // Couplers no longer fit a Burner Drill: one fitted before still runs it.
+        if coupler > 0 {
+            let (speed, coupler_power) = recipes::coupler_divisor_and_power(coupler);
+            interval = (base_ticks / speed).max(STEP_TICKS);
+            drawn = coupler_power * 0.5;
+        }
+        if island_power < drawn {
+            return 0.0;
+        }
+    }
+    // Uranium comes up at the same pace under any drill.
+    if below == "baf2:uranium_deposit" {
+        interval = recipes::URANIUM_DRILL_TICKS;
+    }
+    if advance(rt, pos, interval, STEP_TICKS) && !(burns && keep_as_fuel(host, level, pos, block_id, ore)) {
+        give_output(host, level, rt, pos, block_id, out, (ore, 1));
+    }
+    drawn
+}
+
+/// Returns `true` when `pos` has unobstructed open sky vertically above it up to `ISLAND_BUILD_MAX_Y`
+/// (`D-BETA-06`: Sky Tap must be open to the sky!).
+pub(crate) fn has_open_sky(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> bool {
+    let max_y = horizon_baf2_proto::ISLAND_BUILD_MAX_Y;
+    for y in (pos[1] + 1)..=max_y {
+        if let Some(k) = level.block(host, [pos[0], y, pos[2]]) {
+            let id = k.id(host);
+            if !matches!(
+                id.as_str(),
+                "" | "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "minecraft:glass" | "baf2:reactor_glass" | "baf2:uranium_glass"
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Runs a Sky Tap for one step and returns the power it drew (`D-BETA-06`: flushes post-restart
+/// output AND requires open sky above the block!).
+pub(crate) fn run_sky_tap(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    out: Option<[i32; 3]>,
+    tick: u64,
+    island_power: f64,
+) -> f64 {
+    const ID: &str = "baf2:sky_tap";
+    flush_output(host, level, rt, pos, ID, out);
+    if !has_open_sky(&*host, level, pos) {
+        return 0.0;
+    }
+    let seed = *rt.live.seeds.entry(pos).or_insert_with(|| draw_seed(tick, pos, 0));
+    let item = recipes::sky_tap_roll(seed, tier_at(rt, pos));
+    let drawn = recipes::power_per_step(recipes::SKY_TAP_POWER_PER_OP, recipes::SKY_TAP_TICKS);
+    if island_power < drawn || !native_slots::outputs_can_accept(&*host, level, pos, ID, item, 1) {
+        return 0.0;
+    }
+    if advance(rt, pos, recipes::SKY_TAP_TICKS, STEP_TICKS) {
+        give_output(host, level, rt, pos, ID, out, (item, 1));
+        rt.live.seeds.insert(pos, draw_seed(tick, pos, 1));
+        rt.dirty = true;
+    }
+    drawn
+}
+
+/// Moves a machine on by `ticks` in an operation of `base_ticks`. True when it ends.
+pub(crate) fn advance(rt: &mut FactoryRuntime, pos: [i32; 3], base_ticks: u32, ticks: u32) -> bool {
+    let m = rt.persisted.machine_slots.entry(pos).or_default();
+    m.max_progress = base_ticks;
+    m.progress += ticks;
+    let done = m.progress >= base_ticks;
+    if done {
+        m.progress = 0;
+    }
+    done
+}
+
+/// Runs a Condenser or a Water Pump for one step: it draws power only while somebody needs its
+/// water, and none at all on a Reactor's line, so that a cold island can start one.
+pub(crate) fn run_water_maker(rt: &mut FactoryRuntime, pos: [i32; 3], island_power: f64) -> f64 {
+    let (speed, _) = recipes::coupler_divisor_and_power(coupler_level_at(rt, pos));
+    let drawn = recipes::CONDENSER_POWER_PER_S * 0.5 * f64::from(speed);
+    if !rt.live.makers_busy.contains(&pos) {
+        rt.live.makers_unpowered.remove(&pos);
+        0.0
+    } else if island_power < drawn {
+        rt.live.makers_unpowered.insert(pos);
+        0.0
+    } else {
+        rt.live.makers_unpowered.remove(&pos);
+        drawn
+    }
+}
+
+/// Runs a Coolant Mixer for one step and returns the power it drew. The Cryo itself flows out of
+/// the fluid networks, once a second, as long as the Mixer is running.
+pub(crate) fn run_coolant_mixer(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    island_power: f64,
+) -> f64 {
+    const ID: &str = "baf2:coolant_mixer";
+    let (speed, _) = recipes::coupler_divisor_and_power(coupler_level_at(rt, pos));
+    let line = rt.fluid_state.get(&pos).copied().unwrap_or_default();
+    let tanks_full =
+        line.cap > 0 && line.stored >= line.cap && !rt.live.reactor_lines.contains(&line.network_id);
+    let ready = !tanks_full
+        && rt.watered.contains(&pos)
+        && native_slots::count_in_inputs(&*host, level, pos, ID, "baf2:biomass") > 0;
+    if !ready {
+        rt.live.water_want.remove(&pos);
+        rt.live.mixers_running.remove(&pos);
+        return 0.0;
+    }
+    rt.live.water_want.insert(pos, recipes::MIXER_WATER_PER_S * speed);
+    let drawn = recipes::MIXER_POWER_PER_S * 0.5 * f64::from(speed);
+    if rt.live.water_short.contains(&pos) || island_power < drawn {
+        rt.live.mixers_running.remove(&pos);
+        return 0.0;
+    }
+    rt.live.mixers_running.insert(pos);
+    if advance(rt, pos, recipes::MIXER_OP_TICKS, STEP_TICKS * speed) {
+        let _ = native_slots::consume_from_inputs(host, level, pos, ID, "baf2:biomass", 1);
+        rt.dirty = true;
+    }
+    drawn
+}
+
+/// The block in front of a machine, when it is on the same island.
+pub(crate) fn front_of(pos: [i32; 3], facing: &str) -> Option<[i32; 3]> {
+    let d = facing_delta(facing);
+    let out = [pos[0] + d[0], pos[1], pos[2] + d[2]];
+    border_guard::same_slot_xz(pos, out).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solar_panels_give_half_at_night() {
+        assert!(!is_night(6_000));
+        assert!(is_night(18_000));
+        assert!(!is_night(24_000 * 3 + 23_500));
+        assert!(is_night(24_000 * 3 + 13_000));
+        assert_eq!(solar_power_per_s(false), 4);
+        assert_eq!(solar_power_per_s(true), 2);
+    }
+
+    #[test]
+    fn a_condenser_feeds_three_centrifuges_and_no_fourth() {
+        let machines: Vec<([i32; 3], u32, u32)> =
+            (0..4).map(|x| ([x, 64, 0], 1, recipes::PROCESS_WATER_PER_S)).collect();
+        let (used, short) = share_water(&HashMap::from([(1, 6)]), &machines);
+        assert_eq!(used[&1], 6);
+        assert_eq!(short, HashSet::from([[3, 64, 0]]));
+        // One Coolant Mixer takes what two Condensers make.
+        let mixer = [([0, 64, 0], 1, recipes::MIXER_WATER_PER_S)];
+        assert!(share_water(&HashMap::from([(1, 6)]), &mixer).1.contains(&[0, 64, 0]));
+        assert!(share_water(&HashMap::from([(1, 12)]), &mixer).1.is_empty());
+        // Another network's water is out of reach.
+        assert!(share_water(&HashMap::from([(2, 60)]), &mixer).1.contains(&[0, 64, 0]));
+    }
+
+    #[test]
+    fn a_machine_says_why_it_waits() {
+        let rt = FactoryRuntime::default();
+        let why = |machine, input, power, room| {
+            let held = if input == "minecraft:oak_log" { 1 } else { recipes::processor_input_cost(machine, input) };
+            idle_reason(&rt, [0, 65, 0], machine, (input, held), power, |_, _| room).unwrap_or_default()
+        };
+        assert_eq!(why("baf2:recycler", "minecraft:stone", 50.0, true), "Can't process this item");
+        assert_eq!(why("baf2:smelter", "minecraft:oak_log", 0.0, true), "Needs 4 of this item");
+        assert_eq!(why("baf2:recycler", "baf2:machine_parts", 50.0, false), "Output full");
+        assert_eq!(why("baf2:recycler", "baf2:machine_parts", 0.0, true), "No Island Power");
+        assert_eq!(why("baf2:smelter", "minecraft:raw_iron", 0.0, true), "", "burns its own fuel");
+        for (machine, input) in [
+            ("baf2:recycler", "baf2:machine_parts"),
+            // Without water these wait for it, they do not refuse what they hold.
+            ("baf2:centrifuge", "baf2:uranium_grit"),
+            ("baf2:synthesizer", "baf2:biomass"),
+        ] {
+            assert_eq!(why(machine, input, 50.0, true), "", "{machine} {input}");
+        }
+        assert_eq!(why("baf2:coolant_mixer", "baf2:biomass", 50.0, false), "", "makes no item");
+        // Not processors: their slots hold a cage, a product's parts, stock.
+        for (block, item) in [
+            ("baf2:mob_farm", "baf2:caged_cow"),
+            ("baf2:assembler", "minecraft:iron_ingot"),
+            ("baf2:silo", "minecraft:stone"),
+        ] {
+            assert_eq!(why(block, item, 0.0, false), "", "{block}");
+        }
+    }
+
+    #[test]
+    fn draws_differ_between_machines_ticks_and_ranks() {
+        let a = draw_seed(100, [1, 64, 2], 0);
+        assert_ne!(a, draw_seed(110, [1, 64, 2], 0));
+        assert_ne!(a, draw_seed(100, [2, 64, 1], 0));
+        assert_ne!(a, draw_seed(100, [1, 64, 2], 1));
+        let hits = (0..10_000).filter(|&t| recipes::percent_roll(draw_seed(t * 10, [-7, 65, 30], 1)) < 5).count();
+        assert!((400..=600).contains(&hits), "a 5 percent bonus fell {hits} times in 10,000");
+    }
+}

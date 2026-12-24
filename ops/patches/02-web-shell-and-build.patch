@@ -1,0 +1,315 @@
+diff --git a/web/build.sh b/web/build.sh
+index 5e1e813..ba0592c 100755
+--- a/web/build.sh
++++ b/web/build.sh
+@@ -26,6 +26,7 @@ nightly=nightly-2026-10-14
+ # The linker flags give the module a shared memory the page hands each
+ # worker, and the thread-local storage symbols wasm-bindgen sets up per thread.
+ flags=(
++    -Zthreads="${RUSTC_THREADS:-8}"
+     '--cfg getrandom_backend="wasm_js"'
+     # simd128: 128-bit vectors (glam's maths, autovectorized loops in noise,
+     # meshing and copies). Every browser with WebGPU has it.
+@@ -78,13 +79,14 @@ if [ "$profile" = release ] && [ "${WASM_OPT:-1}" != 0 ]; then
+ fi
+ cp web/index.html web/main.js web/audio.js web/worker.js web/sw.js "$dist/"
+ 
+-[ "${BUNDLE:-1}" = 0 ] && { ls -l "$dist/pkg"/*.wasm; exit 0; }
+-if [ ! -f "$dist/fs/boot.tar.gz" ] || [ "$resources/horizon-resources.json" -nt "$dist/fs/boot.tar.gz" ] \
+-    || [ web/bundle.py -nt "$dist/fs/boot.tar.gz" ]; then
+-    python3 web/bundle.py "$resources" "$dist/fs"
++if [ "${BUNDLE:-1}" != 0 ]; then
++    if [ ! -f "$dist/fs/ui-boot.tar.gz" ] || [ ! -f "$dist/fs/world-boot.tar.gz" ] \
++        || [ "$resources/horizon-resources.json" -nt "$dist/fs/ui-boot.tar.gz" ] \
++        || [ web/bundle.py -nt "$dist/fs/ui-boot.tar.gz" ]; then
++        python3 web/bundle.py "$resources" "$dist/fs"
++    fi
+ fi
+-# The large files' content hashes: the page asks for them with these, so the
+-# service worker (sw.js) can keep them until they change.
++# Always refresh build.json content hashes (even when BUNDLE=0!) so sw.js never serves stale WASM!
+ python3 - "$dist" <<'PY'
+ import hashlib, json, sys
+ from pathlib import Path
+@@ -96,9 +98,40 @@ def digest(rel):
+             h.update(block)
+     return h.hexdigest()[:16]
+ files = {rel: digest(rel) for rel in (
+-    "pkg/horizon-client_bg.wasm", "fs/boot.tar.gz", "pkg/horizon-client.js", "main.js", "worker.js",
+-    "fs/manifest.txt")}
++    "pkg/horizon-client_bg.wasm", "fs/ui-boot.tar.gz", "fs/world-boot.tar.gz",
++    "pkg/horizon-client.js", "main.js", "worker.js", "audio.js", "fs/manifest.txt")}
+ (dist / "build.json").write_text(json.dumps(files) + "\n")
+ PY
+-ls -l "$dist/pkg"/*.wasm
++
++# Always purge ALL old .br/.gz sidecars under pkg/ & root JS so ServeDir::precompressed_* can NEVER serve stale snippets!
++find "$dist/pkg" -type f \( -name '*.br' -o -name '*.gz' \) -delete
++br_q="${BROTLI_QUALITY:-6}"
++[ "$profile" = release ] && br_q="${BROTLI_QUALITY:-9}"
++gz_q="${GZIP_LEVEL:-6}"
++precompress_file() {
++    local f="$1"
++    [ -f "$f" ] || return 0
++    rm -f "$f.br" "$f.gz"
++    if [ "${PRECOMPRESS:-1}" != 0 ]; then
++        local br_pid="" gz_pid=""
++        if command -v brotli > /dev/null 2>&1; then
++            brotli -f -q "$br_q" -o "$f.br" "$f" &
++            br_pid=$!
++        fi
++        if command -v gzip > /dev/null 2>&1; then
++            gzip -"$gz_q" -c "$f" > "$f.gz" &
++            gz_pid=$!
++        fi
++        [ -n "$br_pid" ] && wait "$br_pid"
++        [ -n "$gz_pid" ] && wait "$gz_pid"
++    fi
++}
++for rel in pkg/horizon-client_bg.wasm pkg/horizon-client.js main.js audio.js worker.js sw.js; do
++    precompress_file "$dist/$rel"
++done
++while IFS= read -r snippet_js; do
++    precompress_file "$snippet_js"
++done < <(find "$dist/pkg/snippets" -type f -name '*.js' 2>/dev/null || true)
++
++ls -lh "$dist/pkg"/*.wasm*
+ echo "Serve it with: python3 web/serve.py, then open http://localhost:8080"
+diff --git a/web/bundle.py b/web/bundle.py
+index 8fe0efa..197b9e9 100755
+--- a/web/bundle.py
++++ b/web/bundle.py
+@@ -1,13 +1,13 @@
+ #!/usr/bin/env python3
+-"""Packs prepared resources for the browser build.
++"""Packs prepared resources for the browser build into two disjoint archives:
+ 
+-boot.tar.gz holds what the game reads before the title screen and for a
+-world (everything but other languages, sounds, the world generator's bundle
+-and caches the game rebuilds); manifest.txt lists the rest, which the game fetches
+-from res/ the first time it reads a file. The world generator's folders are
+-read together, hundreds of files when a world starts: each is also packed whole
+-(worldgen.tar.gz...), which the manifest names for its files, so the first read
+-fetches all of them in one request.
++- ui-boot.tar.gz (~5.5 MB): minimal files required to mount the live 3D Panorama
++  Title Screen and native menus instantly (horizon-resources.json, registries.json,
++  en_us/fr_fr/deprecated lang, fonts, splashes, panorama faces, GUI widgets/icons/toasts).
++- world-boot.tar.gz (~40 MB): all remaining gameplay/world assets, streamed in
++  parallel in the background and unpacked off the main thread by resource-loader.
++- manifest.txt: lazy assets (other languages, sounds, worldgen.tar.gz, biome-parameters.tar.gz)
++  fetched on demand from res/.
+ 
+ Usage: bundle.py RESOURCES OUT
+ """
+@@ -22,8 +22,8 @@ from pathlib import Path
+ # Fetched when first read instead of downloaded up front.
+ LAZY_DIRS = ("worldgen", "biome-parameters")
+ LAZY_FILES = ("horizon-sprites.cache",)
+-# deprecated.json (the renamed keys) is read with every language at startup.
+-KEPT_LANGUAGES = ("en_us.json", "deprecated.json")
++# Include both en_us and fr_fr in ui-boot so EN & FR menus mount immediately without lazy fetch.
++KEPT_LANGUAGES = ("en_us.json", "fr_fr.json", "deprecated.json")
+ # Lazy folders fetched whole, as <folder>.tar.gz, when one of their files is first read.
+ PACKED_DIRS = ("worldgen", "biome-parameters")
+ 
+@@ -39,22 +39,72 @@ def lazy(rel: str) -> bool:
+     return False
+ 
+ 
++def is_ui_boot(rel: str) -> bool:
++    """True for the small subset needed to boot Horizon's live Title Screen & native menus."""
++    if rel in (
++        "horizon-resources.json",
++        "registries.json",
++        "assets/pack.mcmeta",
++        "assets/.mcassetsroot",
++        "assets/minecraft/texts/splashes.txt",
++        "assets/minecraft/atlases/gui.json",
++    ):
++        return True
++    if rel.startswith("assets/minecraft/lang/"):
++        return rel.rsplit("/", 1)[-1] in KEPT_LANGUAGES
++    if rel.startswith("assets/minecraft/font/") or rel.startswith("assets/minecraft/textures/font/"):
++        return True
++    if rel.startswith("assets/minecraft/shaders/core/rendertype_text"):
++        return True
++    if rel.startswith("assets/minecraft/textures/gui/title/"):
++        return True
++    if rel.startswith("assets/minecraft/textures/gui/sprites/widget/"):
++        return True
++    if rel.startswith("assets/minecraft/textures/gui/sprites/icon/"):
++        return True
++    if rel.startswith("assets/minecraft/textures/gui/sprites/toast/"):
++        return True
++    # Top-level gui textures (menu_background, menu_list_background, header/footer separators)
++    if rel.startswith("assets/minecraft/textures/gui/") and rel.count("/") == 4:
++        return True
++    return False
++
++
++def write_tar_gz(dest: Path, entries: list[tuple[str, Path]], compresslevel: int = 6) -> int:
++    with tarfile.open(dest, "w:gz", format=tarfile.GNU_FORMAT, compresslevel=compresslevel) as tar:
++        for rel, path in entries:
++            tar.add(path, arcname=rel, recursive=False)
++    return dest.stat().st_size
++
++
+ def main() -> None:
+     resources, out = Path(sys.argv[1]), Path(sys.argv[2])
+     if not (resources / "horizon-resources.json").is_file():
+         sys.exit(f"{resources} holds no prepared resources: run horizon-prepare first")
+     out.mkdir(parents=True, exist_ok=True)
+-    boot, rest = [], []
++    ui_boot, world_boot, rest = [], [], []
+     for dirpath, _, names in os.walk(resources):
+         for name in names:
+             path = Path(dirpath) / name
+             rel = path.relative_to(resources).as_posix()
+-            (rest if lazy(rel) else boot).append((rel, path))
+-    boot.sort()
++            if lazy(rel):
++                rest.append((rel, path))
++            elif is_ui_boot(rel):
++                ui_boot.append((rel, path))
++            else:
++                world_boot.append((rel, path))
++    ui_boot.sort()
++    world_boot.sort()
+     rest.sort()
+-    with tarfile.open(out / "boot.tar.gz", "w:gz", format=tarfile.GNU_FORMAT, compresslevel=6) as tar:
+-        for rel, path in boot:
+-            tar.add(path, arcname=rel, recursive=False)
++
++    # Remove legacy monolithic boot.tar.gz if present to keep dist lean.
++    legacy_boot = out / "boot.tar.gz"
++    if legacy_boot.exists():
++        legacy_boot.unlink()
++
++    ui_size = write_tar_gz(out / "ui-boot.tar.gz", ui_boot, compresslevel=6)
++    world_size = write_tar_gz(out / "world-boot.tar.gz", world_boot, compresslevel=6)
++
+     packs = {}
+     for folder in PACKED_DIRS:
+         files = [(rel, path) for rel, path in rest if rel.split("/")[0] == folder]
+@@ -81,8 +131,11 @@ def main() -> None:
+     if res.is_symlink() or res.exists():
+         res.unlink()
+     res.symlink_to(resources.resolve(), target_is_directory=True)
+-    size = (out / "boot.tar.gz").stat().st_size
+-    print(f"boot.tar.gz: {len(boot)} files, {size / 1e6:.1f} MB; {len(rest)} fetched when read")
++    print(
++        f"ui-boot.tar.gz: {len(ui_boot)} files, {ui_size / 1e6:.2f} MB; "
++        f"world-boot.tar.gz: {len(world_boot)} files, {world_size / 1e6:.2f} MB; "
++        f"{len(rest)} fetched when read"
++    )
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/web/index.html b/web/index.html
+index c2b40a2..fbd4376 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -3,25 +3,18 @@
+ <head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width, initial-scale=1">
+-<title>Horizon</title>
++<meta name="robots" content="noindex, nofollow, noarchive">
++<meta http-equiv="refresh" content="0;url=/">
++<title>Minefactory</title>
++<link rel="icon" href="/favicon.ico">
++<link rel="icon" type="image/svg+xml" href="/logo.svg">
+ <style>
+-  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+-  body > canvas { display: block; width: 100vw !important; height: 100vh !important; outline: none; }
+-  #status {
+-    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+-    color: #ddd; font: 16px/1.5 system-ui, sans-serif; text-align: center; padding: 16px;
+-    pointer-events: none; white-space: pre-line;
+-  }
+-  #status:empty { display: none; }
++  html, body { margin: 0; height: 100%; background: #0c0f16; color: #eef2f8; font: 15px/1.5 system-ui, -apple-system, sans-serif; display: grid; place-items: center; }
++  a { color: #f2b33d; font-weight: 600; }
+ </style>
+ </head>
+ <body>
+-<div id="status">Starting…</div>
+-<script type="module">
+-// main.js by its content hash (build.json): a cache that kept an older one
+-// would pair it with this build's game.
+-const files = await fetch("build.json", { cache: "no-store" }).then((r) => r.json()).catch(() => ({}));
+-await import(files["main.js"] ? `./main.js?v=${files["main.js"]}` : "./main.js");
+-</script>
++<p>Redirecting to <a href="/">Minefactory</a>…</p>
++<script>location.replace("/");</script>
+ </body>
+ </html>
+diff --git a/web/sw.js b/web/sw.js
+index 9e99d35..bc16239 100644
+--- a/web/sw.js
++++ b/web/sw.js
+@@ -5,14 +5,31 @@
+ // offline. Files the game fetches when it reads them (fs/res/) aren't kept.
+ // Its answers carry the headers that make the page cross-origin isolated (the
+ // game's threads share memory only then), for hosts that can't send them.
+-const CACHE = "horizon";
++const CACHE = "minefactory-v8";
+ 
+ self.addEventListener("install", () => self.skipWaiting());
+-self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
++self.addEventListener("activate", (event) => {
++    event.waitUntil(
++        caches.keys().then((keys) =>
++            Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
++        ).then(() => self.clients.claim())
++    );
++});
+ 
+ self.addEventListener("fetch", (event) => {
+     const url = new URL(event.request.url);
+-    if (event.request.method !== "GET" || url.origin !== location.origin || url.pathname.includes("/fs/res/")) {
++    if (
++        event.request.method !== "GET"
++        || url.origin !== location.origin
++        || url.pathname.includes("/fs/res/")
++        || url.pathname.startsWith("/api/")
++        || url.pathname.startsWith("/ws/")
++        || url.pathname === "/sw.js"
++        || (event.request.mode === "navigate"
++            && (url.searchParams.has("invite")
++                || url.searchParams.has("auth_error")
++                || url.searchParams.has("auth_done")))
++    ) {
+         return;
+     }
+     event.respondWith((url.searchParams.has("v") ? hashed(event, url) : fresh(event)).then(isolated));
+diff --git a/web/worker.js b/web/worker.js
+index 1602b33..1b355b5 100644
+--- a/web/worker.js
++++ b/web/worker.js
+@@ -5,9 +5,21 @@
+ self.onmessage = async ({ data }) => {
+     self.onmessage = null;
+     const glue = new URLSearchParams(self.location.search).get("glue");
+-    const { default: init, horizon_worker_entry } =
+-        await import(glue ? `./pkg/horizon-client.js?v=${glue}` : "./pkg/horizon-client.js");
+-    await init({ module_or_path: data.module, memory: data.memory, thread_stack_size: data.stack });
+-    horizon_worker_entry(data.ptr);
++    let game;
++    try {
++        game = await import(glue ? `./pkg/horizon-client.js?v=${glue}` : "./pkg/horizon-client.js");
++    } catch (e) {
++        // Nothing of the thread ran: the page starts it again (workers.rs).
++        self.postMessage({ unloaded: String(e) });
++        return;
++    }
++    try {
++        await game.default({ module_or_path: data.module, memory: data.memory, thread_stack_size: data.stack });
++        game.horizon_worker_entry(data.ptr);
++    } catch (e) {
++        // A trap in here only rejects this handler, which the page never hears of.
++        self.postMessage({ fatal: `Horizon: thread ${self.name} failed: ${e}` });
++        throw e;
++    }
+     self.close();
+ };

@@ -1,0 +1,1289 @@
+diff --git a/crates/horizon-assets/src/item_bake.rs b/crates/horizon-assets/src/item_bake.rs
+index e869470..882a761 100644
+--- a/crates/horizon-assets/src/item_bake.rs
++++ b/crates/horizon-assets/src/item_bake.rs
+@@ -460,8 +460,8 @@ fn mask_rect_face(
+     let (width, height) = (shape.width as f32, shape.height as f32);
+     let (u0, u1) = (16.0 * x0 as f32 / width, 16.0 * x1 as f32 / width);
+     let (v0, v1) = (16.0 * y0 as f32 / height, 16.0 * y1 as f32 / height);
+-    let from = [u0, 16.0 - v1, 7.5];
+-    let to = [u1, 16.0 - v0, 8.5];
++    let from = [u0, 16.0 - v1, 6.4];
++    let to = [u1, 16.0 - v0, 9.6];
+     let uv = match direction {
+         Direction::South => [u0, v0, u1, v1],
+         _ => [u1, v0, u0, v1],
+diff --git a/crates/horizon-client-input/src/clipboard.rs b/crates/horizon-client-input/src/clipboard.rs
+index 286a98b..e46cc2d 100644
+--- a/crates/horizon-client-input/src/clipboard.rs
++++ b/crates/horizon-client-input/src/clipboard.rs
+@@ -153,7 +153,17 @@ impl SystemClipboard {
+     }
+     /// `KeyboardHandler.getClipboard`: empty when there is no text.
+     pub fn text(&self) -> String {
+-        #[cfg(any(target_os = "android", target_arch = "wasm32"))]
++        #[cfg(target_arch = "wasm32")]
++        {
++            if let Some(pasted) = horizon_os::web::take_pasted_text() {
++                if !pasted.is_empty() {
++                    *self.copied.borrow_mut() = Some(pasted.clone());
++                    return pasted;
++                }
++            }
++            return self.copied().unwrap_or_default();
++        }
++        #[cfg(target_os = "android")]
+         return self.copied().unwrap_or_default();
+         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+         {
+@@ -178,6 +188,8 @@ impl SystemClipboard {
+             return;
+         }
+         *self.copied.borrow_mut() = Some(text.to_owned());
++        #[cfg(target_arch = "wasm32")]
++        horizon_os::web::clipboard_write_text(text);
+         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+         {
+             let mut system = self.system();
+diff --git a/crates/horizon-narrator/src/speech.rs b/crates/horizon-narrator/src/speech.rs
+index 52f74f8..087a15b 100644
+--- a/crates/horizon-narrator/src/speech.rs
++++ b/crates/horizon-narrator/src/speech.rs
+@@ -60,20 +60,34 @@ impl Thread {
+     pub(crate) fn spawn(silent: bool) -> Thread {
+         let (commands, receive) = mpsc::channel();
+         let (opened, ready) = mpsc::channel();
+-        let spawned = std::thread::Builder::new()
+-            .name("Narrator".into())
+-            .spawn(move || run(silent, &opened, &receive));
+-        if let Err(e) = spawned {
+-            log::error!("Error while loading the narrator: {e}");
++        #[cfg(target_arch = "wasm32")]
++        {
++            let _ = (silent, receive);
++            let _ = opened.send(false);
++            Thread {
++                commands,
++                opened: Some(ready),
++                active: false,
++            }
+         }
+-        Thread {
+-            commands,
+-            opened: Some(ready),
+-            active: false,
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let spawned = std::thread::Builder::new()
++                .name("Narrator".into())
++                .spawn(move || run(silent, &opened, &receive));
++            if let Err(e) = spawned {
++                log::error!("Error while loading the narrator: {e}");
++            }
++            Thread {
++                commands,
++                opened: Some(ready),
++                active: false,
++            }
+         }
+     }
+ }
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ fn run(silent: bool, opened: &Sender<bool>, commands: &Receiver<Command>) {
+     let mut speech: Box<dyn Speech> = if silent {
+         Box::new(Silent)
+@@ -81,6 +95,9 @@ fn run(silent: bool, opened: &Sender<bool>, commands: &Receiver<Command>) {
+         match open() {
+             Ok(speech) => speech,
+             Err(e) => {
++                #[cfg(target_arch = "wasm32")]
++                log::debug!("Narrator inactive on web platform: {e}");
++                #[cfg(not(target_arch = "wasm32"))]
+                 log::error!("Error while loading the narrator: {e}");
+                 let _ = opened.send(false);
+                 return;
+diff --git a/crates/horizon-os/src/fs.rs b/crates/horizon-os/src/fs.rs
+index 609aa1f..9aedfd4 100644
+--- a/crates/horizon-os/src/fs.rs
++++ b/crates/horizon-os/src/fs.rs
+@@ -116,6 +116,8 @@ export function horizon_fetch_sync(url) {
+         Remote {
+             len: u64,
+             pack: Option<Arc<str>>,
++            /// Relative path under the manifest root, preserved across `hard_link` overlays.
++            rel: Arc<str>,
+         },
+     }
+ 
+@@ -130,7 +132,7 @@ export function horizon_fetch_sync(url) {
+     /// Scratch files and the prepared resources aren't the player's: they stay
+     /// out of the browser's storage.
+     fn persisted(key: &str) -> bool {
+-        !["/tmp", "/.local"]
++        !["/tmp", "/.local", "/.horizon-cache"]
+             .iter()
+             .any(|root| key == *root || key.starts_with(&format!("{root}/")))
+     }
+@@ -159,15 +161,30 @@ export function horizon_fetch_sync(url) {
+     /// Fetches a manifest file before it is read, without holding the
+     /// filesystem's lock: another thread's reads go on during the request.
+     fn prefetch(key: &str) {
+-        let pack = match vfs().nodes.get(key) {
+-            Some(Node::Remote {
+-                pack: Some(pack), ..
+-            }) => Some(pack.clone()),
+-            _ => None,
++        let (pack, rel) = match vfs().nodes.get(key) {
++            Some(Node::Remote { pack, rel, .. }) => (pack.clone(), Some(rel.clone())),
++            _ => (None, None),
+         };
+         if let Some(pack) = pack {
+             fetch_pack(&pack);
+-            return;
++            // If `key` is a hard-linked overlay path outside the manifest root, copy the
++            // newly unpacked file from `{root}/{rel}` directly into `key` without HTTP fetch.
++            if let Some(rel) = &rel {
++                let root = crate::sync::lock(&REMOTE)
++                    .unwrap_or_else(|e| e.into_inner())
++                    .0
++                    .clone();
++                let orig_key = format!("{}/{}", root.trim_end_matches('/'), rel.trim_start_matches('/'));
++                let mut vfs = vfs();
++                if matches!(vfs.nodes.get(key), Some(Node::Remote { .. }))
++                    && let Some(Node::File { data, modified }) = vfs.nodes.get(&orig_key).cloned()
++                {
++                    vfs.nodes.insert(key.to_owned(), Node::File { data, modified });
++                    return;
++                }
++            } else {
++                return;
++            }
+         }
+         let Some(url) = remote_url(&vfs(), key) else {
+             return;
+@@ -226,11 +243,10 @@ export function horizon_fetch_sync(url) {
+ 
+     /// Where a manifest file not fetched yet is fetched from.
+     fn remote_url(vfs: &Vfs, key: &str) -> Option<String> {
+-        if !matches!(vfs.nodes.get(key), Some(Node::Remote { .. })) {
++        let Node::Remote { rel, .. } = vfs.nodes.get(key)? else {
+             return None;
+-        }
++        };
+         let remote = crate::sync::lock(&REMOTE).unwrap_or_else(|e| e.into_inner());
+-        let rel = key.strip_prefix(&remote.0).unwrap_or(key);
+         Some(format!("{}{}", remote.1, rel.trim_start_matches('/')))
+     }
+ 
+@@ -436,7 +452,14 @@ export function horizon_fetch_sync(url) {
+                 });
+             let k = key(&Path::new(root).join(path));
+             if !vfs.nodes.contains_key(&k) {
+-                vfs.put(k, Node::Remote { len, pack });
++                vfs.put(
++                    k,
++                    Node::Remote {
++                        len,
++                        pack,
++                        rel: Arc::from(path),
++                    },
++                );
+             }
+         }
+     }
+@@ -447,6 +470,20 @@ export function horizon_fetch_sync(url) {
+         vfs().put(key(Path::new(path)), Node::File { data, modified });
+     }
+ 
++    /// Removes a file from the virtual filesystem WITHOUT marking `dirty` (used when
++    /// hydrating a different account's settings or resetting to clean Guest defaults on Sign Out).
++    pub fn remove_saved_file(path: &str) {
++        let k = key(Path::new(path));
++        let mut vfs = vfs();
++        vfs.nodes.remove(&k);
++        vfs.dirty.remove(&k);
++    }
++
++    /// Clears pending dirty markers without emitting changes (used after server hydration).
++    pub fn clear_dirty() {
++        vfs().dirty.clear();
++    }
++
+     /// A folder the page saved in the browser's storage, back in place.
+     pub fn install_saved_dir(path: &str) {
+         vfs().mkdirs(&key(Path::new(path)));
+@@ -658,9 +695,26 @@ export function horizon_fetch_sync(url) {
+         ))
+     }
+ 
+-    /// No links in memory: a copy stands in.
++    /// Zero-copy VFS link: clones the Node in-memory (keeping `Node::Remote` lazy without
++    /// fetching base manifest files over HTTP during `.hmod` content overlay).
+     pub fn hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+-        copy(original, link).map(|_| ())
++        let original = original.as_ref();
++        let link = link.as_ref();
++        let (fk, tk) = (key(original), key(link));
++        let mut vfs = vfs();
++        let node = match vfs.nodes.get(&fk) {
++            None => return Err(not_found(original)),
++            Some(Node::Dir) => {
++                return Err(io::Error::new(
++                    io::ErrorKind::PermissionDenied,
++                    format!("{}: is a directory", original.display()),
++                ));
++            }
++            Some(other) => other.clone(),
++        };
++        vfs.put(tk.clone(), node);
++        vfs.touch(&tk, false);
++        Ok(())
+     }
+ 
+     pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
+diff --git a/crates/horizon-os/src/lib.rs b/crates/horizon-os/src/lib.rs
+index 6f37f31..7061b90 100644
+--- a/crates/horizon-os/src/lib.rs
++++ b/crates/horizon-os/src/lib.rs
+@@ -18,6 +18,242 @@ pub mod web;
+ #[cfg(horizon_browser)]
+ pub mod workers;
+ 
++static MOD_TEXT_INPUT_ACTIVE: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++static DYNAMIC_RENDER_DISTANCE_PREF: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(true);
++static DYNAMIC_RENDER_DISTANCE_GEN: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(0);
++static AUTO_STEP_PREF: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(true);
++static AUTO_STEP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static SKYFALL_ABYSS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++static STAFF_UI_VISIBLE: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++static QUEST_GUIDE_3D_PREF: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(true);
++static QUEST_GUIDE_3D_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++static MF_OPTIONS_PACKED: std::sync::atomic::AtomicU64 =
++    std::sync::atomic::AtomicU64::new(MinefactoryOptionsSnapshot::DEFAULT_PACKED);
++static BAF2_KEYBINDS: std::sync::OnceLock<std::sync::RwLock<Vec<(String, String, u32)>>> =
++    std::sync::OnceLock::new();
++
++/// Snapshot of Minefactory options edited inside Horizon's official Options screens
++/// (`Controls`, `PvP & HUD`, `Horizon Settings`) and persisted in `horizon-extras.txt`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct MinefactoryOptionsSnapshot {
++    pub zoom_toggle: bool,
++    pub zoom_default_tenths: u8,
++    pub zoom_scroll: bool,
++    pub zoom_smooth: bool,
++    pub hud_waila: bool,
++    pub hud_power_strip: bool,
++    pub hud_quests: bool,
++    pub hud_wilds_badge: bool,
++    pub hud_hotkeys: bool,
++    pub quest_guide_3d: bool,
++    pub antigrief_toasts: bool,
++    pub quest_sounds: bool,
++    /// `0 = Full`, `1 = Compact`, `2 = Hidden`
++    pub staff_pill_mode: u8,
++    /// `0 = Hub`, `1 = Machines`, `2 = Bugs`, `3 = PvP`, `4 = Wilds`
++    pub staff_default_lab_zone: u8,
++    pub staff_confirm_destructive: bool,
++}
++
++impl Default for MinefactoryOptionsSnapshot {
++    fn default() -> Self {
++        Self {
++            zoom_toggle: false,
++            zoom_default_tenths: 32,
++            zoom_scroll: true,
++            zoom_smooth: true,
++            hud_waila: true,
++            hud_power_strip: true,
++            hud_quests: true,
++            hud_wilds_badge: true,
++            hud_hotkeys: true,
++            quest_guide_3d: true,
++            antigrief_toasts: true,
++            quest_sounds: true,
++            staff_pill_mode: 0,
++            staff_default_lab_zone: 0,
++            staff_confirm_destructive: true,
++        }
++    }
++}
++
++impl MinefactoryOptionsSnapshot {
++    const DEFAULT_PACKED: u64 = (1 << 1) // zoom_scroll
++        | (1 << 2) // zoom_smooth
++        | (1 << 3) // hud_waila
++        | (1 << 4) // hud_power_strip
++        | (1 << 5) // hud_quests
++        | (1 << 6) // hud_wilds_badge
++        | (1 << 7) // hud_hotkeys
++        | (1 << 8) // quest_guide_3d
++        | (1 << 9) // antigrief_toasts
++        | (1 << 10) // quest_sounds
++        | (1 << 11) // staff_confirm_destructive
++        | (32u64 << 16); // zoom_default_tenths = 32 (3.2x)
++
++    pub fn pack(self) -> u64 {
++        let mut bits = 0u64;
++        if self.zoom_toggle { bits |= 1 << 0; }
++        if self.zoom_scroll { bits |= 1 << 1; }
++        if self.zoom_smooth { bits |= 1 << 2; }
++        if self.hud_waila { bits |= 1 << 3; }
++        if self.hud_power_strip { bits |= 1 << 4; }
++        if self.hud_quests { bits |= 1 << 5; }
++        if self.hud_wilds_badge { bits |= 1 << 6; }
++        if self.hud_hotkeys { bits |= 1 << 7; }
++        if self.quest_guide_3d { bits |= 1 << 8; }
++        if self.antigrief_toasts { bits |= 1 << 9; }
++        if self.quest_sounds { bits |= 1 << 10; }
++        if self.staff_confirm_destructive { bits |= 1 << 11; }
++        let tenths = (self.zoom_default_tenths.clamp(18, 80)) as u64;
++        let pill = (self.staff_pill_mode.min(2)) as u64;
++        let zone = (self.staff_default_lab_zone.min(4)) as u64;
++        bits | (tenths << 16) | (pill << 24) | (zone << 28)
++    }
++
++    pub fn unpack(bits: u64) -> Self {
++        let tenths = ((bits >> 16) & 0xFF) as u8;
++        Self {
++            zoom_toggle: (bits & (1 << 0)) != 0,
++            zoom_scroll: (bits & (1 << 1)) != 0,
++            zoom_smooth: (bits & (1 << 2)) != 0,
++            hud_waila: (bits & (1 << 3)) != 0,
++            hud_power_strip: (bits & (1 << 4)) != 0,
++            hud_quests: (bits & (1 << 5)) != 0,
++            hud_wilds_badge: (bits & (1 << 6)) != 0,
++            hud_hotkeys: (bits & (1 << 7)) != 0,
++            quest_guide_3d: (bits & (1 << 8)) != 0,
++            antigrief_toasts: (bits & (1 << 9)) != 0,
++            quest_sounds: (bits & (1 << 10)) != 0,
++            staff_confirm_destructive: (bits & (1 << 11)) != 0,
++            zoom_default_tenths: if (18..=80).contains(&tenths) { tenths } else { 32 },
++            staff_pill_mode: (((bits >> 24) & 0x0F) as u8).min(2),
++            staff_default_lab_zone: (((bits >> 28) & 0x0F) as u8).min(4),
++        }
++    }
++}
++
++/// Stealth DA-16 gate: `true` strictly while the signed-in player has an active server-verified
++/// Staff role (`Moderator`/`Admin`). Hides all Staff keybinds and Staff options from players.
++pub fn set_staff_ui_visible(visible: bool) {
++    STAFF_UI_VISIBLE.store(visible, std::sync::atomic::Ordering::Release);
++}
++
++pub fn staff_ui_visible() -> bool {
++    STAFF_UI_VISIBLE.load(std::sync::atomic::Ordering::Acquire)
++}
++
++/// Publishes Minefactory options from `Extras` (`horizon-client`) into the lock-free shared mirror
++/// consumed by `baf2-ui` and updates the `quest_guide_3d` sync generation counter.
++pub fn set_minefactory_options(opts: MinefactoryOptionsSnapshot, bump_generation: bool) {
++    MF_OPTIONS_PACKED.store(opts.pack(), std::sync::atomic::Ordering::Release);
++    let prev = QUEST_GUIDE_3D_PREF.swap(opts.quest_guide_3d, std::sync::atomic::Ordering::AcqRel);
++    if bump_generation && (prev != opts.quest_guide_3d || !opts.quest_guide_3d) {
++        QUEST_GUIDE_3D_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
++    }
++}
++
++pub fn minefactory_options() -> MinefactoryOptionsSnapshot {
++    MinefactoryOptionsSnapshot::unpack(
++        MF_OPTIONS_PACKED.load(std::sync::atomic::Ordering::Acquire),
++    )
++}
++
++pub fn quest_guide_3d_pref() -> (bool, u64) {
++    (
++        QUEST_GUIDE_3D_PREF.load(std::sync::atomic::Ordering::Acquire),
++        QUEST_GUIDE_3D_GEN.load(std::sync::atomic::Ordering::Acquire),
++    )
++}
++
++/// Publishes the resolved live `(id, key, modifiers)` bindings for `baf2_ui` from `horizon-mods.txt`
++/// whenever `Game::bind_mod_mappings()` applies settings, so `baf2-ui` renders exact dynamic labels
++/// and matches rebound keys/chords both in gameplay and inside `ModScreen`s.
++pub fn set_baf2_keybinds(bindings: Vec<(String, String, u32)>) {
++    let lock = BAF2_KEYBINDS.get_or_init(|| std::sync::RwLock::new(Vec::new()));
++    if let Ok(mut guard) = sync::write(lock) {
++        *guard = bindings;
++    }
++}
++
++pub fn baf2_keybind(id: &str) -> Option<(String, u32)> {
++    let lock = BAF2_KEYBINDS.get()?;
++    let guard = sync::read(lock).ok()?;
++    guard
++        .iter()
++        .find(|(bid, _, _)| bid == id)
++        .map(|(_, key, mods)| (key.clone(), *mods))
++}
++
++/// Reports whether a native mod screen currently has a focused text input box
++/// (used by `horizon-client` to keep WASD movement active on non-typing mod screens
++/// while cleanly blocking movement whenever a mod search/text field has focus).
++pub fn set_mod_text_input_active(active: bool) {
++    MOD_TEXT_INPUT_ACTIVE.store(active, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn mod_text_input_active() -> bool {
++    MOD_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Shared client-setting mirror for Dynamic Render Distance (`horizon-graphics.txt`),
++/// synced to `baf2-server` via `baf2-ui` whenever toggled in Video Settings or loaded non-default.
++pub fn set_dynamic_render_distance_pref(enabled: bool, bump_generation: bool) {
++    let prev = DYNAMIC_RENDER_DISTANCE_PREF.swap(enabled, std::sync::atomic::Ordering::AcqRel);
++    if bump_generation && (prev != enabled || !enabled) {
++        DYNAMIC_RENDER_DISTANCE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
++    }
++}
++
++pub fn dynamic_render_distance_pref() -> (bool, u64) {
++    (
++        DYNAMIC_RENDER_DISTANCE_PREF.load(std::sync::atomic::Ordering::Acquire),
++        DYNAMIC_RENDER_DISTANCE_GEN.load(std::sync::atomic::Ordering::Acquire),
++    )
++}
++
++/// Shared client-setting mirror for 1-Block Auto-Step (`horizon-extras.txt`),
++/// synced to `baf2-server` via `baf2-ui` whenever toggled in Controls or loaded non-default.
++pub fn set_auto_step_pref(enabled: bool, bump_generation: bool) {
++    let prev = AUTO_STEP_PREF.swap(enabled, std::sync::atomic::Ordering::AcqRel);
++    if bump_generation && (prev != enabled || !enabled) {
++        AUTO_STEP_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
++    }
++}
++
++pub fn auto_step_pref() -> (bool, u64) {
++    (
++        AUTO_STEP_PREF.load(std::sync::atomic::Ordering::Acquire),
++        AUTO_STEP_GEN.load(std::sync::atomic::Ordering::Acquire),
++    )
++}
++
++/// Smooth abyssal sky/fog blackout factor (`0.0` = normal sky, `1.0` = pitch-black void)
++/// driven by `baf2_ui` during the seamless Map Îles -> The Wilds free-fall transition (`ADR-0012`).
++pub fn set_skyfall_abyss(amount: f32) {
++    let clamped = if amount.is_finite() {
++        amount.clamp(0.0, 1.0)
++    } else {
++        0.0
++    };
++    SKYFALL_ABYSS.store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn skyfall_abyss() -> f32 {
++    let v = f32::from_bits(SKYFALL_ABYSS.load(std::sync::atomic::Ordering::Relaxed));
++    if v.is_finite() {
++        v.clamp(0.0, 1.0)
++    } else {
++        0.0
++    }
++}
++
+ /// Waits for `future`. On native, as long as it takes; on the web, where the
+ /// page's only thread can't wait for the browser, `None` unless the future is
+ /// ready on its first poll.
+diff --git a/crates/horizon-os/src/net.rs b/crates/horizon-os/src/net.rs
+index e97aa3a..2cbc337 100644
+--- a/crates/horizon-os/src/net.rs
++++ b/crates/horizon-os/src/net.rs
+@@ -35,15 +35,21 @@ let onEvent = null, take = null, onListen = null;
+ function open(id, url, host, port, code, relays) {
+     if (code) return joinShared(id, code, relays);
+     if (!url) {
+-        const scheme = location.protocol === "https:" ? "wss" : "ws";
+-        const name = host.includes(":") ? `[${host}]` : host;
+-        url = `${scheme}://${name}:${port}/`;
++        const customUrl = globalThis.__minefactory && globalThis.__minefactory.gameWsUrl;
++        if (customUrl) {
++            url = customUrl;
++        } else {
++            const scheme = location.protocol === "https:" ? "wss" : "ws";
++            const name = host.includes(":") ? `[${host}]` : host;
++            url = `${scheme}://${name}:${port}/`;
++        }
+     }
+     let ws;
+     try {
+         ws = new WebSocket(url);
+     } catch (e) {
+-        onEvent(id, 2, null, String(e.message ?? e));
++        console.warn("Minefactory: WebSocket open failed:", e);
++        onEvent(id, 2, null, "__mf:connection_lost");
+         return;
+     }
+     ws.binaryType = "arraybuffer";
+@@ -52,7 +58,9 @@ function open(id, url, host, port, code, relays) {
+         send: (data) => ws.send(data),
+         close: () => ws.close(),
+     });
++    let unlock = () => {};
+     ws.onopen = () => {
++        unlock = holdLock();
+         onEvent(id, 0, null, "");
+         flush(id);
+     };
+@@ -60,15 +68,62 @@ function open(id, url, host, port, code, relays) {
+         if (data instanceof ArrayBuffer) onEvent(id, 1, new Uint8Array(data), "");
+         else onEvent(id, 3, null, data);
+     };
++    ws.onerror = () => {
++        console.warn("Minefactory: game WebSocket transport error");
++    };
+     ws.onclose = ({ code, reason }) => {
++        unlock();
+         sockets.delete(id);
+-        onEvent(id, 2, null, reason || (code === 1006 ? "Connection refused" : `closed (${code})`));
++        const cleanReason = typeof reason === "string" ? reason.trim() : "";
++        if (code !== 1000) {
++            console.warn(`Minefactory: game WebSocket closed (code=${code}, reason=${cleanReason || "none"})`);
++        }
++        let sentinel;
++        if (cleanReason === "maintenance_mode" || code === 4002) {
++            sentinel = "__mf:maintenance";
++        } else if (cleanReason === "server_restarting" || cleanReason === "server_unavailable" || code === 1012 || code === 1001 || code === 1006 || code === 1011) {
++            sentinel = "__mf:server_restarting";
++        } else if (cleanReason === "session_expired" || code === 4401 || code === 4001) {
++            sentinel = "__mf:session_expired";
++        } else if (cleanReason === "duplicate_login" || code === 4409) {
++            sentinel = "__mf:duplicate_login";
++        } else if (cleanReason === "upstream_closed" && code === 1000) {
++            sentinel = "__mf:connection_lost";
++        } else {
++            sentinel = cleanReason || "__mf:connection_lost";
++        }
++        onEvent(id, 2, null, sentinel);
++    };
++}
++// Chrome's Energy Saver freezes a tab hidden for five minutes that keeps computing,
++// unless it holds a Web Lock (or is heard): frozen, the page reads nothing while the
++// server keeps sending, and thaws to the whole backlog or to a closed connection. The
++// page holds one for as long as its socket is open; shared, so two tabs never wait on
++// each other. Returns what lets it go.
++function holdLock() {
++    const locks = globalThis.navigator && navigator.locks;
++    if (!locks) return () => {};
++    let done = null, released = false;
++    locks
++        .request("horizon-connection", { mode: "shared" }, () =>
++            released ? undefined : new Promise((resolve) => { done = resolve; }))
++        .catch(() => {});
++    return () => {
++        released = true;
++        if (done) done();
+     };
+ }
+ function flush(id) {
+     const socket = sockets.get(id);
+     if (socket && socket.ready()) {
+-        for (const data of take(id)) socket.send(data);
++        for (const data of take(id)) {
++            try {
++                socket.send(data);
++            } catch (e) {
++                console.warn("Horizon: WebSocket send failed:", e);
++                break;
++            }
++        }
+     }
+ }
+ function close(id) {
+diff --git a/crates/horizon-os/src/web.rs b/crates/horizon-os/src/web.rs
+index 799e6e4..e948983 100644
+--- a/crates/horizon-os/src/web.rs
++++ b/crates/horizon-os/src/web.rs
+@@ -1,7 +1,11 @@
+ //! The page's side of the game: what the page calls before and to start the
+ //! game, and where the log and panics go (the browser's console).
+ 
+-use std::sync::Mutex;
++use std::io::Read;
++use std::sync::{
++    Condvar, Mutex,
++    atomic::{AtomicBool, AtomicU32, Ordering},
++};
+ use wasm_bindgen::prelude::*;
+ 
+ #[wasm_bindgen(inline_js = r#"
+@@ -107,6 +111,53 @@ export function horizon_console(level, message) {
+     else if (level === 2) console.warn(message);
+     else console.log(message);
+ }
++// A hidden tab gets no animation frames, and its timers are held back: the
++// game then runs its frames from the loop's own waits (window_handler.rs).
++export function horizon_page_hidden() {
++    return typeof document !== "undefined" && document.visibilityState === "hidden";
++}
++// A frame of the game ended. The page's shell counts them: frames that stop
++// while the page itself still runs are a loop that died without a word (a
++// trap the browser raised inside a frame), which it reports as it does a panic.
++let lastFrame = 0;
++export function horizon_frame_done() {
++    lastFrame = performance.now();
++    const shell = globalThis.__minefactory;
++    if (shell) shell.frames = (shell.frames | 0) + 1;
++}
++// A real visible GPU frame was presented to the canvas: dismisses any seamless
++// reload transition veil without ever exposing an unrendered/black swapchain.
++export function horizon_frame_presented() {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.onFramePresented === "function") {
++        try {
++            shell.onFramePresented();
++        } catch (_) {}
++    }
++}
++// No frame ended for half a second: the browser holds the animation frames
++// back though the tab counts as shown (a covered window, a power saver).
++export function horizon_frame_overdue() {
++    return lastFrame !== 0 && performance.now() - lastFrame > 500;
++}
++// A panic or a fatal error leaves the canvas on its last frame with nothing
++// said: the page's shell is told, to say so and offer a reload. A worker
++// hands it to the page (workers.rs).
++export function horizon_fatal(message) {
++    const text = String(message);
++    if (typeof window === "undefined") {
++        self.postMessage({ fatal: text });
++        return;
++    }
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.onFatal === "function") {
++        try {
++            shell.onFatal(text);
++        } catch (e) {
++            console.warn("Horizon: the page could not show the error:", e);
++        }
++    }
++}
+ 
+ let wantLock = false;
+ let lostLock = false;
+@@ -154,6 +205,7 @@ export function horizon_pointer_lock(want) {
+         // it doesn't swing a sword.
+         let swallowUp = false;
+         window.addEventListener("pointerdown", (e) => {
++            if (globalThis.__minefactory && globalThis.__minefactory.modalOpen) return;
+             if (wantLock && e.target === canvas && document.pointerLockElement !== canvas) {
+                 lock(canvas);
+                 swallowUp = true;
+@@ -167,6 +219,10 @@ export function horizon_pointer_lock(want) {
+             }
+         }, true);
+         window.addEventListener("keydown", (e) => {
++            if (globalThis.__minefactory && globalThis.__minefactory.modalOpen) return;
++            if (e.key === "Tab") {
++                e.preventDefault();
++            }
+             if (wantLock && e.key !== "Escape" && document.pointerLockElement !== canvas) lock(canvas);
+         }, true);
+     }
+@@ -207,6 +263,168 @@ export function horizon_take_picked() {
+ export function horizon_picked_kind() {
+     return picked ? picked[0] : undefined;
+ }
++const reducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
++export function horizon_reduced_motion() {
++    return !!reducedMotion?.matches;
++}
++export function horizon_auth_signed_in() {
++    return !!(globalThis.__minefactory && globalThis.__minefactory.signedIn);
++}
++export function horizon_auth_state_json() {
++    return (globalThis.__minefactory && typeof globalThis.__minefactory.authStateJson === "string")
++        ? globalThis.__minefactory.authStateJson
++        : "";
++}
++export function horizon_auth_login_password(identifier, password) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.loginPassword === "function") {
++        globalThis.__minefactory.loginPassword(identifier, password);
++    }
++}
++export function horizon_auth_register_password(username, email, password) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.registerPassword === "function") {
++        globalThis.__minefactory.registerPassword(username, email, password);
++    }
++}
++export function horizon_auth_passkey_login(username) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.passkeyLogin === "function") {
++        globalThis.__minefactory.passkeyLogin(username);
++    }
++}
++export function horizon_auth_passkey_register(username) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.passkeyRegister === "function") {
++        globalThis.__minefactory.passkeyRegister(username);
++    }
++}
++export function horizon_auth_passkey_delete(credentialId) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.passkeyDelete === "function") {
++        globalThis.__minefactory.passkeyDelete(credentialId);
++    }
++}
++export function horizon_auth_refresh_passkeys() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.refreshPasskeys === "function") {
++        globalThis.__minefactory.refreshPasskeys();
++    }
++}
++export function horizon_auth_oauth_start(provider) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.oauthStart === "function") {
++        globalThis.__minefactory.oauthStart(provider);
++    }
++}
++export function horizon_auth_submit_invite(code) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.submitInvite === "function") {
++        globalThis.__minefactory.submitInvite(code);
++    }
++}
++export function horizon_auth_resolve_merge(mergeToken, strategy) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.resolveMerge === "function") {
++        globalThis.__minefactory.resolveMerge(mergeToken, strategy);
++    }
++}
++export function horizon_auth_clear_feedback() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.clearAuthFeedback === "function") {
++        globalThis.__minefactory.clearAuthFeedback();
++    }
++}
++export function horizon_auth_rename_username(username) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.renameUsername === "function") {
++        globalThis.__minefactory.renameUsername(username);
++    }
++}
++export function horizon_sign_out() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.signOut === "function") {
++        globalThis.__minefactory.signOut();
++    }
++}
++export function horizon_viewport_width() {
++    return (typeof window !== "undefined" && window.innerWidth > 0) ? Math.round(window.innerWidth) : 1280;
++}
++export function horizon_viewport_height() {
++    return (typeof window !== "undefined" && window.innerHeight > 0) ? Math.round(window.innerHeight) : 720;
++}
++let pastedText = null;
++if (typeof window !== "undefined") {
++    window.addEventListener("paste", (e) => {
++        try {
++            const text = e.clipboardData && e.clipboardData.getData("text/plain");
++            if (text) pastedText = text;
++        } catch (_) {}
++    });
++}
++export function horizon_take_pasted() {
++    const t = pastedText;
++    pastedText = null;
++    return t;
++}
++export function horizon_clipboard_write_text(text) {
++    try {
++        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
++            navigator.clipboard.writeText(text).catch(() => {});
++        }
++    } catch (_) {}
++}
++export function horizon_skin_catalog_json() {
++    return (globalThis.__minefactory && typeof globalThis.__minefactory.skinCatalogJson === "string")
++        ? globalThis.__minefactory.skinCatalogJson
++        : "";
++}
++export function horizon_skin_select(kind, skinRef, slim) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.selectSkin === "function") {
++        globalThis.__minefactory.selectSkin(kind, skinRef, !!slim);
++    }
++}
++export function horizon_skin_import_bytes(label, slim, pngBytes) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.importSkinBytes === "function") {
++        globalThis.__minefactory.importSkinBytes(label, !!slim, new Uint8Array(pngBytes));
++    }
++}
++export function horizon_skin_delete_custom(id) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.deleteCustomSkin === "function") {
++        globalThis.__minefactory.deleteCustomSkin(Number(id));
++    }
++}
++export function horizon_skin_request_sync() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.requestSkinSync === "function") {
++        globalThis.__minefactory.requestSkinSync();
++    }
++}
++export function horizon_skin_take_downloaded() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.takeDownloadedSkin === "function") {
++        return globalThis.__minefactory.takeDownloadedSkin();
++    }
++    return null;
++}
++export function horizon_reconnect_state_json() {
++    return (globalThis.__minefactory && typeof globalThis.__minefactory.reconnectStateJson === "string")
++        ? globalThis.__minefactory.reconnectStateJson
++        : "";
++}
++export function horizon_reconnect_notify_disconnected(kind, retriable) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.notifyDisconnected === "function") {
++        globalThis.__minefactory.notifyDisconnected(kind, !!retriable);
++    }
++}
++export function horizon_reconnect_notify_connected() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.notifyConnected === "function") {
++        globalThis.__minefactory.notifyConnected();
++    }
++}
++export function horizon_reconnect_set_paused(paused) {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.setReconnectPaused === "function") {
++        globalThis.__minefactory.setReconnectPaused(!!paused);
++    }
++}
++export function horizon_reconnect_request_manual() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.requestManualReconnect === "function") {
++        globalThis.__minefactory.requestManualReconnect();
++    }
++}
++export function horizon_reload_page() {
++    if (globalThis.__minefactory && typeof globalThis.__minefactory.requestPageReload === "function") {
++        globalThis.__minefactory.requestPageReload();
++    } else if (typeof location !== "undefined" && typeof location.reload === "function") {
++        location.reload();
++    }
++}
+ "#)]
+ extern "C" {
+     fn horizon_download(name: &str, bytes: &[u8]);
+@@ -230,7 +448,43 @@ extern "C" {
+     fn horizon_function_key_chords() -> bool;
+     fn horizon_take_picked() -> JsValue;
+     fn horizon_picked_kind() -> Option<String>;
++    fn horizon_reduced_motion() -> bool;
++    fn horizon_auth_signed_in() -> bool;
++    fn horizon_auth_state_json() -> String;
++    fn horizon_auth_login_password(identifier: &str, password: &str);
++    fn horizon_auth_register_password(username: &str, email: &str, password: &str);
++    fn horizon_auth_passkey_login(username: &str);
++    fn horizon_auth_passkey_register(username: &str);
++    fn horizon_auth_passkey_delete(credential_id: &str);
++    fn horizon_auth_refresh_passkeys();
++    fn horizon_auth_oauth_start(provider: &str);
++    fn horizon_auth_submit_invite(code: &str);
++    fn horizon_auth_resolve_merge(merge_token: &str, strategy: &str);
++    fn horizon_auth_clear_feedback();
++    fn horizon_auth_rename_username(username: &str);
++    fn horizon_sign_out();
++    fn horizon_viewport_width() -> u32;
++    fn horizon_viewport_height() -> u32;
++    fn horizon_take_pasted() -> Option<String>;
++    fn horizon_clipboard_write_text(text: &str);
++    fn horizon_skin_catalog_json() -> String;
++    fn horizon_skin_select(kind: &str, skin_ref: &str, slim: bool);
++    fn horizon_skin_import_bytes(label: &str, slim: bool, png_bytes: &[u8]);
++    fn horizon_skin_delete_custom(id: f64);
++    fn horizon_skin_request_sync();
++    fn horizon_skin_take_downloaded() -> JsValue;
++    fn horizon_reconnect_state_json() -> String;
++    fn horizon_reconnect_notify_disconnected(kind: &str, retriable: bool);
++    fn horizon_reconnect_notify_connected();
++    fn horizon_reconnect_set_paused(paused: bool);
++    fn horizon_reconnect_request_manual();
++    fn horizon_reload_page();
+     fn horizon_console(level: u32, message: &str);
++    fn horizon_page_hidden() -> bool;
++    fn horizon_frame_done();
++    fn horizon_frame_presented();
++    fn horizon_frame_overdue() -> bool;
++    fn horizon_fatal(message: &str);
+     fn horizon_pointer_lock(want: bool);
+     fn horizon_pointer_lock_lost() -> bool;
+     fn horizon_pointer_locked() -> bool;
+@@ -266,6 +520,32 @@ pub fn horizon_install_saved_file(path: &str, data: Vec<u8>, modified: f64) {
+     crate::fs::install_saved_file(path, data, modified);
+ }
+ 
++/// Removes a saved file from the VFS without marking it dirty (e.g. Sign Out / account switch).
++#[wasm_bindgen]
++pub fn horizon_remove_saved_file(path: &str) {
++    crate::fs::remove_saved_file(path);
++}
++
++/// Clears pending dirty VFS markers so hydrated settings never echo back as user edits.
++#[wasm_bindgen]
++pub fn horizon_clear_dirty_changes() {
++    crate::fs::clear_dirty();
++}
++
++static SETTINGS_RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
++
++/// Signals the running game loop to reload `options.txt`, `horizon-extras.txt`,
++/// `horizon-graphics.txt`, `horizon-controller.txt`, `debug-profile.json`, and
++/// `command_history.txt` live from the VFS (after Sign In, Account Switch, or Sign Out).
++#[wasm_bindgen]
++pub fn horizon_request_settings_reload() {
++    SETTINGS_RELOAD_REQUESTED.store(true, Ordering::Release);
++}
++
++pub fn take_settings_reload_requested() -> bool {
++    SETTINGS_RELOAD_REQUESTED.swap(false, Ordering::AcqRel)
++}
++
+ /// A folder the page kept in the browser's storage.
+ #[wasm_bindgen]
+ pub fn horizon_install_saved_dir(path: &str) {
+@@ -304,7 +584,9 @@ pub fn horizon_take_changes() -> js_sys::Array {
+ pub fn horizon_start(args: Vec<String>) {
+     *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
+     std::panic::set_hook(Box::new(|info| {
+-        horizon_console(1, &format!("Horizon panicked: {info}"));
++        let message = format!("Horizon panicked: {info}");
++        horizon_console(1, &message);
++        horizon_fatal(&message);
+     }));
+     crate::net::install();
+     let start = START.lock().unwrap_or_else(|e| e.into_inner()).take();
+@@ -409,6 +691,35 @@ pub fn pointer_lock_lost() -> bool {
+     horizon_pointer_lock_lost()
+ }
+ 
++/// Whether the tab is hidden (another tab in front, a minimised or covered
++/// window): the browser then sends it no animation frame at all.
++pub fn page_hidden() -> bool {
++    horizon_page_hidden()
++}
++
++/// A frame of the game ended: the page's shell watches the count to tell a
++/// game that stopped without an error from one that is running.
++pub fn frame_done() {
++    horizon_frame_done();
++}
++
++/// Signals the page shell that a real non-black GPU frame has been presented.
++pub fn frame_presented() {
++    horizon_frame_presented();
++}
++
++/// The game's last frame ended more than half a second ago: the browser is
++/// holding the page's animation frames back.
++pub fn frame_overdue() -> bool {
++    horizon_frame_overdue()
++}
++
++/// Tells the page's shell that the game cannot go on (a fatal error ended its
++/// loop), so that it can say so and offer a reload instead of a frozen frame.
++pub fn fatal(message: &str) {
++    horizon_fatal(message);
++}
++
+ /// Asks the player for a file (`accept`: the file chooser's types). Browsers
+ /// open the chooser only during a click or a key press; the file comes later
+ /// from [`take_picked_file`], with `kind` to tell requests apart.
+@@ -455,3 +766,258 @@ pub fn set_status(status: String) {
+ pub fn horizon_status() -> String {
+     STATUS.with(|s| s.borrow().clone())
+ }
++
++struct WorldPackSubmission {
++    root: String,
++    gz: Vec<u8>,
++    base: String,
++    manifest: String,
++    hmod: Vec<u8>,
++}
++
++static WORLD_PACK_DEFERRED: AtomicBool = AtomicBool::new(false);
++static WORLD_PACK_PCT: AtomicU32 = AtomicU32::new(0);
++static WORLD_PACK_FAILED: AtomicBool = AtomicBool::new(false);
++static WORLD_PACK_STATE: Mutex<Option<Result<WorldPackSubmission, String>>> = Mutex::new(None);
++static WORLD_PACK_CV: Condvar = Condvar::new();
++
++/// Enables two-phase instant menu boot: Stage A loads only the minimal UI/panorama pack
++/// installed before `horizon_start`, while Stage B waits on the `resource-loader` worker
++/// for [`horizon_submit_world_pack`] so the main thread never blocks on world assets.
++#[wasm_bindgen]
++pub fn horizon_enable_deferred_world_pack() {
++    WORLD_PACK_DEFERRED.store(true, Ordering::Release);
++    WORLD_PACK_PCT.store(0, Ordering::Release);
++    WORLD_PACK_FAILED.store(false, Ordering::Release);
++    *crate::sync::lock(&WORLD_PACK_STATE).unwrap_or_else(|e| e.into_inner()) = None;
++}
++
++/// Reports background world-pack download progress (`0..=100`) to the native ConnectScreen.
++#[wasm_bindgen]
++pub fn horizon_set_world_pack_progress(pct: u32) {
++    WORLD_PACK_PCT.store(pct.min(100), Ordering::Relaxed);
++}
++
++/// Submits the background-downloaded `world-boot.tar.gz`, `manifest.txt`, and `baf2.hmod`
++/// for off-main-thread decompression and VFS installation on the `resource-loader` worker.
++#[wasm_bindgen]
++pub fn horizon_submit_world_pack(
++    root: &str,
++    gz: Vec<u8>,
++    base: &str,
++    manifest: &str,
++    hmod: Vec<u8>,
++) {
++    WORLD_PACK_PCT.store(100, Ordering::Release);
++    {
++        let mut slot = crate::sync::lock(&WORLD_PACK_STATE).unwrap_or_else(|e| e.into_inner());
++        *slot = Some(Ok(WorldPackSubmission {
++            root: root.to_owned(),
++            gz,
++            base: base.to_owned(),
++            manifest: manifest.to_owned(),
++            hmod,
++        }));
++    }
++    WORLD_PACK_CV.notify_all();
++}
++
++/// Reports an unrecoverable background world-pack fetch error to the `resource-loader` worker.
++#[wasm_bindgen]
++pub fn horizon_fail_world_pack(reason: &str) {
++    WORLD_PACK_FAILED.store(true, Ordering::Release);
++    {
++        let mut slot = crate::sync::lock(&WORLD_PACK_STATE).unwrap_or_else(|e| e.into_inner());
++        *slot = Some(Err(reason.to_owned()));
++    }
++    WORLD_PACK_CV.notify_all();
++}
++
++pub fn is_deferred_world_pack() -> bool {
++    WORLD_PACK_DEFERRED.load(Ordering::Acquire)
++}
++
++/// `(download_pct 0..=100, failed)`.
++pub fn world_pack_progress() -> (u32, bool) {
++    (
++        WORLD_PACK_PCT.load(Ordering::Relaxed),
++        WORLD_PACK_FAILED.load(Ordering::Acquire),
++    )
++}
++
++/// Runs on the `resource-loader` Web Worker: waits for `horizon_submit_world_pack`, then
++/// decompresses `world-boot.tar.gz` and installs all world files + `baf2.hmod` into VFS
++/// off the main thread.
++pub fn wait_and_install_world_pack() -> Result<(), String> {
++    if !is_deferred_world_pack() {
++        return Ok(());
++    }
++    let submission = {
++        let guard = crate::sync::lock(&WORLD_PACK_STATE).unwrap_or_else(|e| e.into_inner());
++        let mut guard = crate::sync::wait_while(&WORLD_PACK_STATE, &WORLD_PACK_CV, guard, |s| {
++            s.is_none()
++        });
++        guard
++            .take()
++            .ok_or_else(|| "world pack submission missing".to_owned())??
++    };
++    if !submission.gz.is_empty() {
++        WORLD_PACK_PCT.store(88, Ordering::Relaxed);
++        let mut tar = Vec::new();
++        flate2::read::GzDecoder::new(&submission.gz[..])
++            .read_to_end(&mut tar)
++            .map_err(|e| format!("failed to decompress world-boot.tar.gz: {e}"))?;
++        WORLD_PACK_PCT.store(94, Ordering::Relaxed);
++        crate::fs::install_tar(&submission.root, &tar)
++            .map_err(|e| format!("failed to install world-boot tar: {e}"))?;
++        WORLD_PACK_PCT.store(98, Ordering::Relaxed);
++    }
++    if !submission.manifest.is_empty() {
++        crate::fs::install_manifest(&submission.root, &submission.base, &submission.manifest);
++    }
++    if !submission.hmod.is_empty() {
++        let now = js_sys::Date::now();
++        crate::fs::install_saved_dir("horizon-mods");
++        crate::fs::install_saved_file("horizon-mods/baf2.hmod", submission.hmod, now);
++        crate::fs::install_saved_file(
++            "horizon-mods.txt",
++            b"mod.baf2:true\nmod.baf2_ui:true\n".to_vec(),
++            now,
++        );
++    }
++    Ok(())
++}
++
++pub fn viewport_size() -> [u32; 2] {
++    [
++        horizon_viewport_width().max(320),
++        horizon_viewport_height().max(240),
++    ]
++}
++
++pub fn take_pasted_text() -> Option<String> {
++    horizon_take_pasted()
++}
++
++pub fn clipboard_write_text(text: &str) {
++    horizon_clipboard_write_text(text);
++}
++
++pub fn reduced_motion() -> bool {
++    horizon_reduced_motion()
++}
++
++pub fn auth_signed_in() -> bool {
++    horizon_auth_signed_in()
++}
++
++pub fn auth_state_json() -> String {
++    horizon_auth_state_json()
++}
++
++pub fn auth_login_password(identifier: &str, password: &str) {
++    horizon_auth_login_password(identifier, password);
++}
++
++pub fn auth_register_password(username: &str, email: &str, password: &str) {
++    horizon_auth_register_password(username, email, password);
++}
++
++pub fn auth_passkey_login(username: &str) {
++    horizon_auth_passkey_login(username);
++}
++
++pub fn auth_passkey_register(username: &str) {
++    horizon_auth_passkey_register(username);
++}
++
++pub fn auth_passkey_delete(credential_id: &str) {
++    horizon_auth_passkey_delete(credential_id);
++}
++
++pub fn auth_refresh_passkeys() {
++    horizon_auth_refresh_passkeys();
++}
++
++pub fn auth_oauth_start(provider: &str) {
++    horizon_auth_oauth_start(provider);
++}
++
++pub fn auth_submit_invite(code: &str) {
++    horizon_auth_submit_invite(code);
++}
++
++pub fn auth_resolve_merge(merge_token: &str, strategy: &str) {
++    horizon_auth_resolve_merge(merge_token, strategy);
++}
++
++pub fn auth_clear_feedback() {
++    horizon_auth_clear_feedback();
++}
++
++pub fn auth_rename_username(username: &str) {
++    horizon_auth_rename_username(username);
++}
++
++pub fn sign_out() {
++    horizon_sign_out();
++}
++
++pub fn skin_catalog_json() -> String {
++    horizon_skin_catalog_json()
++}
++
++pub fn skin_select(kind: &str, skin_ref: &str, slim: bool) {
++    horizon_skin_select(kind, skin_ref, slim);
++}
++
++pub fn skin_import_bytes(label: &str, slim: bool, png_bytes: &[u8]) {
++    horizon_skin_import_bytes(label, slim, png_bytes);
++}
++
++pub fn skin_delete_custom(id: i64) {
++    horizon_skin_delete_custom(id as f64);
++}
++
++pub fn skin_request_sync() {
++    horizon_skin_request_sync();
++}
++
++/// Pops the next downloaded skin PNG from the browser bridge:
++/// `(key, slim, revision, raw_png_bytes)`.
++pub fn skin_take_downloaded() -> Option<(String, bool, u64, Vec<u8>)> {
++    let val = horizon_skin_take_downloaded();
++    if val.is_null() || val.is_undefined() {
++        return None;
++    }
++    let arr = js_sys::Array::from(&val);
++    let key = arr.get(0).as_string()?;
++    let slim = arr.get(1).as_bool().unwrap_or(false);
++    let rev = arr.get(2).as_f64().unwrap_or(1.0).max(1.0) as u64;
++    let bytes = js_sys::Uint8Array::new(&arr.get(3)).to_vec();
++    Some((key, slim, rev, bytes))
++}
++
++pub fn reconnect_state_json() -> String {
++    horizon_reconnect_state_json()
++}
++
++pub fn reconnect_notify_disconnected(kind: &str, retriable: bool) {
++    horizon_reconnect_notify_disconnected(kind, retriable);
++}
++
++pub fn reconnect_notify_connected() {
++    horizon_reconnect_notify_connected();
++}
++
++pub fn reconnect_set_paused(paused: bool) {
++    horizon_reconnect_set_paused(paused);
++}
++
++pub fn reconnect_request_manual() {
++    horizon_reconnect_request_manual();
++}
++
++pub fn reload_page() {
++    horizon_reload_page();
++}
+diff --git a/crates/horizon-os/src/workers.rs b/crates/horizon-os/src/workers.rs
+index 8d88067..29a44a9 100644
+--- a/crates/horizon-os/src/workers.rs
++++ b/crates/horizon-os/src/workers.rs
+@@ -22,15 +22,42 @@ pub use std::thread::Result;
+ 
+ #[wasm_bindgen(inline_js = r#"
+ let pageModule, pageMemory;
+-function start(ptr, name, stack) {
++// `tries`: how often this thread's script could not be fetched so far.
++function start(ptr, name, stack, tries = 0) {
+     // The page names the script by this build's hashes (main.js), so a cache
+     // can't hand a worker another build's glue.
+     const worker = new Worker(new URL(globalThis.horizonWorkerScript ?? "worker.js", location.href), { type: "module", name });
+     // A thread this worker starts: the page starts it. Its sockets live on
+     // the page too (net.rs).
+-    worker.onmessage = ({ data }) =>
+-        data.socket ? globalThis.horizonSocket(data) : start(data.ptr, data.name, data.stack);
+-    worker.onerror = (e) => console.error(`Horizon: thread ${name} failed: ${e.message ?? e}`);
++    // A thread that panicked says so before it stops (web.rs's `horizon_fatal`):
++    // the page's shell shows it, and no thread is started for that message.
++    const fatal = (text) => {
++        const shell = globalThis.__minefactory;
++        if (shell && typeof shell.onFatal === "function") shell.onFatal(text);
++    };
++    // The script comes from the network when the browser kept no copy, and a thread often
++    // starts just as the server is away (the connection's own, on a reconnection). The
++    // closure behind `ptr` has not run then, and whoever waits for it would wait for good:
++    // it is started again until it loads.
++    const again = (why) => {
++        worker.terminate();
++        const after = Math.min(250 * 2 ** tries, 4000);
++        console.warn(`Horizon: thread ${name} did not load (${why}), again in ${after} ms`);
++        setTimeout(start, after, ptr, name, stack, tries + 1);
++    };
++    worker.onmessage = ({ data }) => {
++        if (data.fatal) fatal(data.fatal);
++        else if (data.unloaded) again(data.unloaded);
++        else if (data.socket) globalThis.horizonSocket(data);
++        else start(data.ptr, data.name, data.stack);
++    };
++    worker.onerror = (e) => {
++        // A script that could not be fetched gives a plain event, before any of it ran;
++        // an error the thread raised gives an `ErrorEvent`.
++        if (!(e instanceof ErrorEvent)) return again("script unavailable");
++        console.error(`Horizon: thread ${name} failed: ${e.message ?? e}`);
++        fatal(`Horizon: thread ${name} failed: ${e.message ?? e}`);
++    };
+     worker.postMessage({ module: pageModule, memory: pageMemory, ptr, name, stack });
+ }
+ export function horizon_spawn_worker(module, memory, ptr, name, stack) {

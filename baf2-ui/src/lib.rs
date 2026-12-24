@@ -1,0 +1,2782 @@
+//! Minefactory — 100% Native Horizon / Minecraft WebGPU UI (`baf2_ui`).
+//!
+//! - **Global Visual Identity**: Authentic Minecraft stone-grey (`#C6C6C6`) beveled frames,
+//!   shadowless `#404040` labels, `#8B8B8B` recessed 3D slots, genuine Horizon nine-slice widgets
+//!   (`widget/button`, `widget/text_field`, `widget/slider`, `widget/checkbox`, `widget/scroller`),
+//!   native furnace flame/progress sprites, native `gui_tooltip`, `blur_behind()`, and real
+//!   `minecraft:ui.button.click` audio feedback.
+//! - **Recessed Industrial Monitors (`#141824`)**: Mekanism/Create/AE2-style dark recessed screens
+//!   embedded cleanly inside `#C6C6C6` frames for luminous telemetry (Reactor 2D slice & thermometer,
+//!   Particle Collider 7×7 radar, Battery, Island Power & Water Network graphs).
+//! - **21 Slot-Bearing Machines**: Classic Vertical `176×196` Minecraft container (`inventory=(8, 112)`)
+//!   with an attached collapsible `150×196` right stone drawer (Recipes accordion, Assembler picker,
+//!   Synthesizer 6×6 grid, Mob Farm filter, Power/Water Details).
+//! - **5 Dedicated Crafting Benches & 14 Specialized Modals**: Pure `ModScreen` without inventory
+//!   clutter; each bench shows strictly its own recipes (no cross-bench tabs).
+//! - **Semi-Transparent Native HUD + 3D World Overlays**: Translucent BossBar/Jade/Scoreboard HUD.
+
+mod admin_debug;
+mod admin_panel;
+mod chat_style;
+mod i18n;
+mod keybinds;
+mod machines;
+mod modals;
+mod patch_notes;
+mod quest_guide;
+mod quest_hud;
+mod world_overlay;
+mod zoom;
+
+use horizon_baf2_proto::{
+    ALL_MACHINE_CONTAINER_SPECS, ALL_MACHINE_MENUS, ALL_SLOT_MACHINE_BLOCKS, AdminLabZone,
+    AdminUiAction, BAF2_MACHINES_MOD_ID, BAF2_MACHINES_VERSION, BAF2_SYNC_CHANNEL,
+    BAF2_UI_MOD_ID, DEBUG_OVERLAY_CELL_BOUNDS, DIM_HUB, DIM_ISLANDS, DIM_WILDS_A, DIM_WILDS_B,
+    DIM_WILDS_TRANSIT, HudSync, ISLAND_VOID_DARKEN_START_Y, ISLAND_VOID_WARP_Y, ModalKind,
+    PatchNoteEntry, UiAction, WILDS_NODE_EMPTY_HINT, WILDS_NO_EDIT_HINT, is_baf2_machine_menu,
+    is_public_ui_block_in_map, is_wilds_harvest_block, machine_menu_for_block,
+    slot_coords_for_menu,
+};
+use mod_api::__private::native::BuiltMod;
+use mod_api::client::hud_layout::PoseOp;
+use mod_api::{
+    AddPackFindersEvent, BlockEntityPart, BlockPart, ClientChatReceivedEvent, ClientHost,
+    ClientLevelUnloadEvent, ClientMiningPredictEvent, ClientPlayerLoggingOutEvent,
+    ClientTickPreEvent, CrosshairTarget,
+    DimensionTransition, DimensionTransitionScreen, DimensionTransitionScreenDrawEvent,
+    DrawContext, Flow, GuiDraw, GuiLayerPostEvent, Hooks, Host, HostSide, IPayloadContext,
+    IPayloadHandler, Identifier, InputKeyEvent, KeyAction, MenuPart, MenuScreenEvent,
+    ModContainer, ModEntry, MouseScrollingEvent, PackFinderError, PackFinders, PackPosition,
+    PackRegistration, PackType, PayloadBytes, PayloadHandleError, PayloadId,
+    RegisterDimensionTransitionScreenEvent, Registrar, RegistrationContext, RenderLevelStage,
+    RenderLevelStageEvent, RightClickBlockEvent, Screen, ScreenCharTypedPreEvent, ScreenEvent,
+    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderBackgroundEvent,
+    ScreenRenderPostEvent, Side, SoundPlay, Text, ToastAddEvent, ToastKind, TriState, Zoom,
+    ZoomEvent,
+};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+pub const BUILT: &[BuiltMod] = &[
+    BuiltMod {
+        id: BAF2_UI_MOD_ID,
+        version: BAF2_MACHINES_VERSION,
+        side: Side::Client,
+    },
+    BuiltMod {
+        id: BAF2_MACHINES_MOD_ID,
+        version: BAF2_MACHINES_VERSION,
+        side: Side::Both,
+    },
+];
+
+// --- NATIVE HORIZON / MINECRAFT STONE-GREY DESIGN SYSTEM + INDUSTRIAL MONITOR ACCENTS ---
+pub const MC_BG: u32 = 0xFFC6C6C6;
+pub const MC_BG_LIGHT: u32 = 0xFFD8D8D8;
+pub const MC_BG_INSET: u32 = 0xFFB4B4B4;
+pub const MC_BEVEL_HI: u32 = 0xFFFFFFFF;
+pub const MC_BEVEL_LO: u32 = 0xFF555555;
+pub const MC_BORDER: u32 = 0xFF000000;
+pub const MC_TEXT_DARK: u32 = 0xFF404040;
+pub const MC_TEXT_SUB: u32 = 0xFF5A5A5A;
+pub const MC_SLOT_BG: u32 = 0xFF8B8B8B;
+pub const MC_SLOT_LO: u32 = 0xFF373737;
+pub const MC_SLOT_HI: u32 = 0xFFFFFFFF;
+pub const MC_SLOT_RED: u32 = 0xFF8A383E;
+pub const MC_SLOT_RED_HOV: u32 = 0xFF9C3E45;
+pub const MC_SLOT_RED_SEL: u32 = 0xFFA6343C;
+pub const MC_MONITOR_BG: u32 = 0xFF141824;
+pub const MC_MONITOR_CARD: u32 = 0xFF1D2436;
+pub const MC_MONITOR_BORDER: u32 = 0xFF333F59;
+pub const MC_SCRIM: u32 = 0x72080A10;
+
+// Official vanilla Horizon GUI sprite keys (verified against horizon-client-render/graphics_style/vanilla.rs)
+pub const SPR_BTN: &str = "gui/sprites/widget/button";
+pub const SPR_BTN_HI: &str = "gui/sprites/widget/button_highlighted";
+pub const SPR_BTN_DIS: &str = "gui/sprites/widget/button_disabled";
+pub const SPR_TEXT_FIELD: &str = "gui/sprites/widget/text_field";
+pub const SPR_TEXT_FIELD_HI: &str = "gui/sprites/widget/text_field_highlighted";
+pub const SPR_CHECKBOX: &str = "gui/sprites/widget/checkbox";
+pub const SPR_CHECKBOX_HI: &str = "gui/sprites/widget/checkbox_highlighted";
+pub const SPR_CHECKBOX_SEL: &str = "gui/sprites/widget/checkbox_selected";
+pub const SPR_CHECKBOX_SEL_HI: &str = "gui/sprites/widget/checkbox_selected_highlighted";
+pub const SPR_SLIDER: &str = "gui/sprites/widget/slider";
+pub const SPR_SLIDER_HI: &str = "gui/sprites/widget/slider_highlighted";
+pub const SPR_SLIDER_HANDLE: &str = "gui/sprites/widget/slider_handle";
+pub const SPR_SLIDER_HANDLE_HI: &str = "gui/sprites/widget/slider_handle_highlighted";
+pub const SPR_SCROLLER: &str = "gui/sprites/widget/scroller";
+pub const SPR_SCROLLER_BG: &str = "gui/sprites/widget/scroller_background";
+pub const SPR_SLOT: &str = "gui/sprites/container/slot";
+pub const SPR_FURNACE_LIT: &str = "gui/sprites/container/furnace/lit_progress";
+pub const SPR_FURNACE_BURN: &str = "gui/sprites/container/furnace/burn_progress";
+
+// Semantic industrial telemetry accents (used inside recessed #141824 monitors & translucent HUD)
+pub const BX_STROKE_DARK: u32 = 0xFF101010;
+pub const BX_BG_OUTER: u32 = 0xFF1D2540;
+pub const BX_BG_HEADER: u32 = 0xFF2E3A66;
+pub const BX_CARD_BG: u32 = 0xFF232B40;
+pub const BX_CARD_BORDER: u32 = 0xFF424F6D;
+pub const BX_INSET_DARK: u32 = 0xFF141824;
+pub const BX_SCRIM: u32 = MC_SCRIM;
+
+pub const BX_AMBER: u32 = 0xFFFFB914;
+pub const BX_LIME: u32 = 0xFFB6FF3B;
+pub const BX_SURPLUS_GREEN: u32 = 0xFF6FE37E;
+pub const BX_DRAIN_ORANGE: u32 = 0xFFFF9F52;
+pub const BX_CELL_U_WARM: u32 = 0xFFDBFE7B;
+pub const BX_CELL_U_MED: u32 = 0xFFB6DE5A;
+pub const BX_CELL_U_COOL: u32 = 0xFF98C248;
+pub const BX_CELL_GRAPHITE: u32 = 0xFF56585D;
+pub const BX_CELL_WATER: u32 = 0xFF3FD0F0;
+pub const BX_CELL_AIR: u32 = 0xFF202638;
+
+pub const BX_CYAN: u32 = 0xFF3FD0F0;
+pub const BX_CRYO: u32 = 0xFFA8F0FF;
+pub const BX_GOLD: u32 = 0xFFF2C94C;
+pub const BX_VIOLET: u32 = 0xFF9C4FE8;
+
+pub const BX_SLIDER_BLUE: u32 = 0xFF467EE6;
+pub const BX_SLIDER_BLUE_HI: u32 = 0xFF689CF2;
+pub const BX_SLIDER_BLUE_LIP: u32 = 0xFF2E5CB3;
+
+pub const BX_SAFE_GREEN: u32 = 0xFF56C96E;
+pub const BX_BTN_GREEN: u32 = 0xFF48B86B;
+pub const BX_BTN_GREEN_HI: u32 = 0xFF6CD18B;
+pub const BX_BTN_GREEN_LIP: u32 = 0xFF2F8C4C;
+
+pub const BX_DANGER_RED: u32 = 0xFFD94C45;
+pub const BX_DANGER_RED_HI: u32 = 0xFFE36E6A;
+pub const BX_DANGER_RED_LIP: u32 = 0xFFAF322C;
+
+pub const BX_HEAT_BLUE: u32 = 0xFF6192DA;
+pub const BX_HEAT_AMBER: u32 = 0xFFD39D43;
+pub const BX_HEAT_ORANGE: u32 = 0xFFCE723F;
+pub const BX_HEAT_RED: u32 = 0xFFCB463B;
+
+pub const BX_TEXT_WHITE: u32 = 0xFFF4F7FC;
+pub const BX_TEXT_MUTED: u32 = 0xFFA6B2C8;
+pub const BX_TEXT_DISABLED: u32 = 0xFFA0A0A0;
+
+// High-contrast dark semantic text accents legible on #C6C6C6 Minecraft stone-grey
+pub const MC_GREEN_DARK: u32 = 0xFF1A6B2A;
+pub const MC_RED_DARK: u32 = 0xFF9E1F1F;
+pub const MC_AMBER_DARK: u32 = 0xFF8A5200;
+pub const MC_BLUE_DARK: u32 = 0xFF194B8C;
+pub const MC_CYAN_DARK: u32 = 0xFF0E5E73;
+
+fn sync_payload_id() -> PayloadId {
+    PayloadId(BAF2_SYNC_CHANNEL.to_owned())
+}
+
+/// Ensures the adjacent native mod manifests (`baf2_ui` + `baf2_machines`) exist beside the executable
+/// (native OS & `wasm32` in-memory VFS).
+pub fn ensure_manifest_beside_exe() {
+    let exe = horizon_os::env::current_exe().unwrap_or_else(|_| PathBuf::from("/horizon-client"));
+    let root = exe.with_file_name("horizon-native-mods");
+
+    let ui_dir = root.join(BAF2_UI_MOD_ID);
+    let _ = horizon_os::fs::create_dir_all(ui_dir.join("src"));
+    let ui_toml = format!(
+        "id = \"{BAF2_UI_MOD_ID}\"\n\
+         name = \"Minefactory Native UI\"\n\
+         version = \"{BAF2_MACHINES_VERSION}\"\n\
+         api = \"0.2\"\n\
+         side = \"client\"\n\
+         capabilities = [\"registries\"]\n\
+         namespaces = [\"baf2_sync\"]\n\n\
+         [native]\n\
+         game = \"26.3\"\n\
+         horizon = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
+         mixins = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n"
+    );
+    let ui_cargo = format!("[package]\nname = \"{BAF2_UI_MOD_ID}\"\nversion = \"{BAF2_MACHINES_VERSION}\"\n");
+    let _ = horizon_os::fs::write(ui_dir.join("horizon-mod.toml"), ui_toml.as_bytes());
+    let _ = horizon_os::fs::write(ui_dir.join("Cargo.toml"), ui_cargo.as_bytes());
+    let _ = horizon_os::fs::write(ui_dir.join("src/lib.rs"), b"// Built into horizon-game.\n");
+
+    // Shared both-side native mod declaring `baf2_machines:machine` BlockEntityType + 21 ModContainers
+    let mach_dir = root.join(BAF2_MACHINES_MOD_ID);
+    let _ = horizon_os::fs::create_dir_all(mach_dir.join("src"));
+    let mach_toml = format!(
+        "id = \"{BAF2_MACHINES_MOD_ID}\"\n\
+         name = \"Minefactory Machine Entities\"\n\
+         version = \"{BAF2_MACHINES_VERSION}\"\n\
+         api = \"0.2\"\n\
+         side = \"both\"\n\
+         capabilities = [\"registries\"]\n\n\
+         [native]\n\
+         game = \"26.3\"\n\
+         horizon = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
+         mixins = \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"\n"
+    );
+    let mach_cargo = format!("[package]\nname = \"{BAF2_MACHINES_MOD_ID}\"\nversion = \"{BAF2_MACHINES_VERSION}\"\n");
+    let _ = horizon_os::fs::write(mach_dir.join("horizon-mod.toml"), mach_toml.as_bytes());
+    let _ = horizon_os::fs::write(mach_dir.join("Cargo.toml"), mach_cargo.as_bytes());
+    let _ = horizon_os::fs::write(mach_dir.join("src/lib.rs"), b"// Built into horizon-game.\n");
+}
+
+pub fn mod_entry() -> ModEntry {
+    ModEntry::new(BAF2_UI_MOD_ID, Box::<Baf2UiMod>::default())
+}
+
+pub fn machines_mod_entry() -> ModEntry {
+    ModEntry::new(BAF2_MACHINES_MOD_ID, Box::<Baf2MachinesMod>::default())
+}
+
+/// Shared `BlockEntityPart` supplying the exact `328x196` vertical native Minecraft container
+/// screen geometry (`176x196` main panel + `150x196` attached side drawer, `inv=(8, 112)`)
+/// for all 21 slot-bearing BAF2 machines.
+struct Baf2MachineScreenPart;
+
+#[mod_api::horizon_part]
+impl BlockPart for Baf2MachineScreenPart {}
+
+#[mod_api::horizon_part]
+impl BlockEntityPart for Baf2MachineScreenPart {
+    fn screen(&self, _: &dyn Host, event: &mut ScreenEvent<'_>) -> Option<Screen> {
+        let menu_id = machine_menu_for_block(event.block)?;
+        let slots = slot_coords_for_menu(menu_id)
+            .iter()
+            .map(|&(sx, sy, _)| Some([sx, sy]))
+            .collect();
+        Some(Screen {
+            width: 328.0,
+            height: 196.0,
+            slots,
+            inventory_x: 8.0,
+            inventory_y: 112.0,
+            own_labels: true,
+            own_background: true,
+            ..Default::default()
+        })
+    }
+}
+
+/// Shared `side = "both"` native mod registering `baf2_machines:machine` `BlockEntityType`
+/// and exact `ModContainer` slots for ALL 21 slot-bearing machines identically on client & server!
+#[derive(Default)]
+struct Baf2MachinesMod;
+
+#[mod_api::__subscriptions]
+impl Hooks for Baf2MachinesMod {
+    fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        let kind = registrar
+            .block_entity_type("machine")
+            .blocks(ALL_SLOT_MACHINE_BLOCKS)
+            .build();
+        let _ = registrar.block_entity_part(&kind, Baf2MachineScreenPart);
+        for spec in ALL_MACHINE_CONTAINER_SPECS {
+            let block_key = registrar.block_key(spec.block_id);
+            let all_slots: Vec<usize> = (0..spec.slots).collect();
+            let mc = ModContainer {
+                slots: spec.slots,
+                faces: std::array::from_fn(|_| all_slots.clone()),
+                inputs: spec.inputs.to_vec(),
+                outputs: spec.outputs.to_vec(),
+                menu: Some(spec.menu_id.to_owned()),
+            };
+            registrar.block_container(&block_key, mc);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BxButtonStyle {
+    Secondary,
+    PrimaryGreen,
+    PrimaryBlue,
+    PrimaryGold,
+    DangerRed,
+    ActiveTab,
+}
+
+#[derive(Clone)]
+pub struct HitButton {
+    pub rect: [f32; 4],
+    pub kind: ButtonAction,
+}
+
+#[derive(Clone)]
+pub enum ButtonAction {
+    Send(UiAction),
+    ToggleAccordion,
+    SelectAccordionRow(usize),
+    SwitchBench(String),
+    SelectBenchRecipe(usize),
+    BenchTimesDelta(i32),
+    BenchTimesMax(u32),
+    ToggleBenchReadyFirst,
+    FocusSearch,
+    ClearSearch,
+    TerminalCategory(u8),
+    TerminalSetStoreMode(bool),
+    TerminalToggleSort,
+    SelectTerminalItem(usize),
+    SelectQuestTier(u32),
+    SelectAchievementTab(u8),
+    /// Switches the open `ModScreen` to the patch notes journal.
+    OpenPatchNotes,
+    /// Opens the role-filtered Staff & Admin Lab panel (`F8`, Staff only).
+    OpenAdminPanel,
+    /// Switches the active section in `ModalKind::AdminPanel` (0..=7).
+    SelectAdminTab(u8),
+    /// Internal interactive action inside `ModalKind::AdminPanel` V2.
+    Admin(admin_panel::AdminAction),
+    ReactorLayerDelta(i32),
+    ReactorTakeApartClick([i32; 3]),
+    BatteryTakeApartClick([i32; 3]),
+    CloseModScreen,
+    CloseContainerScreen,
+}
+
+/// Seamless Map Îles -> The Wilds abyssal free-fall visual illusion phase (`ADR-0012`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SkyfallPhase {
+    #[default]
+    Idle,
+    /// Descending below the Skyblock islands on Map Îles: smooth `blue sky -> pitch black`.
+    IslandsDescent,
+    /// Holding pure pitch-black `#000000` for ~8 ticks after dimension swap so nearby Wilds chunks
+    /// finish meshing on the GPU before the reverse sky reveal starts (zero flash, zero pop-in!).
+    WildsHold { ticks_left: u8, surface_y: f32 },
+    /// Reverse free-fall in The Wilds (`surface+110 -> surface+34`): smooth `pitch black -> blue sky`.
+    WildsReveal { surface_y: f32, elapsed_ticks: u16 },
+}
+
+pub const ABYSS_SKYFALL_SCREEN_ID: &str = "baf2_ui:abyss_skyfall";
+
+/// Solar Pop, the game's own look for base-game blocks, items and HUD: a resource pack that
+/// `baf2-mod/generate_baf2_hmod.py` embeds in `baf2.hmod` (`texture-pack/build.py`, `EMBED`).
+/// A mod may not ship files under `assets/minecraft/`, so the pack lives in the mod's own
+/// namespace and is registered here as a bundled pack.
+pub const SOLAR_POP_PACK: &str = "baf2:assets/baf2/resourcepacks/solar_pop";
+
+/// A warning where it can be read: the browser's console in the web client (std's stderr goes
+/// nowhere there), stderr on native.
+fn warn(message: &str) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+    horizon_os::web::console(2, message);
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))]
+    eprintln!("{message}");
+}
+
+/// Registers Solar Pop as an always-active, hidden client pack: every player gets it with
+/// nothing to install or select, and it cannot be switched off in Resource Packs. It enters
+/// at the bottom of the selection, so a pack the player adds themselves still wins.
+pub fn register_solar_pop<P: PackFinders + ?Sized>(packs: &mut P) -> Result<(), PackFinderError> {
+    if packs.pack_type() != PackType::ClientResources {
+        return Ok(());
+    }
+    let location = Identifier::parse(SOLAR_POP_PACK).map_err(|_| PackFinderError::InvalidPath)?;
+    let title = Text::literal("Solar Pop");
+    let mut pack = PackRegistration::new(location, PackType::ClientResources, title);
+    pack.always_active = true;
+    pack.hidden = true;
+    pack.position = PackPosition::Bottom;
+    packs.add_pack_finders(pack)
+}
+
+pub struct ClientUiState {
+    pub hud: HudSync,
+    pub has_sync: bool,
+    pub active_modal: ModalKind,
+    pub last_modal_seq: u32,
+    pub active_bench_id: String,
+    pub bench_selected: usize,
+    pub bench_times: u32,
+    pub bench_ready_first: bool,
+    pub search_query: String,
+    pub search_focused: bool,
+    pub modal_scroll: f32,
+    pub modal_max_scroll: f32,
+    pub modal_clip_rect: Option<[f32; 4]>,
+    pub accordion_scroll: f32,
+    pub accordion_max_scroll: f32,
+    pub accordion_collapsed: bool,
+    pub accordion_clip_rect: Option<[f32; 4]>,
+    pub selected_accordion_row: usize,
+    pub last_machine_pos: Option<[i32; 3]>,
+    pub terminal_category: u8,
+    pub terminal_store_mode: bool,
+    pub terminal_sort_alpha: bool,
+    pub terminal_selected: usize,
+    pub quest_tier_tab: u32,
+    pub reactor_layer: usize,
+    pub reactor_max_layer: usize,
+    pub take_apart_confirm_ticks: u8,
+    pub battery_take_apart_ticks: u8,
+    pub dragging_reactor_slider: bool,
+    pub reactor_slider_preview_pct: Option<u8>,
+    pub reactor_slider_hold_ticks: u8,
+    pub reactor_slider_rect: Option<[f32; 4]>,
+    pub reactor_slider_track_x: f32,
+    pub reactor_slider_track_w: f32,
+    pub reactor_origin_pos: Option<[i32; 3]>,
+    pub active_buttons: Vec<HitButton>,
+    pub machine_protected_rects: Vec<[f32; 4]>,
+    pub docked_inv_rect: Option<[f32; 4]>,
+    pub swallowed_press: bool,
+    pub flash_rect: Option<([f32; 4], u8)>,
+    pub pending_tooltip: Option<(Vec<Text>, [f32; 2])>,
+    pub pending_actions: Vec<UiAction>,
+    pub close_mod_screen: bool,
+    pub close_container_screen: bool,
+    pub open_mod_screen_now: bool,
+    pub open_mod_guard_ticks: u8,
+    pub last_hover_pos: Option<[i32; 3]>,
+    pub tick_counter: u32,
+    pub last_wilds_transition_seq: u32,
+    pub wilds_banner_ticks: u16,
+    pub deferred_wilds_banner: bool,
+    pub last_achievement_seq: u32,
+    pub achievement_toast_ticks: u16,
+    /// Ticks left of the local anti-grief hint shown when this client suppresses a ghost dig
+    /// or block placement in a protected zone.
+    pub wilds_hint_ticks: u16,
+    /// That local anti-grief hint text (cleared cleanly once `wilds_hint_ticks` expires).
+    pub wilds_hint: String,
+    pub achievement_category_tab: u8,
+    /// The patch notes of the server's build, as last sent (`HudSync::patch_notes`).
+    pub server_patch_notes: Vec<PatchNoteEntry>,
+    /// Word-wrapped patch notes journal, kept until the window's width or the notes change.
+    pub patch_notes_layout: Option<patch_notes::JournalLayout>,
+    pub skyfall_phase: SkyfallPhase,
+    pub skyfall_abyss: f32,
+    pub skyfall_veil: f32,
+    pub last_skyfall_reveal_seq: u32,
+    pub last_synced_dynamic_rd: Option<(bool, u64)>,
+    pub last_synced_auto_step: Option<(bool, u64)>,
+    pub last_synced_quest_guide_3d: Option<(bool, u64)>,
+    pub last_synced_quest_sounds: Option<bool>,
+    /// What changed on the quest HUD lately: a new mission, a new step, a gain, a banner.
+    pub quest_anim: quest_hud::QuestHudAnim,
+    /// Active section index in `ModalKind::AdminPanel` (Staff only, `0..=7`).
+    pub admin_tab: u8,
+    /// Full-frame In-Game Admin Console V2 state (inputs, selection, inline 5s confirm).
+    pub admin: admin_panel::AdminConsoleState,
+    /// Smooth camera zoom state (`key.baf2_ui.zoom`, default `X`).
+    pub zoom: zoom::ZoomState,
+}
+
+impl Default for ClientUiState {
+    fn default() -> Self {
+        Self {
+            hud: HudSync::default(),
+            has_sync: false,
+            active_modal: ModalKind::Islands,
+            last_modal_seq: 0,
+            active_bench_id: "minecraft:crafting_table".into(),
+            bench_selected: 0,
+            bench_times: 1,
+            bench_ready_first: true,
+            search_query: String::new(),
+            search_focused: false,
+            modal_scroll: 0.0,
+            modal_max_scroll: 0.0,
+            modal_clip_rect: None,
+            accordion_scroll: 0.0,
+            accordion_max_scroll: 0.0,
+            accordion_collapsed: false,
+            accordion_clip_rect: None,
+            selected_accordion_row: 0,
+            last_machine_pos: None,
+            terminal_category: 0,
+            terminal_store_mode: false,
+            terminal_sort_alpha: false,
+            terminal_selected: 0,
+            quest_tier_tab: 1,
+            reactor_layer: 0,
+            reactor_max_layer: 0,
+            take_apart_confirm_ticks: 0,
+            battery_take_apart_ticks: 0,
+            dragging_reactor_slider: false,
+            reactor_slider_preview_pct: None,
+            reactor_slider_hold_ticks: 0,
+            reactor_slider_rect: None,
+            reactor_slider_track_x: 0.0,
+            reactor_slider_track_w: 160.0,
+            reactor_origin_pos: None,
+            active_buttons: Vec::new(),
+            machine_protected_rects: Vec::new(),
+            docked_inv_rect: None,
+            swallowed_press: false,
+            flash_rect: None,
+            pending_tooltip: None,
+            pending_actions: Vec::new(),
+            close_mod_screen: false,
+            close_container_screen: false,
+            open_mod_screen_now: false,
+            open_mod_guard_ticks: 0,
+            last_hover_pos: None,
+            tick_counter: 0,
+            last_wilds_transition_seq: 0,
+            wilds_banner_ticks: 0,
+            deferred_wilds_banner: false,
+            last_achievement_seq: 0,
+            achievement_toast_ticks: 0,
+            wilds_hint_ticks: 0,
+            wilds_hint: String::new(),
+            achievement_category_tab: 0,
+            server_patch_notes: Vec::new(),
+            patch_notes_layout: None,
+            skyfall_phase: SkyfallPhase::Idle,
+            skyfall_abyss: 0.0,
+            skyfall_veil: 0.0,
+            last_skyfall_reveal_seq: 0,
+            last_synced_dynamic_rd: None,
+            last_synced_auto_step: None,
+            last_synced_quest_guide_3d: None,
+            last_synced_quest_sounds: None,
+            quest_anim: quest_hud::QuestHudAnim::default(),
+            admin_tab: 0,
+            admin: admin_panel::AdminConsoleState::default(),
+            zoom: zoom::ZoomState::default(),
+        }
+    }
+}
+
+impl ClientUiState {
+    /// Cleanly resets all session/account UI & skyfall state on disconnect/logout (`P1-36`).
+    pub fn reset_session(&mut self) {
+        *self = Self::default();
+        horizon_os::set_skyfall_abyss(0.0);
+        horizon_os::set_mod_text_input_active(false);
+        horizon_os::set_staff_ui_visible(false);
+    }
+}
+
+struct ClientSyncHandler {
+    state: Arc<Mutex<ClientUiState>>,
+}
+
+impl IPayloadHandler for ClientSyncHandler {
+    fn handle(
+        &self,
+        payload: PayloadBytes,
+        _: &mut dyn IPayloadContext,
+    ) -> Result<(), PayloadHandleError> {
+        let mut sync: HudSync = serde_json::from_slice(&payload.0)
+            .map_err(|e| PayloadHandleError::Failed(format!("bad HudSync json: {e}")))?;
+        if let Ok(mut st) = self.state.lock() {
+            // Sent only when the journal opens: an empty list means "not sent", not "no notes".
+            let sent_notes = std::mem::take(&mut sync.patch_notes);
+            if !sent_notes.is_empty() && sent_notes != st.server_patch_notes {
+                st.server_patch_notes = sent_notes;
+                st.patch_notes_layout = None;
+            }
+            let seq_changed = sync.open_modal_seq != st.last_modal_seq && sync.open_modal != ModalKind::None;
+            if seq_changed {
+                st.last_modal_seq = sync.open_modal_seq;
+                st.active_modal = sync.open_modal;
+                if !sync.open_bench_id.is_empty() {
+                    st.active_bench_id = sync.open_bench_id.clone();
+                }
+                if sync.open_modal == ModalKind::Quests {
+                    st.quest_tier_tab = sync.core_tier.clamp(1, 15);
+                }
+                st.modal_scroll = 0.0;
+                st.search_query.clear();
+                st.search_focused = false;
+                horizon_os::set_mod_text_input_active(false);
+                st.bench_selected = 0;
+                st.terminal_selected = 0;
+                st.flash_rect = None;
+                st.open_mod_screen_now = true;
+                st.open_mod_guard_ticks = 4;
+            }
+            if sync.skyfall_reveal_seq != 0 && sync.skyfall_reveal_seq != st.last_skyfall_reveal_seq {
+                st.last_skyfall_reveal_seq = sync.skyfall_reveal_seq;
+                let surf = if sync.skyfall_surface_y > 1.0 {
+                    sync.skyfall_surface_y
+                } else {
+                    68.0
+                };
+                st.skyfall_phase = SkyfallPhase::WildsHold {
+                    ticks_left: 8,
+                    surface_y: surf,
+                };
+                st.skyfall_abyss = 1.0;
+                st.skyfall_veil = 1.0;
+                horizon_os::set_skyfall_abyss(1.0);
+            }
+            if let Some(ref wh) = sync.wilds_hud
+                && wh.in_wilds
+            {
+                if wh.transition_seq != 0 && wh.transition_seq != st.last_wilds_transition_seq {
+                    st.last_wilds_transition_seq = wh.transition_seq;
+                    if matches!(
+                        st.skyfall_phase,
+                        SkyfallPhase::WildsHold { .. } | SkyfallPhase::WildsReveal { .. }
+                    ) && st.skyfall_abyss > 0.25
+                    {
+                        st.deferred_wilds_banner = true;
+                        st.wilds_banner_ticks = 0;
+                    } else {
+                        st.deferred_wilds_banner = false;
+                        st.wilds_banner_ticks = world_overlay::WILDS_BANNER_DURATION_TICKS;
+                    }
+                }
+            } else {
+                st.wilds_banner_ticks = 0;
+                st.deferred_wilds_banner = false;
+                st.last_wilds_transition_seq = 0;
+            }
+            if let Some(ref toast) = sync.achievement_toast
+                && toast.seq != 0
+                && toast.seq != st.last_achievement_seq
+            {
+                st.last_achievement_seq = toast.seq;
+                st.achievement_toast_ticks = world_overlay::ACHIEVEMENT_TOAST_DURATION_TICKS;
+            }
+            st.quest_anim.observe(&sync);
+            horizon_os::set_staff_ui_visible(sync.staff.is_some());
+            st.hud = sync;
+            st.has_sync = true;
+            if st.wilds_hint_ticks > 0 && st.hud.status_toast.is_none() {
+                st.hud.status_toast = Some(st.wilds_hint.to_owned());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How long the Wild's "nothing is broken here" line stays up after a dig that was not started
+/// (2.5 s).
+const WILDS_HINT_TICKS: u16 = 50;
+
+impl ClientUiState {
+    /// Whether the server last said this player stands in the Wild.
+    fn in_wilds(&self) -> bool {
+        self.hud.wilds_hud.as_ref().is_some_and(|wh| wh.in_wilds)
+            || self.hud.current_map == "wilds"
+    }
+
+    /// Shows a short client-side anti-grief toast without overwriting a live server toast.
+    fn show_local_antigrief_hint(&mut self, hint: &str) {
+        if !horizon_os::minefactory_options().antigrief_toasts {
+            return;
+        }
+        if self.hud.status_toast.is_none()
+            || self.hud.status_toast.as_deref() == Some(self.wilds_hint.as_str())
+        {
+            self.hud.status_toast = Some(hint.to_owned());
+        }
+        self.wilds_hint.clear();
+        self.wilds_hint.push_str(hint);
+        self.wilds_hint_ticks = WILDS_HINT_TICKS;
+    }
+}
+
+/// Evaluates whether the client should suppress local ghost block breaking/placing at `pos`
+/// based on the latest authoritative `HudSync::edit_permission` (with clean fallback to
+/// `current_map` when connected to an older server).
+pub(crate) fn client_edit_refusal_at(hud: &HudSync, pos: [i32; 3]) -> Option<&str> {
+    if let Some(ref perm) = hud.edit_permission {
+        return perm.refusal_at(pos);
+    }
+    match hud.current_map.as_str() {
+        "hub" => Some("Hub communautaire protégé (anti-grief)"),
+        "transit" => Some("Zone de transit protégée"),
+        "wilds" => Some(WILDS_NO_EDIT_HINT),
+        _ => None,
+    }
+}
+
+fn client_block_id_at(host: &dyn ClientHost, current_map: &str, pos: [i32; 3]) -> Option<String> {
+    let dims: &[&str] = match current_map {
+        "hub" => &[DIM_HUB],
+        "transit" => &[DIM_WILDS_TRANSIT],
+        "wilds" => &[DIM_WILDS_A, DIM_WILDS_B],
+        "islands" => &[DIM_ISLANDS],
+        _ => &[DIM_ISLANDS, DIM_HUB, DIM_WILDS_A, DIM_WILDS_B, DIM_WILDS_TRANSIT],
+    };
+    dims.iter()
+        .find_map(|dim| host.level(dim))
+        .and_then(|lvl| lvl.block(host, pos))
+        .map(|k| k.id(host))
+}
+
+/// Vertical Native Horizon `BlockEntity` Machine `MenuPart` (`328x196`, `inventory=(8, 112)`).
+struct Baf2HorizontalMenuPart(&'static str);
+
+#[mod_api::horizon_part]
+impl MenuPart for Baf2HorizontalMenuPart {
+    fn menu_screen(&self, _: &dyn ClientHost, event: &mut MenuScreenEvent<'_>) -> Option<Screen> {
+        if event.menu != self.0 {
+            return None;
+        }
+        let slots = slot_coords_for_menu(self.0)
+            .iter()
+            .map(|&(sx, sy, _)| Some([sx, sy]))
+            .collect();
+        Some(Screen {
+            width: 328.0,
+            height: 196.0,
+            slots,
+            inventory_x: 8.0,
+            inventory_y: 112.0,
+            own_labels: true,
+            own_background: true,
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Default)]
+struct Baf2UiMod {
+    state: Arc<Mutex<ClientUiState>>,
+}
+
+fn send_now(host: &mut dyn ClientHost, action: &UiAction) {
+    if let Ok(bytes) = serde_json::to_vec(action) {
+        let _ = host.send_payload_to_server(&sync_payload_id(), PayloadBytes(bytes));
+    }
+}
+
+fn push_reactor_power_pct(actions: &mut Vec<UiAction>, pos: [i32; 3], pct: u8) {
+    actions.retain(|a| !matches!(a, UiAction::ReactorSetPowerPct { .. }));
+    actions.push(UiAction::ReactorSetPowerPct { pos, power_pct: pct });
+}
+
+// =========================================================================
+// SHARED DRAWING PRIMITIVES
+// =========================================================================
+
+pub fn point_in(p: [f32; 2], r: [f32; 4]) -> bool {
+    p[0] >= r[0] && p[0] <= r[0] + r[2] && p[1] >= r[1] && p[1] <= r[1] + r[3]
+}
+
+pub fn fmt_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn truncate_str(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() && max_chars >= 2 {
+        let trimmed: String = out.chars().take(max_chars - 1).collect();
+        format!("{trimmed}…")
+    } else {
+        out
+    }
+}
+
+pub fn scaled_text_width(draw: &dyn DrawContext, text: &str, scale: f32, bold: bool) -> f32 {
+    let base = draw.text_width(text) + if bold { text.chars().count() as f32 } else { 0.0 };
+    base * scale
+}
+
+pub fn draw_scaled_text(
+    draw: &mut dyn DrawContext,
+    text: &str,
+    at: [f32; 2],
+    scale: f32,
+    argb: u32,
+    bold: bool,
+    shadow: bool,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if (scale - 1.0).abs() < 0.01 && !bold {
+        draw.text(text, at, argb, shadow);
+        return;
+    }
+    let mut comp = Text::literal(text);
+    if bold {
+        comp.style.bold = Some(true);
+    }
+    let draws = [
+        GuiDraw::Push(vec![PoseOp::Translate(at[0], at[1]), PoseOp::Scale(scale, scale)]),
+        GuiDraw::Text {
+            text: comp,
+            x: 0,
+            y: 0,
+            color: argb,
+            shadow,
+        },
+        GuiDraw::Pop,
+    ];
+    let _ = draw.gui_paint(&draws);
+}
+
+pub fn draw_item_id(host: &dyn ClientHost, draw: &mut dyn DrawContext, id: &str, at: [f32; 2], size: f32) {
+    let ident = if let Some((ns, path)) = id.split_once(':') {
+        Identifier::from_parts(ns, path).ok()
+    } else {
+        Identifier::from_parts("minecraft", id).ok()
+    };
+    if let Some(ident) = ident
+        && let Some(key) = host.item_key(&ident)
+    {
+        let _ = draw.item(key, at, size);
+    }
+}
+
+pub fn draw_rect_outline(draw: &mut dyn DrawContext, r: [f32; 4], t: f32, col: u32) {
+    draw.fill([r[0], r[1], r[2], t], col);
+    draw.fill([r[0], r[1] + r[3] - t, r[2], t], col);
+    draw.fill([r[0], r[1], t, r[3]], col);
+    draw.fill([r[0] + r[2] - t, r[1], t, r[3]], col);
+}
+
+pub fn draw_dashed_outline(draw: &mut dyn DrawContext, r: [f32; 4], col: u32) {
+    let step: f32 = 6.0;
+    let dash: f32 = 3.5;
+    let mut cx = r[0];
+    while cx < r[0] + r[2] {
+        let w = dash.min(r[0] + r[2] - cx);
+        draw.fill([cx, r[1], w, 1.0], col);
+        draw.fill([cx, r[1] + r[3] - 1.0, w, 1.0], col);
+        cx += step;
+    }
+    let mut cy = r[1];
+    while cy < r[1] + r[3] {
+        let h = dash.min(r[1] + r[3] - cy);
+        draw.fill([r[0], cy, 1.0, h], col);
+        draw.fill([r[0] + r[2] - 1.0, cy, 1.0, h], col);
+        cy += step;
+    }
+}
+
+// =========================================================================
+// NATIVE HORIZON / MINECRAFT #C6C6C6 DRAWING PRIMITIVES
+// =========================================================================
+
+/// Authentic Minecraft beveled stone-grey (`#C6C6C6`) container window with notched 1px `#000000`
+/// outer edge, 2px `#FFFFFF` top/left highlight, 2px `#555555` bottom/right shadow, and optional
+/// shadowless `#404040` title.
+pub fn draw_mc_window(draw: &mut dyn DrawContext, rect: [f32; 4], title: &str) {
+    let [x, y, w, h] = rect;
+    // Outer 1px black Minecraft rounded-corner border
+    draw.fill([x + 2.0, y, w - 4.0, 1.0], MC_BORDER);
+    draw.fill([x + 2.0, y + h - 1.0, w - 4.0, 1.0], MC_BORDER);
+    draw.fill([x, y + 2.0, 1.0, h - 4.0], MC_BORDER);
+    draw.fill([x + w - 1.0, y + 2.0, 1.0, h - 4.0], MC_BORDER);
+    // Corner pixels
+    draw.fill([x + 1.0, y + 1.0, 1.0, 1.0], MC_BORDER);
+    draw.fill([x + w - 2.0, y + 1.0, 1.0, 1.0], MC_BORDER);
+    draw.fill([x + 1.0, y + h - 2.0, 1.0, 1.0], MC_BORDER);
+    draw.fill([x + w - 2.0, y + h - 2.0, 1.0, 1.0], MC_BORDER);
+
+    // Stone-grey body
+    draw.fill([x + 1.0, y + 2.0, w - 2.0, h - 4.0], MC_BG);
+    draw.fill([x + 2.0, y + 1.0, w - 4.0, h - 2.0], MC_BG);
+
+    // 2px crisp white top & left bevel highlight
+    draw.fill([x + 2.0, y + 1.0, w - 4.0, 2.0], MC_BEVEL_HI);
+    draw.fill([x + 1.0, y + 2.0, 2.0, h - 4.0], MC_BEVEL_HI);
+
+    // 2px crisp dark-grey bottom & right bevel shadow
+    draw.fill([x + 2.0, y + h - 3.0, w - 4.0, 2.0], MC_BEVEL_LO);
+    draw.fill([x + w - 3.0, y + 2.0, 2.0, h - 4.0], MC_BEVEL_LO);
+    // Clean neutral stone blend at bottom-left & top-right bevel junctions
+    draw.fill([x + 1.0, y + h - 3.0, 2.0, 1.0], MC_BG);
+    draw.fill([x + w - 3.0, y + 1.0, 1.0, 2.0], MC_BG);
+
+    if !title.is_empty() {
+        draw_scaled_text(draw, title, [x + 8.0, y + 7.0], 0.94, MC_TEXT_DARK, false, false);
+    }
+}
+
+/// Recessed stone groove inside a `#C6C6C6` window (`#B4B4B4` interior, `#555555` top/left, `#FFFFFF` bottom/right).
+pub fn draw_mc_panel_inset(draw: &mut dyn DrawContext, rect: [f32; 4], fill_override: Option<u32>, rail: Option<u32>) {
+    let [x, y, w, h] = rect;
+    draw.fill(rect, fill_override.unwrap_or(MC_BG_INSET));
+    draw.fill([x, y, w, 1.0], MC_BEVEL_LO);
+    draw.fill([x, y, 1.0, h], MC_BEVEL_LO);
+    draw.fill([x, y + h - 1.0, w, 1.0], MC_BEVEL_HI);
+    draw.fill([x + w - 1.0, y, 1.0, h], MC_BEVEL_HI);
+    if let Some(rc) = rail {
+        draw.fill([x + 1.0, y + 1.0, 2.5, (h - 2.0).max(1.0)], rc);
+    }
+}
+
+/// Raised light-stone card inside a `#C6C6C6` window (for interactive list entries & quest rows).
+pub fn draw_mc_stone_card(
+    draw: &mut dyn DrawContext,
+    rect: [f32; 4],
+    bg_override: Option<u32>,
+    border_override: Option<u32>,
+    rail: Option<u32>,
+) {
+    let [x, y, w, h] = rect;
+    draw.fill(rect, bg_override.unwrap_or(MC_BG_LIGHT));
+    if let Some(bc) = border_override {
+        draw_rect_outline(draw, rect, 1.0, bc);
+    } else {
+        draw.fill([x, y, w, 1.0], MC_BEVEL_HI);
+        draw.fill([x, y, 1.0, h], MC_BEVEL_HI);
+        draw.fill([x, y + h - 1.0, w, 1.0], MC_BEVEL_LO);
+        draw.fill([x + w - 1.0, y, 1.0, h], MC_BEVEL_LO);
+    }
+    if let Some(rc) = rail {
+        draw.fill([x + 1.0, y + 1.0, 2.5, (h - 2.0).max(1.0)], rc);
+    }
+}
+
+/// Recessed dark industrial monitor (`#141824` bordered by Minecraft `#373737`/`#FFFFFF` inset bevel)
+/// embedded inside a `#C6C6C6` frame (Mekanism / Create / AE2 style) for luminous telemetry.
+pub fn draw_mc_monitor(draw: &mut dyn DrawContext, rect: [f32; 4], rail: Option<u32>) {
+    let [x, y, w, h] = rect;
+    draw.fill(rect, MC_MONITOR_BG);
+    draw.fill([x, y, w, 1.0], MC_SLOT_LO);
+    draw.fill([x, y, 1.0, h], MC_SLOT_LO);
+    draw.fill([x, y + h - 1.0, w, 1.0], MC_SLOT_HI);
+    draw.fill([x + w - 1.0, y, 1.0, h], MC_SLOT_HI);
+    if let Some(rc) = rail {
+        draw.fill([x + 1.0, y + 1.0, 2.5, (h - 2.0).max(1.0)], rc);
+    }
+}
+
+/// Authentic Minecraft recessed 3D slot (`#8B8B8B` interior, `#373737` top/left, `#FFFFFF` bottom/right).
+/// Uses vanilla `gui/sprites/container/slot` when standard `18×18` untinted, or crisp beveled tint for special states.
+pub fn draw_mc_slot(draw: &mut dyn DrawContext, rect: [f32; 4], bg_override: Option<u32>) {
+    let [x, y, w, h] = rect;
+    if bg_override.is_none()
+        && (w - 18.0).abs() < 0.2
+        && (h - 18.0).abs() < 0.2
+        && draw.sprite(SPR_SLOT, [0.0, 0.0, 18.0, 18.0], rect, None)
+    {
+        return;
+    }
+    draw.fill(rect, bg_override.unwrap_or(MC_SLOT_BG));
+    draw.fill([x, y, w - 1.0, 1.0], MC_SLOT_LO);
+    draw.fill([x, y, 1.0, h - 1.0], MC_SLOT_LO);
+    draw.fill([x + 1.0, y + h - 1.0, w - 1.0, 1.0], MC_SLOT_HI);
+    draw.fill([x + w - 1.0, y + 1.0, 1.0, h - 1.0], MC_SLOT_HI);
+    // Corner blend pixels matching vanilla slot sprite
+    draw.fill([x + w - 1.0, y, 1.0, 1.0], bg_override.unwrap_or(MC_SLOT_BG));
+    draw.fill([x, y + h - 1.0, 1.0, 1.0], bg_override.unwrap_or(MC_SLOT_BG));
+}
+
+/// Subtle horizontal stone groove divider inside `#C6C6C6` windows.
+pub fn draw_mc_divider(draw: &mut dyn DrawContext, x: f32, y: f32, w: f32) {
+    draw.fill([x, y, w, 1.0], MC_BEVEL_LO);
+    draw.fill([x, y + 1.0, w, 1.0], MC_BEVEL_HI);
+}
+
+/// Native Minecraft furnace flame (`gui/sprites/container/furnace/lit_progress`, 14×14px).
+pub fn draw_mc_furnace_flame(draw: &mut dyn DrawContext, at: [f32; 2], ratio: f32) {
+    let [x, y] = at;
+    // Subtle recessed unlit flame silhouette on #C6C6C6 stone
+    draw.fill([x + 5.0, y + 2.0, 4.0, 10.0], 0x44555555);
+    draw.fill([x + 2.0, y + 6.0, 10.0, 6.0], 0x44555555);
+    let r = ratio.clamp(0.0, 1.0);
+    if r > 0.01 {
+        let fh = (r * 13.0).ceil().clamp(1.0, 14.0);
+        let ok = draw.sprite(
+            SPR_FURNACE_LIT,
+            [0.0, 14.0 - fh, 14.0, fh],
+            [x, y + 14.0 - fh, 14.0, fh],
+            None,
+        );
+        if !ok {
+            draw.fill([x + 3.0, y + 14.0 - fh, 8.0, fh], BX_AMBER);
+        }
+    }
+}
+
+/// Native Minecraft furnace progress arrow (`gui/sprites/container/furnace/burn_progress`, 24×16px).
+pub fn draw_mc_furnace_arrow(draw: &mut dyn DrawContext, at: [f32; 2], ratio: f32) {
+    let [x, y] = at;
+    // Recessed empty arrow track on #C6C6C6 stone
+    draw.fill([x + 1.0, y + 5.0, 14.0, 6.0], 0xFF8B8B8B);
+    draw.fill([x + 15.0, y + 2.0, 2.0, 12.0], 0xFF8B8B8B);
+    draw.fill([x + 17.0, y + 4.0, 2.0, 8.0], 0xFF8B8B8B);
+    draw.fill([x + 19.0, y + 6.0, 2.0, 4.0], 0xFF8B8B8B);
+    draw.fill([x + 1.0, y + 5.0, 14.0, 1.0], MC_SLOT_LO);
+    let r = ratio.clamp(0.0, 1.0);
+    if r > 0.01 {
+        let fw = (r * 24.0).ceil().clamp(1.0, 24.0);
+        let ok = draw.sprite(
+            SPR_FURNACE_BURN,
+            [0.0, 0.0, fw, 16.0],
+            [x, y, fw, 16.0],
+            None,
+        );
+        if !ok {
+            draw.fill([x + 1.0, y + 5.0, (fw - 2.0).max(1.0), 6.0], BX_TEXT_WHITE);
+        }
+    }
+}
+
+/// Native Horizon `widget/text_field` input box (`gui_nine_slice`) with focus highlight, caret & clear button.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mc_text_field(
+    draw: &mut dyn DrawContext,
+    buttons: &mut Vec<HitButton>,
+    mouse: [f32; 2],
+    rect: [f32; 4],
+    query: &str,
+    placeholder: &str,
+    focused: bool,
+    tick: u32,
+) {
+    let sprite = if focused || point_in(mouse, rect) {
+        SPR_TEXT_FIELD_HI
+    } else {
+        SPR_TEXT_FIELD
+    };
+    draw.fill(rect, MC_BORDER);
+    draw.gui_nine_slice(sprite, rect, 0xFFFFFFFF);
+    let disp = if query.is_empty() {
+        placeholder.to_owned()
+    } else if focused && (tick / 10).is_multiple_of(2) {
+        format!("{query}|")
+    } else {
+        query.to_owned()
+    };
+    let max_ch = ((rect[2] - 24.0) / 4.6).max(10.0) as usize;
+    draw_scaled_text(
+        draw,
+        &truncate_str(&disp, max_ch),
+        [rect[0] + 5.0, rect[1] + (rect[3] - 6.5) * 0.5],
+        0.78,
+        if query.is_empty() { 0xFF9E9E9E } else { BX_TEXT_WHITE },
+        false,
+        true,
+    );
+    buttons.push(HitButton {
+        rect,
+        kind: ButtonAction::FocusSearch,
+    });
+    if !query.is_empty() {
+        draw_bx_button(
+            draw,
+            buttons,
+            mouse,
+            [rect[0] + rect[2] - 14.0, rect[1] + 1.0, 13.0, rect[3] - 2.0],
+            "×",
+            BxButtonStyle::Secondary,
+            false,
+            Some(ButtonAction::ClearSearch),
+        );
+    }
+}
+
+/// Native Horizon `widget/checkbox` (`13×13` vanilla sprite) + shadowless `#404040` label (or custom color).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mc_checkbox(
+    draw: &mut dyn DrawContext,
+    buttons: &mut Vec<HitButton>,
+    mouse: [f32; 2],
+    hit_rect: [f32; 4],
+    box_at: [f32; 2],
+    checked: bool,
+    label: &str,
+    label_col: u32,
+    action: ButtonAction,
+) {
+    let hov = point_in(mouse, hit_rect);
+    let spr = match (checked, hov) {
+        (true, true) => SPR_CHECKBOX_SEL_HI,
+        (true, false) => SPR_CHECKBOX_SEL,
+        (false, true) => SPR_CHECKBOX_HI,
+        (false, false) => SPR_CHECKBOX,
+    };
+    let box_r = [box_at[0], box_at[1], 13.0, 13.0];
+    if !draw.sprite(spr, [0.0, 0.0, 20.0, 20.0], box_r, None) {
+        draw_mc_slot(draw, box_r, Some(MC_MONITOR_BG));
+        if checked {
+            draw_scaled_text(draw, "✓", [box_at[0] + 3.0, box_at[1] + 2.5], 0.85, BX_TEXT_WHITE, true, false);
+        }
+    }
+    if !label.is_empty() {
+        draw_scaled_text(
+            draw,
+            label,
+            [box_at[0] + 16.0, box_at[1] + 3.0],
+            0.80,
+            label_col,
+            false,
+            false,
+        );
+    }
+    buttons.push(HitButton {
+        rect: hit_rect,
+        kind: action,
+    });
+}
+
+/// Native Horizon `widget/slider` + `widget/slider_handle` (`gui_nine_slice`).
+pub fn draw_mc_slider(
+    draw: &mut dyn DrawContext,
+    rect: [f32; 4],
+    ratio: f32,
+    hovered: bool,
+    center_label: Option<&str>,
+) {
+    let r = ratio.clamp(0.0, 1.0);
+    let track_spr = if hovered { SPR_SLIDER_HI } else { SPR_SLIDER };
+    let handle_spr = if hovered { SPR_SLIDER_HANDLE_HI } else { SPR_SLIDER_HANDLE };
+    draw.gui_nine_slice(track_spr, rect, 0xFFFFFFFF);
+    // Subtle translucent blue fill inside track showing active percentage
+    if r > 0.01 {
+        draw.fill(
+            [rect[0] + 1.5, rect[1] + 1.5, (rect[2] - 3.0) * r, (rect[3] - 3.0).max(1.0)],
+            0x66467EE6,
+        );
+    }
+    let handle_w = 8.0;
+    let hx = rect[0] + (rect[2] - handle_w) * r;
+    draw.gui_nine_slice(handle_spr, [hx, rect[1], handle_w, rect[3]], 0xFFFFFFFF);
+    if let Some(lbl) = center_label {
+        let tw = scaled_text_width(draw, lbl, 0.78, false);
+        draw_scaled_text(
+            draw,
+            lbl,
+            [rect[0] + (rect[2] - tw) * 0.5, rect[1] + (rect[3] - 6.5) * 0.5],
+            0.78,
+            if hovered { 0xFFFFFFA0 } else { BX_TEXT_WHITE },
+            false,
+            true,
+        );
+    }
+}
+
+pub fn draw_bx_window(draw: &mut dyn DrawContext, rect: [f32; 4], title: &str, _hdr_h: f32) {
+    draw_mc_window(draw, rect, title);
+}
+
+pub fn draw_bx_card(draw: &mut dyn DrawContext, rect: [f32; 4], border: u32, rail: Option<u32>) {
+    draw.fill(rect, MC_MONITOR_CARD);
+    draw_rect_outline(draw, rect, 1.0, border);
+    if let Some(rc) = rail {
+        draw.fill([rect[0] + 1.0, rect[1] + 1.0, 2.5, rect[3] - 2.0], rc);
+    }
+}
+
+pub fn draw_bx_bar(draw: &mut dyn DrawContext, rect: [f32; 4], ratio: f32, fill_col: u32) {
+    let [x, y, w, h] = rect;
+    draw.fill(rect, MC_MONITOR_BG);
+    let r = ratio.clamp(0.0, 1.0);
+    if r > 0.0 {
+        draw.fill([x + 1.0, y + 1.0, (w - 2.0) * r, (h - 2.0).max(1.0)], fill_col);
+    }
+    draw.fill([x, y, w, 1.0], MC_SLOT_LO);
+    draw.fill([x, y, 1.0, h], MC_SLOT_LO);
+    draw.fill([x, y + h - 1.0, w, 1.0], 0xAAFFFFFF);
+    draw.fill([x + w - 1.0, y, 1.0, h], 0xAAFFFFFF);
+}
+
+/// Native Horizon vertical scrollbar using `widget/scroller_background` & `widget/scroller`.
+pub fn draw_scrollbar(draw: &mut dyn DrawContext, track: [f32; 4], scroll: f32, max_scroll: f32) {
+    if max_scroll <= 1.0 {
+        return;
+    }
+    let w = track[2].max(5.0);
+    let tr = [track[0], track[1], w, track[3]];
+    draw.gui_nine_slice(SPR_SCROLLER_BG, tr, 0xFFFFFFFF);
+    let ratio = (tr[3] / (tr[3] + max_scroll)).clamp(0.18, 0.85);
+    let thumb_h = (tr[3] * ratio).max(14.0);
+    let pos_frac = (scroll / max_scroll).clamp(0.0, 1.0);
+    let ty = tr[1] + (tr[3] - thumb_h) * pos_frac;
+    draw.gui_nine_slice(SPR_SCROLLER, [tr[0], ty, w, thumb_h], 0xFFFFFFFF);
+}
+
+/// Authentic Horizon/Minecraft `widget/button` nine-slice with subtle semantic tinting
+/// and vanilla white / hover-yellow / disabled-grey shadowed text.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_bx_button(
+    draw: &mut dyn DrawContext,
+    buttons: &mut Vec<HitButton>,
+    mouse: [f32; 2],
+    rect: [f32; 4],
+    label: &str,
+    style: BxButtonStyle,
+    disabled: bool,
+    action: Option<ButtonAction>,
+) {
+    let hov = !disabled && point_in(mouse, rect);
+    let sprite = if disabled {
+        SPR_BTN_DIS
+    } else if hov || style == BxButtonStyle::ActiveTab {
+        SPR_BTN_HI
+    } else {
+        SPR_BTN
+    };
+    let (tint, txt_col) = if disabled {
+        (0xFFFFFFFF, 0xFFA0A0A0)
+    } else {
+        let base_txt = if hov { 0xFFFFFFA0 } else { 0xFFFFFFFF };
+        match style {
+            BxButtonStyle::PrimaryGreen => (0xFFBDF5C8, base_txt),
+            BxButtonStyle::PrimaryBlue => (0xFFBAD8FF, base_txt),
+            BxButtonStyle::PrimaryGold => (0xFFFFE599, if hov { 0xFFFFFFCC } else { 0xFFFFFFFF }),
+            BxButtonStyle::DangerRed => (0xFFFFB2AE, base_txt),
+            BxButtonStyle::ActiveTab => (0xFFCCE2FF, 0xFFFFFFA0),
+            BxButtonStyle::Secondary => (0xFFFFFFFF, base_txt),
+        }
+    };
+    draw.gui_nine_slice(sprite, rect, tint);
+    let scale = if rect[3] < 13.0 {
+        0.68
+    } else if rect[3] < 16.5 {
+        0.74
+    } else {
+        0.80
+    };
+    let tw = scaled_text_width(draw, label, scale, false);
+    draw_scaled_text(
+        draw,
+        label,
+        [
+            rect[0] + (rect[2] - tw) * 0.5,
+            rect[1] + (rect[3] - 8.0 * scale) * 0.5 - 0.3,
+        ],
+        scale,
+        txt_col,
+        false,
+        true,
+    );
+    if !disabled && let Some(act) = action {
+        buttons.push(HitButton { rect, kind: act });
+    }
+}
+
+/// Subtle small native stone `[×]` close button in the top-right corner of every window.
+pub fn draw_bx_close_btn(
+    draw: &mut dyn DrawContext,
+    buttons: &mut Vec<HitButton>,
+    mouse: [f32; 2],
+    rect: [f32; 4],
+    action: ButtonAction,
+) {
+    let hov = point_in(mouse, rect);
+    draw.gui_nine_slice(if hov { SPR_BTN_HI } else { SPR_BTN }, rect, 0xFFFFFFFF);
+    let scale = if rect[3] <= 13.5 { 0.72 } else { 0.78 };
+    let tw = scaled_text_width(draw, "×", scale, false);
+    draw_scaled_text(
+        draw,
+        "×",
+        [
+            rect[0] + (rect[2] - tw) * 0.5,
+            rect[1] + (rect[3] - 8.0 * scale) * 0.5 - 0.3,
+        ],
+        scale,
+        if hov { 0xFFFFB0A8 } else { 0xFFE8E8E8 },
+        false,
+        true,
+    );
+    buttons.push(HitButton { rect, kind: action });
+}
+
+fn draw_screen_toast(draw: &mut dyn DrawContext, hud: &HudSync, sw: f32, sh: f32) {
+    if let Some(ref msg) = hud.status_toast {
+        let clipped = truncate_str(msg, 60);
+        let tw = (draw.text_width(&clipped) * 0.82 + 18.0).min(sw - 12.0);
+        let tx = ((sw - tw) * 0.5).floor();
+        let ty = (sh - 19.0).max(4.0);
+        draw.fill([tx, ty, tw, 15.0], 0xCC121218);
+        draw_rect_outline(draw, [tx, ty, tw, 15.0], 1.0, 0xAA6A6A78);
+        draw.fill([tx + 1.0, ty + 1.0, 2.5, 13.0], BX_SAFE_GREEN);
+        draw_scaled_text(draw, &clipped, [tx + 7.0, ty + 4.0], 0.82, BX_TEXT_WHITE, false, true);
+    }
+}
+
+// =========================================================================
+// HORIZON MOD HOOKS
+// =========================================================================
+
+#[mod_api::__subscriptions]
+impl Hooks for Baf2UiMod {
+    fn register(&self, registrar: &mut dyn Registrar, _: &RegistrationContext) {
+        for &menu_id in ALL_MACHINE_MENUS {
+            registrar.menu_part(menu_id, Baf2HorizontalMenuPart(menu_id));
+        }
+        keybinds::register_all_keybinds(registrar);
+        let client_handler = Arc::new(ClientSyncHandler {
+            state: self.state.clone(),
+        });
+        registrar
+            .payload_handlers()
+            .registrar("2")
+            .optional()
+            .play_bidirectional(sync_payload_id(), client_handler.clone(), Some(client_handler));
+    }
+
+    fn add_pack_finders(&self, _: HostSide<'_>, event: &mut AddPackFindersEvent<'_>) {
+        // Discovery runs at startup and on every pack reload. A package built without the
+        // embedded pack keeps the default look rather than stopping the client.
+        if let Err(error) = register_solar_pop(&mut *event.packs) {
+            warn(&format!("baf2-ui: Solar Pop not registered ({SOLAR_POP_PACK}): {error}"));
+        }
+    }
+
+    fn register_dimension_transition_screen(
+        &self,
+        _: &RegistrationContext,
+        event: &mut RegisterDimensionTransitionScreenEvent<'_>,
+    ) {
+        // Seamless Map Îles -> The Wilds abyssal fall: pure pitch-black transition screen
+        // with ZERO loading bar, ZERO menu text, ZERO panorama flash (`ADR-0012`).
+        event.screens.push(DimensionTransitionScreen {
+            screen: ABYSS_SKYFALL_SCREEN_ID.into(),
+            transition: DimensionTransition::Conditional {
+                to: DIM_WILDS_A.into(),
+                from: DIM_ISLANDS.into(),
+            },
+        });
+        event.screens.push(DimensionTransitionScreen {
+            screen: ABYSS_SKYFALL_SCREEN_ID.into(),
+            transition: DimensionTransition::Conditional {
+                to: DIM_WILDS_B.into(),
+                from: DIM_ISLANDS.into(),
+            },
+        });
+    }
+
+    fn dimension_transition_screen_draw(
+        &self,
+        _: &dyn ClientHost,
+        event: &mut DimensionTransitionScreenDrawEvent<'_>,
+    ) {
+        if event.screen != ABYSS_SKYFALL_SCREEN_ID {
+            return;
+        }
+        let [sw, sh] = event.draw.size();
+        event.draw.fill([0.0, 0.0, sw, sh], 0xFF00_0000);
+        horizon_os::set_skyfall_abyss(1.0);
+        if let Ok(mut st) = self.state.lock() {
+            let surf = if st.hud.skyfall_surface_y > 1.0 {
+                st.hud.skyfall_surface_y
+            } else {
+                68.0
+            };
+            st.skyfall_abyss = 1.0;
+            st.skyfall_veil = 1.0;
+            st.skyfall_phase = SkyfallPhase::WildsHold {
+                ticks_left: 8,
+                surface_y: surf,
+            };
+        }
+    }
+
+    fn client_chat_received(&self, host: &mut dyn ClientHost, event: &mut ClientChatReceivedEvent<'_>) -> Flow {
+        chat_style::restyle(&*host, event);
+        Flow::Continue
+    }
+
+    fn toast_add(&self, _: &dyn ClientHost, event: &mut ToastAddEvent<'_>) -> Flow {
+        match event.kind {
+            // Suppress all vanilla advancements and noisy vanilla tutorial hints ("Social Interactions: Press P").
+            // Modded Minefactory achievements render through our native toast + global chat broadcast.
+            ToastKind::Advancement | ToastKind::Tutorial => Flow::Cancel,
+            ToastKind::System => {
+                let raw = format!("{:?}", event.title.content).to_ascii_lowercase();
+                if raw.contains("unsecureserver")
+                    || raw.contains("can't be verified")
+                    || raw.contains("ne peuvent pas")
+                {
+                    Flow::Cancel
+                } else {
+                    Flow::Continue
+                }
+            }
+            _ => Flow::Continue,
+        }
+    }
+
+    /// Suppresses ghost block-breaking prediction in every anti-grief protected zone (Hub,
+    /// Transit, visited read-only islands, quarantined islands, `/staff` mode, outside own
+    /// island cell bounds, and non-resource blocks in The Wilds).
+    fn client_mining_predict(&self, host: &dyn ClientHost, event: &mut ClientMiningPredictEvent) -> Flow {
+        let mut st = self.state.lock().unwrap();
+        if !st.has_sync {
+            return Flow::Continue;
+        }
+        if st.in_wilds() {
+            let block = client_block_id_at(host, "wilds", event.prediction.pos);
+            // A block this client cannot read is left to the server.
+            if block.is_none_or(|id| is_wilds_harvest_block(&id)) {
+                return Flow::Continue;
+            }
+            // The server names the block this player looks at, with the harvests it still holds for
+            // them (`progress`). When it names one that gives something where this client sees another
+            // block, the player emptied it for this cycle; if the server still counts harvests there,
+            // this client shows an old block, and the dig goes through so the server puts it right.
+            let node = st
+                .hud
+                .waila
+                .as_ref()
+                .filter(|w| w.pos == event.prediction.pos && is_wilds_harvest_block(&w.block_id));
+            if node.is_some_and(|w| w.progress > 0) {
+                return Flow::Continue;
+            }
+            let hint = if node.is_some() { WILDS_NODE_EMPTY_HINT } else { WILDS_NO_EDIT_HINT };
+            st.show_local_antigrief_hint(hint);
+            return Flow::Cancel;
+        }
+        if let Some(reason) = client_edit_refusal_at(&st.hud, event.prediction.pos).map(str::to_owned) {
+            st.show_local_antigrief_hint(&reason);
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn right_click_block(&self, host: HostSide, event: &mut RightClickBlockEvent<'_>) -> Flow {
+        let HostSide::Client(host) = host else {
+            return Flow::Continue;
+        };
+        let pos = event.click.pos;
+        let face = event.click.hit.face;
+        let placed_pos = [pos[0] + face[0], pos[1] + face[1], pos[2] + face[2]];
+
+        let (has_sync, current_map, in_wilds, refusal) = {
+            let st = self.state.lock().unwrap();
+            let refusal = client_edit_refusal_at(&st.hud, pos)
+                .or_else(|| client_edit_refusal_at(&st.hud, placed_pos))
+                .map(str::to_owned);
+            (st.has_sync, st.hud.current_map.clone(), st.in_wilds(), refusal)
+        };
+
+        let clicked_block = client_block_id_at(&*host, &current_map, pos);
+
+        if has_sync {
+            let is_public_ui = clicked_block
+                .as_deref()
+                .is_some_and(|bid| is_public_ui_block_in_map(&current_map, bid));
+            if is_public_ui {
+                // Public Hub/Wilds UI blocks (Core, Terminals, Crafting Table, Drop Pad, chests, tablets):
+                // never predict placing/consuming the held item while opening the UI!
+                *event.use_item = TriState::False;
+            } else if let Some(reason) = refusal {
+                // Protected anti-grief zone (Hub, Transit, Wilds, visited island, quarantine,
+                // `/staff` mode, or cell border): suppress client ghost placement, hotbar
+                // `consume_held` flicker, and ghost block toggles while still letting air-usable
+                // items (food, bows, Arc Caster, Pocket Terminal) fall through cleanly.
+                *event.use_item = TriState::False;
+                if !in_wilds {
+                    *event.use_block = TriState::False;
+                }
+                let held_id = event
+                    .click
+                    .stack
+                    .map(|s| s.item().id(&*host))
+                    .unwrap_or_default();
+                let holding_block = !held_id.is_empty() && host.block_state_id(&held_id).is_some();
+                if holding_block {
+                    self.state.lock().unwrap().show_local_antigrief_hint(&reason);
+                }
+            }
+        }
+
+        if clicked_block.as_deref() == Some("baf2:fluid_pipe") {
+            let crouching = host
+                .local_player()
+                .and_then(|p| p.is_secondary_use_active(&*host))
+                .unwrap_or(false);
+            if !crouching {
+                // Prevent client-side ghost pipe placement when right-clicking an existing Fluid Pipe;
+                // only owned pipes placed on ground/machines or via Crouch+Right-Click are placed.
+                *event.use_item = TriState::False;
+            }
+        }
+        Flow::Continue
+    }
+
+    fn zoom(&self, host: &dyn ClientHost, _event: &mut ZoomEvent) -> Option<Zoom> {
+        let key_down = host.is_down(BAF2_UI_MOD_ID, zoom::ZOOM_KEY_ID);
+        let playing = host.playing();
+        self.state.lock().unwrap().zoom.evaluate(playing, key_down)
+    }
+
+    fn mouse_scrolling(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut MouseScrollingEvent,
+    ) -> Flow {
+        let key_down = host.is_down(BAF2_UI_MOD_ID, zoom::ZOOM_KEY_ID);
+        let playing = host.playing();
+        if self
+            .state
+            .lock()
+            .unwrap()
+            .zoom
+            .handle_scroll(playing, key_down, event.scroll[1])
+        {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
+        if event.action != KeyAction::Press {
+            return;
+        }
+        let in_mod = host.mod_screen() == Some(BAF2_UI_MOD_ID);
+        if !host.playing() && !in_mod {
+            return;
+        }
+        // Don't hijack shortcuts while user is typing into a live Search or Admin Console text box!
+        if in_mod {
+            let st = self.state.lock().unwrap();
+            if st.search_focused
+                || (st.active_modal == ModalKind::AdminPanel && st.admin.is_typing())
+            {
+                return;
+            }
+        }
+        let is_staff = self.state.lock().unwrap().hud.staff.is_some();
+        let Some(action_id) = keybinds::match_keybind(event.key, event.modifiers, is_staff) else {
+            return;
+        };
+        match action_id {
+            keybinds::KEY_ISLANDS => {
+                let same = in_mod && self.state.lock().unwrap().active_modal == ModalKind::Islands;
+                if same {
+                    host.mod_screen_close(BAF2_UI_MOD_ID);
+                    send_now(host, &UiAction::CloseMenu);
+                } else {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.active_modal = ModalKind::Islands;
+                        st.search_focused = false;
+                        st.modal_scroll = 0.0;
+                        st.flash_rect = None;
+                    }
+                    if !in_mod {
+                        host.mod_screen_open(BAF2_UI_MOD_ID);
+                    }
+                    send_now(host, &UiAction::RequestSync);
+                }
+            }
+            keybinds::KEY_QUESTS => {
+                let same = in_mod && self.state.lock().unwrap().active_modal == ModalKind::Quests;
+                if same {
+                    host.mod_screen_close(BAF2_UI_MOD_ID);
+                    send_now(host, &UiAction::CloseMenu);
+                } else {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.active_modal = ModalKind::Quests;
+                        st.quest_tier_tab = st.hud.core_tier.clamp(1, 15);
+                        st.search_focused = false;
+                        st.modal_scroll = 0.0;
+                        st.flash_rect = None;
+                    }
+                    if !in_mod {
+                        host.mod_screen_open(BAF2_UI_MOD_ID);
+                    }
+                    send_now(host, &UiAction::RequestSync);
+                }
+            }
+            keybinds::KEY_DIRECT_CRAFT if host.playing() => {
+                send_now(host, &UiAction::OpenDirectCraft);
+            }
+            keybinds::KEY_ACHIEVEMENTS => {
+                let same =
+                    in_mod && self.state.lock().unwrap().active_modal == ModalKind::Achievements;
+                if same {
+                    host.mod_screen_close(BAF2_UI_MOD_ID);
+                    send_now(host, &UiAction::CloseMenu);
+                } else {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.active_modal = ModalKind::Achievements;
+                        st.search_focused = false;
+                        st.modal_scroll = 0.0;
+                        st.flash_rect = None;
+                    }
+                    if !in_mod {
+                        host.mod_screen_open(BAF2_UI_MOD_ID);
+                    }
+                    send_now(host, &UiAction::RequestSync);
+                }
+            }
+            keybinds::KEY_ADMIN_PANEL if is_staff => {
+                let same =
+                    in_mod && self.state.lock().unwrap().active_modal == ModalKind::AdminPanel;
+                if same {
+                    host.mod_screen_close(BAF2_UI_MOD_ID);
+                    send_now(host, &UiAction::CloseMenu);
+                } else {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.active_modal = ModalKind::AdminPanel;
+                        st.search_focused = false;
+                        st.admin.unfocus();
+                        st.modal_scroll = 0.0;
+                        st.flash_rect = None;
+                    }
+                    if !in_mod {
+                        host.mod_screen_open(BAF2_UI_MOD_ID);
+                    }
+                    send_now(host, &UiAction::RequestSync);
+                }
+            }
+            keybinds::KEY_STAFF_MODE if is_staff && host.playing() => {
+                send_now(host, &UiAction::Admin(AdminUiAction::ToggleStaffMode));
+            }
+            keybinds::KEY_STAFF_FLY if is_staff && host.playing() => {
+                send_now(host, &UiAction::Admin(AdminUiAction::ToggleFly));
+            }
+            keybinds::KEY_STAFF_VANISH if is_staff && host.playing() => {
+                send_now(host, &UiAction::Admin(AdminUiAction::ToggleVanish));
+            }
+            keybinds::KEY_STAFF_LAB if is_staff && host.playing() => {
+                let zone = match horizon_os::minefactory_options().staff_default_lab_zone {
+                    1 => AdminLabZone::Sandbox,
+                    2 => AdminLabZone::BugClone,
+                    3 => AdminLabZone::CombatWilds,
+                    4 => AdminLabZone::QaShowroom,
+                    _ => AdminLabZone::Hub,
+                };
+                send_now(host, &UiAction::Admin(AdminUiAction::EnterAdminLab(zone)));
+            }
+            keybinds::KEY_STAFF_DEBUG_3D if is_staff && host.playing() => {
+                send_now(
+                    host,
+                    &UiAction::Admin(AdminUiAction::ToggleDebugMask(
+                        DEBUG_OVERLAY_CELL_BOUNDS,
+                    )),
+                );
+            }
+            keybinds::KEY_PATCH_NOTES => {
+                let same =
+                    in_mod && self.state.lock().unwrap().active_modal == ModalKind::PatchNotes;
+                if same {
+                    host.mod_screen_close(BAF2_UI_MOD_ID);
+                    send_now(host, &UiAction::CloseMenu);
+                } else {
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        st.active_modal = ModalKind::PatchNotes;
+                        st.search_focused = false;
+                        st.modal_scroll = 0.0;
+                        st.flash_rect = None;
+                    }
+                    if !in_mod {
+                        host.mod_screen_open(BAF2_UI_MOD_ID);
+                    }
+                    send_now(host, &UiAction::RequestPatchNotes);
+                }
+            }
+            keybinds::KEY_INTERACT_BLOCK if host.playing() => {
+                if let Some(CrosshairTarget::Block { pos, .. }) = host.crosshair_target() {
+                    send_now(host, &UiAction::InteractBlock { pos: [pos.x, pos.y, pos.z] });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn client_player_logging_out(
+        &self,
+        _host: &mut dyn ClientHost,
+        _event: &mut ClientPlayerLoggingOutEvent,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            st.reset_session();
+        }
+    }
+
+    fn client_level_unload(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut ClientLevelUnloadEvent<'_>,
+    ) {
+        if let Ok(mut st) = self.state.lock() {
+            // Clear transient modal/hover/slider state when switching worlds; preserve `WildsHold`
+            // ONLY during an active Map Îles -> Wilds abyssal plunge (`P1-36`).
+            let keep_hold = event.dimension == DIM_ISLANDS
+                && matches!(st.skyfall_phase, SkyfallPhase::WildsHold { .. });
+            st.last_hover_pos = None;
+            st.dragging_reactor_slider = false;
+            st.reactor_slider_rect = None;
+            st.search_focused = false;
+            st.admin.unfocus();
+            st.zoom.reset();
+            horizon_os::set_mod_text_input_active(false);
+            if !keep_hold {
+                st.skyfall_phase = SkyfallPhase::Idle;
+                st.skyfall_abyss = 0.0;
+                st.skyfall_veil = 0.0;
+                horizon_os::set_skyfall_abyss(0.0);
+            }
+        }
+    }
+
+    fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
+        let is_playing = host.playing();
+        let (want_close_mod, want_close_cont, want_open_mod, need_sync, actions, hover_upd) = {
+            let mut st = self.state.lock().unwrap();
+            st.tick_counter = st.tick_counter.wrapping_add(1);
+            st.quest_anim.tick();
+            st.wilds_banner_ticks = st.wilds_banner_ticks.saturating_sub(1);
+            st.achievement_toast_ticks = st.achievement_toast_ticks.saturating_sub(1);
+            st.admin.tick();
+            if st.wilds_hint_ticks > 0 {
+                st.wilds_hint_ticks -= 1;
+                if st.wilds_hint_ticks == 0
+                    && st.hud.status_toast.as_deref() == Some(st.wilds_hint.as_str())
+                {
+                    st.hud.status_toast = None;
+                }
+            }
+            // Advance abyssal sky-fall hold & reveal timers cleanly (`ADR-0012`)
+            if !is_playing && !matches!(st.skyfall_phase, SkyfallPhase::WildsHold { .. }) {
+                if !st.has_sync {
+                    st.skyfall_phase = SkyfallPhase::Idle;
+                    st.skyfall_abyss = 0.0;
+                    st.skyfall_veil = 0.0;
+                    horizon_os::set_skyfall_abyss(0.0);
+                }
+            } else {
+                match st.skyfall_phase {
+                    SkyfallPhase::WildsHold {
+                        mut ticks_left,
+                        surface_y,
+                    } => {
+                        st.skyfall_abyss = 1.0;
+                        st.skyfall_veil = 1.0;
+                        horizon_os::set_skyfall_abyss(1.0);
+                        // Always count down (even briefly while loading) so `WildsHold` can never stick black (`P1-36`)!
+                        ticks_left = ticks_left.saturating_sub(1);
+                        if ticks_left == 0 {
+                            st.skyfall_phase = SkyfallPhase::WildsReveal {
+                                surface_y,
+                                elapsed_ticks: 0,
+                            };
+                        } else {
+                            st.skyfall_phase = SkyfallPhase::WildsHold {
+                                ticks_left,
+                                surface_y,
+                            };
+                        }
+                    }
+                    SkyfallPhase::WildsReveal {
+                        surface_y,
+                        elapsed_ticks,
+                    } => {
+                        let next_t = elapsed_ticks.saturating_add(1);
+                        // P1-36: Hard cap at 70 ticks (3.5s) so hovering/jetpacking above `surface_y + 30`
+                        // can NEVER leave the screen permanently darkened!
+                        if (st.hud.current_map != "wilds" && next_t > 12) || next_t >= 70 {
+                            st.skyfall_phase = SkyfallPhase::Idle;
+                            st.skyfall_abyss = 0.0;
+                            st.skyfall_veil = 0.0;
+                            horizon_os::set_skyfall_abyss(0.0);
+                            if st.deferred_wilds_banner {
+                                st.deferred_wilds_banner = false;
+                                st.wilds_banner_ticks =
+                                    world_overlay::WILDS_BANNER_DURATION_TICKS;
+                            }
+                        } else {
+                            st.skyfall_phase = SkyfallPhase::WildsReveal {
+                                surface_y,
+                                elapsed_ticks: next_t,
+                            };
+                            if st.deferred_wilds_banner && st.skyfall_abyss < 0.25 {
+                                st.deferred_wilds_banner = false;
+                                st.wilds_banner_ticks =
+                                    world_overlay::WILDS_BANNER_DURATION_TICKS;
+                            }
+                            if st.skyfall_abyss <= 0.01 && next_t >= 26 {
+                                st.skyfall_phase = SkyfallPhase::Idle;
+                                st.skyfall_abyss = 0.0;
+                                st.skyfall_veil = 0.0;
+                                horizon_os::set_skyfall_abyss(0.0);
+                                if st.deferred_wilds_banner {
+                                    st.deferred_wilds_banner = false;
+                                    st.wilds_banner_ticks =
+                                        world_overlay::WILDS_BANNER_DURATION_TICKS;
+                                }
+                            }
+                        }
+                    }
+                    SkyfallPhase::IslandsDescent => {
+                        if st.hud.current_map != "islands" {
+                            if st.hud.current_map == "wilds" {
+                                let surf = if st.hud.skyfall_surface_y > 1.0 {
+                                    st.hud.skyfall_surface_y
+                                } else {
+                                    68.0
+                                };
+                                st.skyfall_phase = SkyfallPhase::WildsHold {
+                                    ticks_left: 6,
+                                    surface_y: surf,
+                                };
+                                st.skyfall_abyss = 1.0;
+                                st.skyfall_veil = 1.0;
+                                horizon_os::set_skyfall_abyss(1.0);
+                            } else {
+                                st.skyfall_phase = SkyfallPhase::Idle;
+                                st.skyfall_abyss = 0.0;
+                                st.skyfall_veil = 0.0;
+                                horizon_os::set_skyfall_abyss(0.0);
+                            }
+                        }
+                    }
+                    SkyfallPhase::Idle => {}
+                }
+            }
+            if let Some((r, rem)) = st.flash_rect {
+                st.flash_rect = (rem > 1).then_some((r, rem - 1));
+            }
+            st.take_apart_confirm_ticks = st.take_apart_confirm_ticks.saturating_sub(1);
+            st.battery_take_apart_ticks = st.battery_take_apart_ticks.saturating_sub(1);
+            if !st.dragging_reactor_slider && st.reactor_slider_hold_ticks > 0 {
+                st.reactor_slider_hold_ticks -= 1;
+                if st.reactor_slider_hold_ticks == 0 {
+                    st.reactor_slider_preview_pct = None;
+                }
+            }
+            let mod_open = host.mod_screen() == Some(BAF2_UI_MOD_ID);
+            if !mod_open {
+                st.dragging_reactor_slider = false;
+                st.reactor_slider_rect = None;
+                st.search_focused = false;
+                st.admin.unfocus();
+            }
+            // Clear hitboxes/protected rects ONLY when playing (no screen open), NEVER at 20 Hz
+            // while a native machine container or survival inventory screen is open (`P1` dead-click fix)!
+            if is_playing {
+                st.active_buttons.clear();
+                st.machine_protected_rects.clear();
+                st.docked_inv_rect = None;
+                st.swallowed_press = false;
+                st.pending_tooltip = None;
+            }
+            let admin_typing =
+                mod_open && st.active_modal == ModalKind::AdminPanel && st.admin.is_typing();
+            horizon_os::set_mod_text_input_active((mod_open && st.search_focused) || admin_typing);
+            if !st.has_sync || !is_playing {
+                st.last_synced_dynamic_rd = None;
+                st.last_synced_auto_step = None;
+                st.last_synced_quest_guide_3d = None;
+                st.last_synced_quest_sounds = None;
+            } else {
+                let drd = horizon_os::dynamic_render_distance_pref();
+                if st.last_synced_dynamic_rd != Some(drd) {
+                    let should_push = st.last_synced_dynamic_rd.is_some() || drd.1 > 0 || !drd.0;
+                    st.last_synced_dynamic_rd = Some(drd);
+                    if should_push {
+                        st.pending_actions
+                            .push(UiAction::SetDynamicRenderDistance { enabled: drd.0 });
+                    }
+                }
+                let step = horizon_os::auto_step_pref();
+                if st.last_synced_auto_step != Some(step) {
+                    let should_push = st.last_synced_auto_step.is_some() || step.1 > 0 || !step.0;
+                    st.last_synced_auto_step = Some(step);
+                    if should_push {
+                        st.pending_actions
+                            .push(UiAction::SetAutoStep { enabled: step.0 });
+                    }
+                }
+                let qg = horizon_os::quest_guide_3d_pref();
+                if st.last_synced_quest_guide_3d != Some(qg) {
+                    let should_push =
+                        st.last_synced_quest_guide_3d.is_some() || qg.1 > 0 || !qg.0;
+                    st.last_synced_quest_guide_3d = Some(qg);
+                    if should_push {
+                        st.pending_actions
+                            .push(UiAction::SetQuestGuide { enabled: qg.0 });
+                    }
+                }
+                let qs = horizon_os::minefactory_options().quest_sounds;
+                if st.last_synced_quest_sounds != Some(qs) {
+                    let should_push = st.last_synced_quest_sounds.is_some() || !qs;
+                    st.last_synced_quest_sounds = Some(qs);
+                    if should_push {
+                        st.pending_actions
+                            .push(UiAction::SetQuestSounds { enabled: qs });
+                    }
+                }
+            }
+            let cm = std::mem::take(&mut st.close_mod_screen);
+            let cc = std::mem::take(&mut st.close_container_screen);
+            if cm {
+                st.open_mod_guard_ticks = 0;
+            }
+            let om = std::mem::take(&mut st.open_mod_screen_now)
+                || (st.open_mod_guard_ticks > 0 && is_playing && !cm);
+            st.open_mod_guard_ticks = st.open_mod_guard_ticks.saturating_sub(1);
+            let ns = !st.has_sync && st.tick_counter % 20 == 1;
+            let acts = std::mem::take(&mut st.pending_actions);
+            let hu = if is_playing {
+                let cur = match host.crosshair_target() {
+                    Some(CrosshairTarget::Block { pos, .. }) => Some([pos.x, pos.y, pos.z]),
+                    _ => None,
+                };
+                if cur != st.last_hover_pos {
+                    st.last_hover_pos = cur;
+                    Some(cur)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (cm, cc, om, ns, acts, hu)
+        };
+
+        for act in actions {
+            send_now(host, &act);
+        }
+        if want_close_mod {
+            host.mod_screen_close(BAF2_UI_MOD_ID);
+            send_now(host, &UiAction::CloseMenu);
+        }
+        if want_close_cont {
+            host.close_screen();
+            send_now(host, &UiAction::CloseMenu);
+        }
+        if want_open_mod && host.mod_screen() != Some(BAF2_UI_MOD_ID) {
+            host.close_screen();
+            host.mod_screen_open(BAF2_UI_MOD_ID);
+        }
+        if let Some(pos_opt) = hover_upd {
+            send_now(host, &UiAction::HoverPos { pos: pos_opt });
+        }
+        if need_sync && is_playing {
+            send_now(host, &UiAction::RequestSync);
+        }
+    }
+
+    fn gui_layer_post(&self, host: &dyn ClientHost, event: &mut GuiLayerPostEvent<'_>) {
+        if event.layer != "minecraft:hotbar" || !host.playing() {
+            return;
+        }
+        let st = self.state.lock().unwrap();
+        if !st.has_sync {
+            return;
+        }
+        world_overlay::render_hud_overlays(
+            host,
+            &mut *event.draw,
+            &st.hud,
+            &st.quest_anim,
+            st.wilds_banner_ticks,
+            st.achievement_toast_ticks,
+            st.skyfall_abyss,
+            st.skyfall_veil,
+            st.tick_counter,
+        );
+        // Subtle zoom readout ONLY when the player tuned zoom magnification via scroll wheel.
+        if let Some(badge) = st.zoom.hud_badge() {
+            let [sw, sh] = event.draw.size();
+            let scale = 0.80f32;
+            let tw = event.draw.text_width(&badge) * scale;
+            let bw = (tw + 12.0).ceil();
+            let bh = 13.0;
+            let bx = ((sw - bw) * 0.5).floor();
+            let by = (sh * 0.5 + 16.0).floor();
+            event.draw.fill([bx, by, bw, bh], 0x9910_1624);
+            draw_scaled_text(&mut *event.draw, &badge, [bx + 6.0, by + 3.0], scale, 0xFFE8_F0FF, true, true);
+        }
+    }
+
+    fn render_level_stage(&self, host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
+        let (overlay, staff_debug_mask, current_map) = {
+            let mut st = self.state.lock().unwrap();
+            if !st.has_sync {
+                return;
+            }
+            if event.stage == RenderLevelStage::AfterTranslucentBlocks {
+                let cam_y = event.view.camera[1];
+                update_skyfall_visuals_frame(&mut st, cam_y);
+            }
+            let mask = st.hud.staff.as_ref().map(|s| s.debug_overlay_mask).unwrap_or(0);
+            (st.hud.world_overlay.clone(), mask, st.hud.current_map.clone())
+        };
+        let cam_look = if overlay.quest_waypoint.is_some() {
+            host.camera().map(|camera| (camera.yaw, camera.pitch))
+        } else {
+            None
+        };
+        world_overlay::render_world_overlay(event, &overlay, cam_look);
+        admin_debug::render_staff_debug_3d(event, staff_debug_mask, &current_map);
+    }
+
+    fn screen_render_background(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenRenderBackgroundEvent<'_>,
+    ) {
+        // 1. Native Stone-Grey `#C6C6C6` Quick-Action Dock beside `[Tab]` Survival Inventory.
+        //    Drawn in `screen_render_background` so vanilla hovered item tooltips render ON TOP!
+        if event.screen.id == "inventory" && event.screen.menu.is_none() {
+            let mut st = self.state.lock().unwrap();
+            if !st.has_sync {
+                return;
+            }
+            let [sw, _sh] = event.draw.size();
+            let [ix, iy, iw, _ih] = event.screen.rect;
+            let pw = 98.0;
+            let ph = 88.0;
+            let px = (ix + iw + 4.0).min((sw - pw - 2.0).max(2.0)).floor();
+            let py = iy.floor();
+            let mouse = event.screen.mouse;
+            let fr = i18n::client_is_french(host);
+            let mut buttons = Vec::new();
+            draw_mc_window(&mut *event.draw, [px, py, pw, ph], i18n::tr(fr, "Usine", "Factory"));
+            draw_mc_divider(&mut *event.draw, px + 6.0, py + 18.0, pw - 12.0);
+            let craft_lbl = format!(
+                "{} [{}]",
+                i18n::tr(fr, "Fabrication", "Hand Craft"),
+                keybinds::key_badge(keybinds::KEY_DIRECT_CRAFT)
+            );
+            let quest_lbl = format!(
+                "{} [{}]",
+                i18n::tr(fr, "Quêtes", "Quests"),
+                keybinds::key_badge(keybinds::KEY_QUESTS)
+            );
+            draw_bx_button(&mut *event.draw, &mut buttons, mouse, [px + 6.0, py + 23.0, pw - 12.0, 18.0], &craft_lbl, BxButtonStyle::PrimaryGreen, false, Some(ButtonAction::Send(UiAction::OpenDirectCraft)));
+            draw_bx_button(&mut *event.draw, &mut buttons, mouse, [px + 6.0, py + 44.0, pw - 12.0, 18.0], i18n::tr(fr, "Courant d'île", "Island power"), BxButtonStyle::PrimaryGold, false, Some(ButtonAction::Send(UiAction::OpenIslandPower)));
+            draw_bx_button(&mut *event.draw, &mut buttons, mouse, [px + 6.0, py + 65.0, pw - 12.0, 18.0], &quest_lbl, BxButtonStyle::PrimaryBlue, false, Some(ButtonAction::Send(UiAction::OpenQuests)));
+            st.docked_inv_rect = Some([px, py, pw, ph]);
+            st.active_buttons = buttons;
+            return;
+        }
+
+        // 2. All 21 Slot-Bearing Machines (`176x196` vertical native stone + collapsible drawer)
+        let Some(menu_id) = event.screen.menu else {
+            return;
+        };
+        if !is_baf2_machine_menu(menu_id) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.active_buttons.clear();
+        st.machine_protected_rects.clear();
+        st.pending_tooltip = None;
+        let mouse = event.screen.mouse;
+        let rect = event.screen.rect;
+        let mut buttons = Vec::new();
+
+        let tip = machines::render_horizontal_machine(
+            host,
+            &mut *event.draw,
+            &mut st,
+            &mut buttons,
+            mouse,
+            rect,
+            menu_id,
+        );
+        if let Some(lines) = tip {
+            st.pending_tooltip = Some((lines, mouse));
+        }
+        st.active_buttons = buttons;
+    }
+
+    fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
+        let [sw, sh] = event.draw.size();
+
+        // 1. Top-layer toast + tooltip on our 7 native Machine containers
+        if let Some(menu_id) = event.screen.menu
+            && is_baf2_machine_menu(menu_id)
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some((frect, _)) = st.flash_rect {
+                event.draw.fill(frect, 0x38FFFFFF);
+            }
+            draw_screen_toast(&mut *event.draw, &st.hud, sw, sh);
+            if let Some((lines, at)) = st.pending_tooltip.take() {
+                let _ = event.draw.gui_tooltip(&lines, at);
+            }
+            return;
+        }
+
+        // 2. All 15 Pure Horizon `ModScreen` Modals!
+        if event.screen.id != "mod" || host.mod_screen() != Some(BAF2_UI_MOD_ID) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.active_buttons.clear();
+        st.docked_inv_rect = None;
+        let mouse = event.screen.mouse;
+        let mut buttons = Vec::new();
+        let (_rect, tip) = modals::render_mod_screen(host, &mut *event.draw, &mut st, &mut buttons, mouse, sw, sh);
+        if let Some((frect, _)) = st.flash_rect {
+            event.draw.fill(frect, 0x38FFFFFF);
+        }
+        draw_screen_toast(&mut *event.draw, &st.hud, sw, sh);
+        if let Some(lines) = tip {
+            let _ = event.draw.gui_tooltip(&lines, mouse);
+        }
+        st.active_buttons = buttons;
+    }
+
+    fn screen_mouse_button_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        let is_mod = host.mod_screen() == Some(BAF2_UI_MOD_ID);
+        let is_machine = event.screen.menu.is_some_and(is_baf2_machine_menu);
+        let is_inv = event.screen.id == "inventory" && event.screen.menu.is_none();
+        if !is_mod && !is_machine && !is_inv {
+            return Flow::Continue;
+        }
+        let mouse = event.screen.mouse;
+
+        // Reactor Power Slider drag start inside pure ModScreen Reactor!
+        if is_mod && event.button == 0 {
+            let mut st = self.state.lock().unwrap();
+            if st.active_modal == ModalKind::Reactor
+                && let Some(srect) = st.reactor_slider_rect
+                && point_in(mouse, srect)
+            {
+                let _ = host.play_local_sound(&SoundPlay::ui("minecraft:ui.button.click"), 0);
+                st.dragging_reactor_slider = true;
+                st.swallowed_press = true;
+                let pct = (((mouse[0] - st.reactor_slider_track_x) / st.reactor_slider_track_w.max(1.0))
+                    .clamp(0.0, 1.0)
+                    * 100.0)
+                    .round() as u8;
+                st.reactor_slider_preview_pct = Some(pct);
+                if let Some(pos) = st.reactor_origin_pos {
+                    push_reactor_power_pct(&mut st.pending_actions, pos, pct);
+                }
+                return Flow::Cancel;
+            }
+        }
+
+        let (hit, inside_protected) = {
+            let st = self.state.lock().unwrap();
+            let h = if event.button == 0 {
+                st.active_buttons
+                    .iter()
+                    .rev()
+                    .find(|b| point_in(mouse, b.rect))
+                    .map(|b| (b.rect, b.kind.clone()))
+            } else {
+                None
+            };
+            let prot = is_mod
+                || (is_inv && st.docked_inv_rect.is_some_and(|r| point_in(mouse, r)))
+                || (is_machine && st.machine_protected_rects.iter().any(|&r| point_in(mouse, r)));
+            (h, prot)
+        };
+
+        let Some((btn_rect, action)) = hit else {
+            if inside_protected {
+                let mut st = self.state.lock().unwrap();
+                st.swallowed_press = true;
+                st.search_focused = false;
+                st.admin.unfocus();
+                horizon_os::set_mod_text_input_active(false);
+                st.take_apart_confirm_ticks = 0;
+                st.battery_take_apart_ticks = 0;
+                return Flow::Cancel;
+            }
+            return Flow::Continue;
+        };
+
+        let mut st = self.state.lock().unwrap();
+        // Authentic Minecraft UI click sound on every button, tab, checkbox & tile click!
+        if !matches!(
+            action,
+            ButtonAction::FocusSearch
+                | ButtonAction::Admin(admin_panel::AdminAction::FocusInput(_))
+        ) {
+            let _ = host.play_local_sound(&SoundPlay::ui("minecraft:ui.button.click"), 0);
+        }
+        st.swallowed_press = true;
+        let opens_other_screen = matches!(
+            action,
+            ButtonAction::Send(
+                UiAction::OpenDirectCraft
+                    | UiAction::OpenIslandPower
+                    | UiAction::OpenQuests
+                    | UiAction::OpenWaterDetails { .. }
+            )
+        );
+        st.flash_rect = if opens_other_screen { None } else { Some((btn_rect, 4)) };
+        if !matches!(action, ButtonAction::ReactorTakeApartClick(_)) {
+            st.take_apart_confirm_ticks = 0;
+        }
+        if !matches!(action, ButtonAction::BatteryTakeApartClick(_)) {
+            st.battery_take_apart_ticks = 0;
+        }
+        if !matches!(
+            action,
+            ButtonAction::FocusSearch
+                | ButtonAction::Admin(admin_panel::AdminAction::FocusInput(_))
+        ) {
+            st.search_focused = false;
+            st.admin.unfocus();
+            horizon_os::set_mod_text_input_active(false);
+        }
+
+        match action {
+            ButtonAction::Send(ui_act) => {
+                let close_after = matches!(
+                    ui_act,
+                    UiAction::SwitchIsland { .. }
+                        | UiAction::CreateIsland
+                        | UiAction::TeleportWilds { .. }
+                        | UiAction::TeleportHome
+                        | UiAction::TeleportHub
+                );
+                st.pending_actions.push(ui_act);
+                if close_after {
+                    st.close_mod_screen = true;
+                }
+            }
+            ButtonAction::ToggleAccordion => {
+                st.accordion_collapsed = !st.accordion_collapsed;
+            }
+            ButtonAction::SelectAccordionRow(row_idx) => {
+                st.selected_accordion_row = row_idx;
+            }
+            ButtonAction::SwitchBench(bid) => {
+                st.active_bench_id = bid;
+                st.bench_selected = 0;
+                st.bench_times = 1;
+                st.modal_scroll = 0.0;
+            }
+            ButtonAction::SelectBenchRecipe(idx) => {
+                st.bench_selected = idx;
+                st.bench_times = 1;
+            }
+            ButtonAction::BenchTimesDelta(delta) => {
+                if delta < 0 {
+                    st.bench_times = st.bench_times.saturating_sub(delta.unsigned_abs()).max(1);
+                } else {
+                    st.bench_times = st.bench_times.saturating_add(delta as u32).clamp(1, 64);
+                }
+            }
+            ButtonAction::BenchTimesMax(max_n) => {
+                st.bench_times = max_n.clamp(1, 64);
+            }
+            ButtonAction::ToggleBenchReadyFirst => {
+                st.bench_ready_first = !st.bench_ready_first;
+                st.bench_selected = 0;
+                st.bench_times = 1;
+                st.modal_scroll = 0.0;
+            }
+            ButtonAction::FocusSearch => {
+                st.search_focused = true;
+                horizon_os::set_mod_text_input_active(true);
+            }
+            ButtonAction::ClearSearch => {
+                st.search_query.clear();
+                st.modal_scroll = 0.0;
+                st.bench_selected = 0;
+            }
+            ButtonAction::TerminalCategory(c) => {
+                st.terminal_category = c;
+                st.modal_scroll = 0.0;
+                st.terminal_selected = 0;
+            }
+            ButtonAction::TerminalSetStoreMode(store) => {
+                st.terminal_store_mode = store;
+                st.modal_scroll = 0.0;
+                st.terminal_selected = 0;
+            }
+            ButtonAction::TerminalToggleSort => {
+                st.terminal_sort_alpha = !st.terminal_sort_alpha;
+            }
+            ButtonAction::SelectTerminalItem(idx) => {
+                st.terminal_selected = idx;
+            }
+            ButtonAction::SelectQuestTier(t) => {
+                st.quest_tier_tab = t.clamp(1, 15);
+                st.modal_scroll = 0.0;
+            }
+            ButtonAction::SelectAchievementTab(tab) => {
+                st.achievement_category_tab = tab.min(5);
+                st.modal_scroll = 0.0;
+            }
+            ButtonAction::OpenPatchNotes => {
+                st.active_modal = ModalKind::PatchNotes;
+                st.modal_scroll = 0.0;
+                st.flash_rect = None;
+                st.pending_actions.push(UiAction::RequestPatchNotes);
+            }
+            ButtonAction::OpenAdminPanel => {
+                if st.hud.staff.is_some() {
+                    st.active_modal = ModalKind::AdminPanel;
+                    st.modal_scroll = 0.0;
+                    st.flash_rect = None;
+                    st.pending_actions.push(UiAction::RequestSync);
+                }
+            }
+            ButtonAction::SelectAdminTab(tab) => {
+                st.admin_tab = tab.min(7);
+                st.admin.confirm_pending = None;
+                st.admin.unfocus();
+                st.modal_scroll = 0.0;
+            }
+            ButtonAction::Admin(admin_act) => {
+                let mut tab = st.admin_tab;
+                let mut scroll = st.modal_scroll;
+                let mut extra = Vec::new();
+                st.admin.handle_action(admin_act, &mut tab, &mut scroll, &mut extra);
+                st.admin_tab = tab;
+                st.modal_scroll = scroll;
+                st.pending_actions.extend(extra);
+                horizon_os::set_mod_text_input_active(st.admin.is_typing());
+            }
+            ButtonAction::ReactorLayerDelta(d) => {
+                if d < 0 {
+                    st.reactor_layer = st.reactor_layer.saturating_sub(1);
+                } else {
+                    st.reactor_layer = st.reactor_layer.saturating_add(1).min(st.reactor_max_layer);
+                }
+            }
+            ButtonAction::ReactorTakeApartClick(pos) => {
+                if st.take_apart_confirm_ticks > 0 {
+                    st.take_apart_confirm_ticks = 0;
+                    st.pending_actions.push(UiAction::ReactorTakeApart { pos });
+                    st.close_mod_screen = true;
+                } else {
+                    st.take_apart_confirm_ticks = 80;
+                }
+            }
+            ButtonAction::BatteryTakeApartClick(pos) => {
+                if st.battery_take_apart_ticks > 0 {
+                    st.battery_take_apart_ticks = 0;
+                    st.pending_actions.push(UiAction::BatteryTakeApart { pos });
+                    st.close_mod_screen = true;
+                } else {
+                    st.battery_take_apart_ticks = 80;
+                }
+            }
+            ButtonAction::CloseModScreen => {
+                st.close_mod_screen = true;
+            }
+            ButtonAction::CloseContainerScreen => {
+                st.close_container_screen = true;
+            }
+        }
+        Flow::Cancel
+    }
+
+    fn screen_mouse_dragged_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseDraggedPreEvent<'_>,
+    ) -> Flow {
+        let is_mod = host.mod_screen() == Some(BAF2_UI_MOD_ID);
+        let is_machine = event.screen.menu.is_some_and(is_baf2_machine_menu);
+        if !is_mod && !is_machine {
+            return Flow::Continue;
+        }
+        let mouse = event.screen.mouse;
+        let mut st = self.state.lock().unwrap();
+        if is_mod && st.dragging_reactor_slider {
+            let pct = (((mouse[0] - st.reactor_slider_track_x) / st.reactor_slider_track_w.max(1.0))
+                .clamp(0.0, 1.0)
+                * 100.0)
+                .round() as u8;
+            if st.reactor_slider_preview_pct != Some(pct) {
+                st.reactor_slider_preview_pct = Some(pct);
+                if let Some(pos) = st.reactor_origin_pos {
+                    push_reactor_power_pct(&mut st.pending_actions, pos, pct);
+                }
+            }
+            return Flow::Cancel;
+        }
+        if st.swallowed_press || is_mod {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn screen_mouse_button_released_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
+    ) -> Flow {
+        let is_mod = host.mod_screen() == Some(BAF2_UI_MOD_ID);
+        let is_machine = event.screen.menu.is_some_and(is_baf2_machine_menu);
+        if !is_mod && !is_machine {
+            return Flow::Continue;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.dragging_reactor_slider {
+            st.dragging_reactor_slider = false;
+            st.reactor_slider_hold_ticks = 6;
+            st.swallowed_press = false;
+            if let (Some(pos), Some(pct)) = (st.reactor_origin_pos, st.reactor_slider_preview_pct) {
+                push_reactor_power_pct(&mut st.pending_actions, pos, pct);
+            }
+            return Flow::Cancel;
+        }
+        if st.swallowed_press {
+            st.swallowed_press = false;
+            return Flow::Cancel;
+        }
+        if is_mod {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn screen_mouse_scrolled_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseScrolledPreEvent<'_>,
+    ) -> Flow {
+        let dy = event.scroll[1];
+        if dy.abs() < 0.01 {
+            return Flow::Continue;
+        }
+        let is_mod = host.mod_screen() == Some(BAF2_UI_MOD_ID);
+        let is_machine = event.screen.menu.is_some_and(is_baf2_machine_menu);
+        if !is_mod && !is_machine {
+            return Flow::Continue;
+        }
+        let mouse = event.screen.mouse;
+        let mut st = self.state.lock().unwrap();
+
+        if is_machine {
+            if st.accordion_clip_rect.is_some_and(|r| point_in(mouse, r)) {
+                st.accordion_scroll = (st.accordion_scroll - (dy as f32) * 18.0).clamp(0.0, st.accordion_max_scroll);
+                return Flow::Cancel;
+            }
+            return Flow::Continue;
+        }
+
+        if is_mod {
+            if st.active_modal == ModalKind::Reactor {
+                if st.reactor_slider_rect.is_some_and(|r| point_in(mouse, r)) {
+                    let cur = st
+                        .reactor_slider_preview_pct
+                        .or_else(|| st.hud.open_reactor.as_ref().map(|r| r.power_pct))
+                        .unwrap_or(100);
+                    let next = if dy > 0.0 { cur.saturating_add(5).min(100) } else { cur.saturating_sub(5) };
+                    st.reactor_slider_preview_pct = Some(next);
+                    st.reactor_slider_hold_ticks = 6;
+                    if let Some(pos) = st.reactor_origin_pos {
+                        push_reactor_power_pct(&mut st.pending_actions, pos, next);
+                    }
+                    return Flow::Cancel;
+                }
+                if dy > 0.0 {
+                    st.reactor_layer = st.reactor_layer.saturating_add(1).min(st.reactor_max_layer);
+                } else {
+                    st.reactor_layer = st.reactor_layer.saturating_sub(1);
+                }
+                return Flow::Cancel;
+            }
+            st.modal_scroll = (st.modal_scroll - (dy as f32) * 22.0).clamp(0.0, st.modal_max_scroll);
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    fn screen_char_typed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenCharTypedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(BAF2_UI_MOD_ID) {
+            return Flow::Continue;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.active_modal == ModalKind::AdminPanel {
+            let mut scroll = st.modal_scroll;
+            if st.admin.handle_char(event.c, &mut scroll) {
+                st.modal_scroll = scroll;
+                return Flow::Cancel;
+            }
+        }
+        if st.search_focused
+            && matches!(st.active_modal, ModalKind::Bench | ModalKind::WirelessTerminal)
+        {
+            let c = event.c;
+            if !c.is_control() && st.search_query.len() < 28 {
+                st.search_query.push(c);
+                st.modal_scroll = 0.0;
+                st.bench_selected = 0;
+                st.terminal_selected = 0;
+                return Flow::Cancel;
+            }
+        }
+        Flow::Continue
+    }
+
+    fn screen_key_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenKeyPressedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(BAF2_UI_MOD_ID) {
+            return Flow::Continue;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.active_modal == ModalKind::AdminPanel {
+            let mut scroll = st.modal_scroll;
+            let mut extra = Vec::new();
+            if st.admin.handle_key(event.key, &mut scroll, &mut extra) {
+                st.modal_scroll = scroll;
+                st.pending_actions.extend(extra);
+                horizon_os::set_mod_text_input_active(st.admin.is_typing());
+                return Flow::Cancel;
+            }
+        }
+        match event.key {
+            "key.keyboard.escape" => {
+                if st.search_focused {
+                    st.search_focused = false;
+                    horizon_os::set_mod_text_input_active(false);
+                    if !st.search_query.is_empty() {
+                        st.search_query.clear();
+                        st.modal_scroll = 0.0;
+                    }
+                } else if !st.search_query.is_empty() {
+                    st.search_query.clear();
+                    st.modal_scroll = 0.0;
+                } else {
+                    st.close_mod_screen = true;
+                }
+                Flow::Cancel
+            }
+            "key.keyboard.enter" | "key.keyboard.keypad.enter" if st.search_focused => {
+                st.search_focused = false;
+                horizon_os::set_mod_text_input_active(false);
+                Flow::Cancel
+            }
+            "key.keyboard.tab" => {
+                st.search_focused = false;
+                horizon_os::set_mod_text_input_active(false);
+                st.close_mod_screen = true;
+                Flow::Cancel
+            }
+            "key.keyboard.backspace"
+                if st.search_focused
+                    && matches!(st.active_modal, ModalKind::Bench | ModalKind::WirelessTerminal) =>
+            {
+                st.search_query.pop();
+                st.modal_scroll = 0.0;
+                st.bench_selected = 0;
+                st.terminal_selected = 0;
+                Flow::Cancel
+            }
+            "key.keyboard.up" if st.active_modal == ModalKind::Reactor => {
+                st.reactor_layer = st.reactor_layer.saturating_add(1).min(st.reactor_max_layer);
+                Flow::Cancel
+            }
+            "key.keyboard.down" if st.active_modal == ModalKind::Reactor => {
+                st.reactor_layer = st.reactor_layer.saturating_sub(1);
+                Flow::Cancel
+            }
+            "key.keyboard.left" if st.active_modal == ModalKind::Quests => {
+                st.quest_tier_tab = st.quest_tier_tab.saturating_sub(1).max(1);
+                st.modal_scroll = 0.0;
+                Flow::Cancel
+            }
+            "key.keyboard.right" if st.active_modal == ModalKind::Quests => {
+                st.quest_tier_tab = (st.quest_tier_tab + 1).min(15);
+                st.modal_scroll = 0.0;
+                Flow::Cancel
+            }
+            _ => Flow::Continue,
+        }
+    }
+
+    fn register_debug_entries(
+        &self,
+        _ctx: &mod_api::RegistrationContext,
+        event: &mut mod_api::RegisterDebugEntriesEvent<'_>,
+    ) {
+        admin_debug::register_debug_entries(event);
+    }
+
+    fn debug_entry_lines(
+        &self,
+        _host: &dyn ClientHost,
+        event: &mut mod_api::DebugEntryLinesEvent<'_>,
+    ) {
+        admin_debug::fill_debug_lines(&self.state, event);
+    }
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// 60 FPS continuous abyssal sky-fall darkening & reverse Wilds reveal driver (`ADR-0012`).
+/// Drives both the 3D WebGPU sky/fog/celestial blackout (`horizon_os::set_skyfall_abyss`) and
+/// the smooth peak-black depth veil so Map Îles -> The Wilds feels like one uninterrupted fall.
+fn update_skyfall_visuals_frame(st: &mut ClientUiState, cam_y: f64) {
+    match st.skyfall_phase {
+        SkyfallPhase::Idle | SkyfallPhase::IslandsDescent => {
+            if st.hud.current_map == "islands" && cam_y < ISLAND_VOID_DARKEN_START_Y {
+                st.skyfall_phase = SkyfallPhase::IslandsDescent;
+                let span = (ISLAND_VOID_DARKEN_START_Y - (ISLAND_VOID_WARP_Y + 2.0)).max(16.0);
+                let raw = ((ISLAND_VOID_DARKEN_START_Y - cam_y) / span) as f32;
+                let target_abyss = smoothstep(raw);
+                let target_veil = if target_abyss > 0.62 {
+                    smoothstep((target_abyss - 0.62) / 0.38)
+                } else {
+                    0.0
+                };
+                // Fast silky approach during descent (zero stutter, pixel-smooth gradient)
+                st.skyfall_abyss += (target_abyss - st.skyfall_abyss) * 0.32;
+                st.skyfall_veil += (target_veil - st.skyfall_veil) * 0.35;
+                if target_abyss >= 0.985 {
+                    st.skyfall_abyss = 1.0;
+                    st.skyfall_veil = 1.0;
+                }
+                horizon_os::set_skyfall_abyss(st.skyfall_abyss);
+            } else {
+                // Smoothly recover back to normal sky if player ascended or teleported back home
+                if st.skyfall_abyss > 0.005 || st.skyfall_veil > 0.005 {
+                    st.skyfall_abyss *= 0.80;
+                    st.skyfall_veil *= 0.72;
+                    if st.skyfall_abyss < 0.005 {
+                        st.skyfall_abyss = 0.0;
+                        st.skyfall_veil = 0.0;
+                        st.skyfall_phase = SkyfallPhase::Idle;
+                    }
+                    horizon_os::set_skyfall_abyss(st.skyfall_abyss);
+                } else if st.skyfall_phase == SkyfallPhase::IslandsDescent {
+                    st.skyfall_phase = SkyfallPhase::Idle;
+                    horizon_os::set_skyfall_abyss(0.0);
+                }
+            }
+        }
+        SkyfallPhase::WildsHold { .. } => {
+            st.skyfall_abyss = 1.0;
+            st.skyfall_veil = 1.0;
+            horizon_os::set_skyfall_abyss(1.0);
+        }
+        SkyfallPhase::WildsReveal {
+            surface_y,
+            elapsed_ticks,
+        } => {
+            // Exact inverse curve: pitch-black sky smoothly opens into azure Wilds sky while falling!
+            let y_norm = (((cam_y as f32) - (surface_y + 30.0)) / 72.0).clamp(0.0, 1.0);
+            let time_floor = (1.0 - (elapsed_ticks as f32 / 38.0)).clamp(0.0, 1.0);
+            let target_abyss = smoothstep(y_norm.max(time_floor * 0.85));
+            // Depth veil opens FIRST so the player sees the pitch-black sky & rushing terrain,
+            // then the sky itself smoothly brightens from black -> indigo -> bright Wilds blue!
+            let target_veil = if target_abyss > 0.56 {
+                smoothstep((target_abyss - 0.56) / 0.44)
+            } else {
+                0.0
+            };
+            st.skyfall_abyss += (target_abyss - st.skyfall_abyss) * 0.16;
+            st.skyfall_veil += (target_veil - st.skyfall_veil) * 0.20;
+            if st.skyfall_abyss < 0.008 && target_abyss < 0.008 {
+                st.skyfall_abyss = 0.0;
+                st.skyfall_veil = 0.0;
+            }
+            horizon_os::set_skyfall_abyss(st.skyfall_abyss);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horizon_baf2_proto::{
+        MENU_ASSEMBLER_7, MENU_BURNER_5, MENU_DRILL_3, MENU_DRILL_BURNER_4, MENU_ELEC_4,
+        MENU_GEN_1, MENU_MOB_7,
+    };
+
+    struct Repository {
+        kind: PackType,
+        packs: Vec<PackRegistration>,
+    }
+    impl PackFinders for Repository {
+        fn pack_type(&self) -> PackType {
+            self.kind
+        }
+        fn add_pack_finders(&mut self, pack: PackRegistration) -> Result<(), PackFinderError> {
+            self.packs.push(pack);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn solar_pop_is_a_required_hidden_client_pack_inside_the_mod_package() {
+        let mut client = Repository { kind: PackType::ClientResources, packs: Vec::new() };
+        register_solar_pop(&mut client).unwrap();
+        let [pack] = client.packs.as_slice() else {
+            panic!("one pack expected, got {}", client.packs.len());
+        };
+        assert_eq!(pack.pack_type, PackType::ClientResources);
+        assert!(pack.always_active && pack.hidden);
+        assert_eq!(pack.position, PackPosition::Bottom);
+        // The engine resolves the namespace to a loaded mod package: it must be the content
+        // mod `baf2` (baf2.hmod), and the path the one `texture-pack/build.py` writes (`EMBED`).
+        assert_eq!(pack.location.namespace(), "baf2");
+        assert_eq!(pack.location.path(), "assets/baf2/resourcepacks/solar_pop");
+
+        // The server's data-pack repository asks too: nothing is added there.
+        let mut server = Repository { kind: PackType::ServerData, packs: Vec::new() };
+        register_solar_pop(&mut server).unwrap();
+        assert!(server.packs.is_empty());
+    }
+
+    #[test]
+    fn all_seven_vertical_machine_menus_fit_cleanly_in_176x196() {
+        let expected = [
+            (MENU_BURNER_5, 5usize),
+            (MENU_ELEC_4, 4),
+            (MENU_ASSEMBLER_7, 7),
+            (MENU_MOB_7, 7),
+            (MENU_DRILL_3, 3),
+            (MENU_DRILL_BURNER_4, 4),
+            (MENU_GEN_1, 1),
+        ];
+        for (mid, cnt) in expected {
+            let coords = machines::slot_coords_for_menu(mid);
+            assert_eq!(coords.len(), cnt, "slot count mismatch for {mid}");
+            for &(sx, sy, _) in coords {
+                assert!(sx >= 30.0 && sx + 16.0 <= 166.0, "{mid} slot x={sx} overflows 176px vertical panel");
+                assert!(sy >= 24.0 && sy + 16.0 <= 82.0, "{mid} slot y={sy} collides with header or player inventory");
+            }
+        }
+    }
+
+    #[test]
+    fn client_edit_refusal_respects_all_anti_grief_zones_and_island_bounds() {
+        use horizon_baf2_proto::EditPermissionHint;
+        let mut hud = HudSync {
+            current_map: "hub".into(),
+            edit_permission: None,
+            ..HudSync::default()
+        };
+        assert!(client_edit_refusal_at(&hud, [0, 64, 0]).is_some());
+
+        hud.current_map = "islands".into();
+        hud.edit_permission = Some(EditPermissionHint::ReadOnly {
+            reason: "Île protégée : visite en lecture seule".into(),
+        });
+        assert!(client_edit_refusal_at(&hud, [10, 64, 10]).is_some());
+
+        hud.edit_permission = Some(EditPermissionHint::EditableBox {
+            min_x: -92,
+            max_x: 91,
+            min_y: 36,
+            max_y: 255,
+            min_z: -92,
+            max_z: 91,
+        });
+        assert!(client_edit_refusal_at(&hud, [0, 64, 0]).is_none());
+        assert!(client_edit_refusal_at(&hud, [91, 255, -92]).is_none());
+        assert!(client_edit_refusal_at(&hud, [92, 64, 0]).is_some());
+        assert!(client_edit_refusal_at(&hud, [0, 35, 0]).is_some());
+
+        hud.edit_permission = Some(EditPermissionHint::Unrestricted);
+        assert!(client_edit_refusal_at(&hud, [5000, 10, -5000]).is_none());
+
+        assert!(is_public_ui_block_in_map("hub", "baf2:homestead_core"));
+        assert!(is_public_ui_block_in_map("hub", "baf2:wireless_terminal"));
+        assert!(!is_public_ui_block_in_map("islands", "baf2:homestead_core"));
+        assert!(is_public_ui_block_in_map("wilds", "baf2:drop_pad"));
+        assert!(is_public_ui_block_in_map("wilds", "baf2:wilds_chest_3"));
+        assert!(is_public_ui_block_in_map("wilds", "baf2:wilds_tablet"));
+        assert!(is_public_ui_block_in_map("wilds", "minecraft:lever"));
+        assert!(!is_public_ui_block_in_map("hub", "baf2:wilds_chest_1"));
+    }
+}

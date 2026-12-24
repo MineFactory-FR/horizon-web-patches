@@ -1,0 +1,29 @@
+# Third-Party Notices & LGPL-3.0-or-later Compliance
+
+Ce dépôt contient du code original (MIT, sauf mention contraire) ainsi qu'une intégration avec un fork minimal de **`horizon-web`**.
+
+## 1. Horizon (`nobuildersnotools/horizon-web`)
+
+- **Licence upstream** : `LGPL-3.0-or-later` (<https://www.gnu.org/licenses/lgpl-3.0.txt>)
+- **Dépôt upstream** : `https://github.com/nobuildersnotools/horizon-web` (branche `web`)
+- **Commit épinglé** : `fa6cf5b`
+- **Dépôt public de *Corresponding Source* (LGPL-3.0 §4(d))** : `https://github.com/MineFactory-FR/horizon-web-patches` (généré de manière reproductible via [`ops/export_lgpl_source.sh`](ops/export_lgpl_source.sh)).
+- **Modifications locales** : intégralement consignées dans la série thématique [`ops/patches/`](ops/patches/) (gérée via [`ops/horizon_patches.py`](ops/horizon_patches.py)) et les crates natives [`baf2-proto/`](baf2-proto/), [`baf2-server/`](baf2-server/), [`baf2-ui/`](baf2-ui/).
+- **Reproductibilité & relinkabilité (LGPL-3.0 §4)** : toute personne recevant le binaire client WebAssembly (`horizon-client_bg.wasm`) dispose via `MineFactory-FR/horizon-web-patches` (et ce dépôt) des sources correspondantes et de la procédure complète pour recompiler/relinker le client :
+  ```bash
+  ./ops/bootstrap_horizon.sh
+  ./ops/sync_crates.sh --sync
+  cd horizon && PROFILE=fast BUNDLE=0 DIST=../dist/web/engine ./web/build.sh
+  ```
+
+## 2. Dépendances majeures
+
+- **Rust workspace (`factory-*`)** : `axum`, `tokio`, `tower-http`, `rusqlite` (SQLite), `argon2`, `webauthn-rs`, `zstd`, `serde`, `tracing` (licences MIT / Apache-2.0 / MPL-2.0 — voir `Cargo.lock`).
+- **Web Overlay (`web-overlay/`)** : `vite`, `typescript` (licences MIT / Apache-2.0 — voir `web-overlay/package-lock.json`).
+- **Infrastructure** : `Caddy` (Apache-2.0), `cloudflared` (Apache-2.0), `VictoriaMetrics` / `VictoriaLogs` (Apache-2.0).
+
+## 3. Assets & Contenu
+
+Les textures, modèles 3D, sons OGG et recettes `baf2.hmod` sont générés spécifiquement pour le projet (`baf2-mod/generate_baf2_hmod.py`, `baf2-mod/quest_audio.py`, `baf2-mod/chat_font.py`, `texture-pack/build.py`) sans réutilisation d'assets propriétaires de tiers.
+
+Les créations Minefactory fournies pour le titre et la fournaise sont dans `baf2-proto/src/brand/`. Le script de synchronisation appelé par `ops/bootstrap_horizon.sh` les inclut dans le client à la compilation. Les déclinaisons web sont distribuées avec le jeu et le wiki.
