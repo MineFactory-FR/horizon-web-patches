@@ -281,6 +281,14 @@ pub struct HubHologramManager {
 }
 
 impl HubHologramManager {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn all_spawned(&self) -> bool {
+        !self.entries.is_empty() && self.entries.values().all(|live| live.eid.is_some())
+    }
+
     pub fn sync(
         &mut self,
         host: &mut dyn ServerHost,
@@ -320,7 +328,7 @@ impl HubHologramManager {
                             spec.pos,
                             spec.scale,
                             spec.line_width,
-                            0.75,
+                            1.0,
                         );
                     }
                     live.last_text = spec.text;
@@ -334,7 +342,7 @@ impl HubHologramManager {
                     spec.pos,
                     spec.scale,
                     spec.line_width,
-                    0.75,
+                    1.0,
                 );
                 self.entries.insert(
                     spec.key,
@@ -464,28 +472,28 @@ pub fn build_hub_holograms(rows: &[LeaderboardRow], wilds_reset_in_secs: u32) ->
         },
         HubHologramSpec {
             key: "hub_podium_board",
-            pos: [0.5, oy + 6.0, -11.4],
+            pos: [0.5, oy + 6.4, -11.4],
             text: format_hub_podium_hologram(rows),
             scale: 0.68,
             line_width: 280,
         },
         HubHologramSpec {
             key: "hub_podium_1",
-            pos: [0.5, oy + 4.3, -9.5],
+            pos: [0.5, oy + 4.8, -9.5],
             text: format_hub_podium_slot_label(1, rows.first()),
             scale: 0.56,
             line_width: 180,
         },
         HubHologramSpec {
             key: "hub_podium_2",
-            pos: [-2.5, oy + 3.3, -9.5],
+            pos: [-2.5, oy + 3.8, -9.5],
             text: format_hub_podium_slot_label(2, rows.get(1)),
             scale: 0.52,
             line_width: 180,
         },
         HubHologramSpec {
             key: "hub_podium_3",
-            pos: [3.5, oy + 3.3, -9.5],
+            pos: [3.5, oy + 3.8, -9.5],
             text: format_hub_podium_slot_label(3, rows.get(2)),
             scale: 0.52,
             line_width: 180,

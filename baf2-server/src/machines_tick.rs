@@ -18,6 +18,51 @@ impl Baf2Engine {
             // P0-13: Run Wilds block-mutating places (gates) and events (falling stars, supply drops)
             // strictly while the Wilds dimension is the ticking level!
             tick_wilds_level_world(host, &dim, &mut rt, tick);
+            return;
+        }
+        if dim == DIM_HUB {
+            // Hub v1: `host.summon(DIM_HUB, ...)` & `host.entity(eid)` ONLY operate while `DIM_HUB`
+            // is the active ticking level in place (same Horizon invariant as `P0-13` Wilds).
+            let any_in_hub = host
+                .players()
+                .server_players()
+                .iter()
+                .any(|&p| player_dim_id(&*host, p) == DIM_HUB);
+            let mut rt = self.runtime.lock().unwrap();
+            let tick = rt.tick;
+            let need_sync = if any_in_hub {
+                tick.is_multiple_of(20) || !rt.hub_holograms.all_spawned()
+            } else {
+                !rt.hub_holograms.is_empty()
+            };
+            if need_sync {
+                if any_in_hub {
+                    if rt.hub_leaderboard_cached_tick == 0
+                        || tick.saturating_sub(rt.hub_leaderboard_cached_tick) >= 600
+                    {
+                        if let Some(db) = shared_world_db()
+                            && let Ok(rows) = db.leaderboard(10)
+                        {
+                            rt.hub_leaderboard_cache = rows;
+                        }
+                        rt.hub_leaderboard_cached_tick = tick.max(1);
+                    }
+                    let wilds_rem = rt
+                        .wilds
+                        .as_ref()
+                        .map(|w| w.reset_in_secs(world_db::unix_now()))
+                        .unwrap_or(10_800);
+                    let desired = build_hub_holograms(&rt.hub_leaderboard_cache, wilds_rem);
+                    let mut hub_holograms = std::mem::take(&mut rt.hub_holograms);
+                    hub_holograms.sync(host, true, desired);
+                    rt.hub_holograms = hub_holograms;
+                } else {
+                    let mut hub_holograms = std::mem::take(&mut rt.hub_holograms);
+                    hub_holograms.sync(host, false, Vec::new());
+                    rt.hub_holograms = hub_holograms;
+                }
+            }
+            return;
         }
         if dim != DIM_ISLANDS {
             return;
@@ -1616,39 +1661,6 @@ impl Baf2Engine {
                 let mut holograms = std::mem::take(&mut rt.holograms);
                 holograms.sync(host, &player_positions, desired);
                 rt.holograms = holograms;
-            }
-
-            // Hub v1: diff-sync Community Hub orientation holograms & Live Top-10 Podium (0 entities when empty)
-            let any_in_hub = active_players
-                .iter()
-                .any(|&p| player_dim_id(&*host, p) == DIM_HUB);
-            {
-                let mut rt = self.runtime.lock().unwrap();
-                if any_in_hub {
-                    if rt.hub_leaderboard_cached_tick == 0
-                        || tick.saturating_sub(rt.hub_leaderboard_cached_tick) >= 600
-                    {
-                        if let Some(db) = shared_world_db()
-                            && let Ok(rows) = db.leaderboard(10)
-                        {
-                            rt.hub_leaderboard_cache = rows;
-                        }
-                        rt.hub_leaderboard_cached_tick = tick.max(1);
-                    }
-                    let wilds_rem = rt
-                        .wilds
-                        .as_ref()
-                        .map(|w| w.reset_in_secs(world_db::unix_now()))
-                        .unwrap_or(10_800);
-                    let desired = build_hub_holograms(&rt.hub_leaderboard_cache, wilds_rem);
-                    let mut hub_holograms = std::mem::take(&mut rt.hub_holograms);
-                    hub_holograms.sync(host, true, desired);
-                    rt.hub_holograms = hub_holograms;
-                } else {
-                    let mut hub_holograms = std::mem::take(&mut rt.hub_holograms);
-                    hub_holograms.sync(host, false, Vec::new());
-                    rt.hub_holograms = hub_holograms;
-                }
             }
         }
 
