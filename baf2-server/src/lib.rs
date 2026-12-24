@@ -69,7 +69,7 @@ use snapshots_hud::*;
 use wilds_runtime::*;
 
 use belts::{BeltHandoff, BeltNetwork};
-use holograms::{HologramManager, HologramSpec};
+use holograms::{HologramManager, HologramSpec, HubHologramManager, build_hub_holograms};
 use horizon_baf2_proto::{
     ALL_MACHINE_CONTAINER_SPECS, ALL_SLOT_MACHINE_BLOCKS, ASSEMBLER_TARGETS, AchievementFrame,
     assembler_target_min_tier,
@@ -535,6 +535,9 @@ struct FactoryRuntime {
     machines: HashMap<[i32; 3], String>,
     belts: BeltNetwork,
     holograms: HologramManager,
+    hub_holograms: HubHologramManager,
+    hub_leaderboard_cache: Vec<world_db::LeaderboardRow>,
+    hub_leaderboard_cached_tick: u64,
     /// Working state of the machines, in memory only.
     live: machine_ops::MachineLive,
     watered: HashSet<[i32; 3]>,
@@ -749,6 +752,9 @@ impl Default for FactoryRuntime {
             machines: HashMap::new(),
             belts: BeltNetwork::default(),
             holograms: HologramManager::default(),
+            hub_holograms: HubHologramManager::default(),
+            hub_leaderboard_cache: Vec::new(),
+            hub_leaderboard_cached_tick: 0,
             live: machine_ops::MachineLive::default(),
             watered: HashSet::new(),
             fluid_state: HashMap::new(),

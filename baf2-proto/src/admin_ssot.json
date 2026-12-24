@@ -266,6 +266,7 @@
     { "id": "server.wilds_reset", "min_role": "admin", "surface": "both", "requires_reason": false, "destructive_confirm": true, "audit_category": "ops" },
     { "id": "server.broadcast", "min_role": "admin", "surface": "both", "requires_reason": true, "destructive_confirm": false, "audit_category": "ops" },
     { "id": "server.world_reset", "min_role": "admin", "surface": "web", "requires_reason": true, "destructive_confirm": true, "audit_category": "system" },
-    { "id": "account.rbac_gdpr", "min_role": "admin", "surface": "web", "requires_reason": true, "destructive_confirm": true, "audit_category": "rbac" }
+    { "id": "account.rbac_gdpr", "min_role": "admin", "surface": "web", "requires_reason": true, "destructive_confirm": true, "audit_category": "rbac" },
+    { "id": "vault.manage", "min_role": "admin", "surface": "both", "requires_reason": false, "destructive_confirm": true, "audit_category": "config" }
   ]
 }

@@ -92,6 +92,7 @@ impl Baf2Engine {
             Command::new("rd <mode:word>"),
             Command::new("help"),
             Command::new("help <page:integer>"),
+            Command::new("discord"),
             Command::new("report <target:word> <reason:text>"),
             // --- Staff Commands (Role 2+ / Role 4 via Velocity RBAC SSOT, filtered in player_commands_sent) ---
             Command::new("staff"),
@@ -265,6 +266,15 @@ impl Baf2Engine {
                 for line in community::render_role_help(perm, self.allow_sandbox, page) {
                     let _ = player.tell(host, Text::literal(line));
                 }
+                Flow::Cancel
+            }
+            "discord" => {
+                let _ = player.tell(
+                    host,
+                    Text::literal(
+                        "[Discord] Rejoignez la communauté officielle Minefactory : https://discord.gg/CSyzd2wRBZ",
+                    ),
+                );
                 Flow::Cancel
             }
             "achievements" | "succes" => {

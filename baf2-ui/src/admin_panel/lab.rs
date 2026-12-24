@@ -414,7 +414,7 @@ pub(super) fn render_lab_tab(
                     BxButtonStyle::DangerRed,
                     false,
                     Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::LabEvictGuest(
-                        guest.name.clone(),
+                        guest.uuid.clone(),
                     )))),
                 );
             }

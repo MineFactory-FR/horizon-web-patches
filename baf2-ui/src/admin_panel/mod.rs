@@ -1,21 +1,22 @@
-//! Native Full-Frame In-Game Staff & Admin Lab Console V2 (`ModalKind::AdminPanel`, default `V`)
-//! and Discreet Amber Staff HUD Status Pill (`ADR-0018`, Lot 3).
+//! Native Full-Frame In-Game Staff & Admin Lab Console (`ModalKind::AdminPanel`, default `V`)
+//! and Discreet Amber Staff HUD Status Pill (`ADR-0018`).
 //!
-//! Security & UX Invariants:
-//! - 100% invisible when `st.hud.staff` is `None` (`DA-16` stealth: regular players never see any Staff UI).
-//! - Left sidebar sections and controls are strictly filtered by `StaffRole` (`Moderator` = 4, `Admin` = 8),
-//!   and the server re-verifies every `UiAction::Admin(...)` authoritatively.
-//! - Authentic Minecraft `#C6C6C6` beveled stone frame, `#141824` recessed telemetry monitors, real `#8B8B8B`
-//!   slots with `baf2.hmod` item icons & native tooltips, editable `widget/text_field` inputs, 1-click
-//!   contextual quick reasons, and inline 5-second confirmation bar for destructive actions.
+//! Clean 7-Tab Scope Architecture (zero numeric clutter, zero duplicate controls):
+//! - `0: Moi`       (Personal Staff session, quick nav, 3D debug, personal skies & Anti-Reset Vault)
+//! - `1: Joueurs`   (Live roster, neutral targeting, InvSee 9x4, Sanctions & Player Achievements)
+//! - `2: Reports`   (Bidirectional `/report` v2 queue with chat evidence)
+//! - `3: Admin Lab` (6 testing zones, presets, kits, sim control, 8 clone slots & guests)
+//! - `4: Spawner`   (Quarantine Lab Spawner & Audited Recovery Chest Grant with inline target picker)
+//! - `5: Îles`      (Islands browser, snapshots/rollback, Core Tier & Quests)
+//! - `6: Serveur`   (Staff Chat `/sc`, Slowmode, global kill switches, global weather, Wilds & HUD alerts)
 
 pub mod state;
 
 mod islands;
 mod lab;
+mod me;
 mod moderation;
 mod spawner;
-mod staff_tools;
 mod world_ops;
 
 pub use state::{AdminAction, AdminConsoleState, AdminInputField};
@@ -31,25 +32,26 @@ use horizon_baf2_proto::{AdminUiAction, HudSync, StaffHudState, StaffRole, UiAct
 use mod_api::{ClientHost, DrawContext, Text};
 
 /// Returns the ordered `(tab_id, label)` sidebar sections visible for `role`.
-/// Players receive an empty list; Moderators see 4 sections; Admins see all 8 sections.
+/// Players receive an empty list; Moderators see 5 sections; Admins see all 7 sections.
+/// Tab `0` (`Moi`) is always the default landing view.
 pub fn visible_tabs_for_role(role: StaffRole) -> Vec<(u8, &'static str)> {
     match role {
         StaffRole::Player => Vec::new(),
         StaffRole::Moderator => vec![
-            (0, "1. Joueurs"),
-            (1, "2. Reports"),
-            (2, "3. Staff"),
-            (3, "4. Admin Lab"),
+            (0, "Moi"),
+            (1, "Joueurs"),
+            (2, "Reports"),
+            (3, "Admin Lab"),
+            (6, "Serveur"),
         ],
         StaffRole::Admin => vec![
-            (0, "1. Joueurs"),
-            (1, "2. Reports"),
-            (2, "3. Staff"),
-            (3, "4. Admin Lab"),
-            (4, "5. Îles/Snap"),
-            (5, "6. Spawner"),
-            (6, "7. Monde/Q."),
-            (7, "8. Secours"),
+            (0, "Moi"),
+            (1, "Joueurs"),
+            (2, "Reports"),
+            (3, "Admin Lab"),
+            (4, "Spawner"),
+            (5, "Îles"),
+            (6, "Serveur"),
         ],
     }
 }
@@ -149,6 +151,9 @@ pub fn render_admin_panel_modal(
     if !tabs.iter().any(|(id, _)| *id == st.admin_tab) {
         st.admin_tab = tabs[0].0;
     }
+    if let Some(ref vault) = staff.admin_vault {
+        st.admin.sync_vault_toggles_once(vault);
+    }
 
     // Adaptive full-frame window sizing (never overflows small viewports)
     let w = (sw - 14.0).clamp(320.0, 476.0).min(sw - 6.0).floor();
@@ -234,16 +239,16 @@ pub fn render_admin_panel_modal(
     for (idx, &(tab_id, lbl)) in tabs.iter().enumerate() {
         let ty = sidebar_rect[1] + 4.0 + (idx as f32) * (btn_h + 3.0);
         let active = st.admin_tab == tab_id;
-        let dyn_lbl = if tab_id == 1 && staff.open_reports > 0 {
-            format!("2. Rep ({})", staff.open_reports)
+        let dyn_lbl = if tab_id == 2 && staff.open_reports > 0 {
+            format!("Reports ({})", staff.open_reports)
         } else {
             lbl.to_owned()
         };
         let style = if active {
             BxButtonStyle::ActiveTab
-        } else if tab_id == 1 && staff.open_reports > 0 {
+        } else if tab_id == 2 && staff.open_reports > 0 {
             BxButtonStyle::PrimaryGold
-        } else if tab_id == 7 {
+        } else if tab_id == 6 && staff.role.is_admin() && (!staff.trade_enabled || !staff.recovery_claim_enabled) {
             BxButtonStyle::DangerRed
         } else {
             BxButtonStyle::Secondary
@@ -275,14 +280,13 @@ pub fn render_admin_panel_modal(
 
     let _ = draw.push_clip([viewport[0] + 1.0, viewport[1] + 1.0, viewport[2] - 8.0, viewport[3] - 2.0]);
     let (content_total_h, tooltip) = match st.admin_tab {
-        0 => moderation::render_players_tab(host, draw, &staff, st, buttons, mouse, inner, viewport, scroll),
-        1 => moderation::render_reports_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
-        2 => staff_tools::render_staff_tools_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
+        0 => me::render_me_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
+        1 => moderation::render_players_tab(host, draw, &staff, st, buttons, mouse, inner, viewport, scroll),
+        2 => moderation::render_reports_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
         3 => lab::render_lab_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
-        4 => islands::render_islands_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
-        5 => spawner::render_spawner_tab(host, draw, &staff, st, buttons, mouse, inner, viewport, scroll),
-        6 => world_ops::render_world_quests_tab(host, draw, &staff, st, buttons, mouse, inner, viewport, scroll),
-        _ => world_ops::render_ops_emergency_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
+        4 => spawner::render_spawner_tab(host, draw, &staff, st, buttons, mouse, inner, viewport, scroll),
+        5 => islands::render_islands_tab(host, draw, &staff, st, buttons, mouse, inner, viewport, scroll),
+        _ => world_ops::render_server_tab(draw, &staff, st, buttons, mouse, inner, viewport, scroll),
     };
     let _ = draw.pop_clip();
 
@@ -519,6 +523,7 @@ pub(super) fn draw_quick_reason_chips(
     w: f32,
     reasons: &[&str],
     active_reason: &str,
+    target_field: AdminInputField,
 ) -> f32 {
     let mut cx = x;
     let mut cy = y;
@@ -540,7 +545,10 @@ pub(super) fn draw_quick_reason_chips(
             &short,
             if selected { BxButtonStyle::PrimaryGold } else { BxButtonStyle::Secondary },
             false,
-            Some(ButtonAction::Admin(AdminAction::SetReason(reason.to_owned()))),
+            Some(ButtonAction::Admin(AdminAction::SetContextReason {
+                field: target_field,
+                value: reason.to_owned(),
+            })),
         );
         cx += cw + 3.0;
     }
@@ -566,15 +574,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn role_tabs_strictly_hide_panel_from_players_and_gate_admin_sections() {
+    fn role_tabs_strictly_hide_panel_from_players_and_put_moi_first() {
         assert!(visible_tabs_for_role(StaffRole::Player).is_empty());
         let mod_tabs = visible_tabs_for_role(StaffRole::Moderator);
-        assert_eq!(mod_tabs.len(), 4);
-        assert!(mod_tabs.iter().all(|(id, _)| *id <= 3));
+        assert_eq!(mod_tabs.len(), 5);
+        assert_eq!(mod_tabs[0], (0, "Moi"));
+        assert_eq!(mod_tabs.last().copied(), Some((6, "Serveur")));
+        assert!(!mod_tabs.iter().any(|(id, _)| *id == 4 || *id == 5));
 
         let admin_tabs = visible_tabs_for_role(StaffRole::Admin);
-        assert_eq!(admin_tabs.len(), 8);
-        assert_eq!(admin_tabs.last().unwrap().0, 7);
+        assert_eq!(admin_tabs.len(), 7);
+        assert_eq!(admin_tabs[0], (0, "Moi"));
+        assert_eq!(admin_tabs.last().copied(), Some((6, "Serveur")));
+    }
+
+    #[test]
+    fn isolated_reasons_and_vault_toggles_do_not_leak_between_tabs() {
+        let mut st = AdminConsoleState::default();
+        let mut tab = 2u8;
+        let mut scroll = 0.0;
+        let mut out = Vec::new();
+        st.handle_action(
+            AdminAction::SetContextReason {
+                field: AdminInputField::ReportNote,
+                value: "Faux positif".into(),
+            },
+            &mut tab,
+            &mut scroll,
+            &mut out,
+        );
+        assert_eq!(st.report_note, "Faux positif");
+        assert!(st.island_reason.is_empty());
+        assert!(st.sanction_reason.is_empty());
+        assert!(st.recovery_reason.is_empty());
+
+        st.handle_action(AdminAction::ToggleVaultOpt(4), &mut tab, &mut scroll, &mut out);
+        assert!(!st.vault_save_island);
+        st.handle_action(AdminAction::SaveAdminVaultNow, &mut tab, &mut scroll, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [UiAction::Admin(AdminUiAction::SaveAdminVault { save_island: false, save_inventory: true, .. })]
+        ));
     }
 
     #[test]

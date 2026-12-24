@@ -39,22 +39,31 @@ impl WildsPalette {
     }
 }
 
-/// Pre-resolved `BlockKey` palette for the dedicated Community Hub Plaza (`baf2_engine:hub`).
+/// Pre-resolved `BlockKey` palette for the dedicated Community Hub Plaza (`baf2_engine:hub`, Hub v1).
 #[derive(Clone, Copy)]
 struct HubBlockKeys {
     polished_deepslate: BlockKey,
+    deepslate_bricks: BlockKey,
+    deepslate_brick_wall: BlockKey,
     quartz_block: BlockKey,
     smooth_stone: BlockKey,
     polished_andesite: BlockKey,
+    copper_block: BlockKey,
+    cut_copper: BlockKey,
+    gold_block: BlockKey,
+    iron_block: BlockKey,
     sea_lantern: BlockKey,
     stone: BlockKey,
     diorite_wall: BlockKey,
     lantern: BlockKey,
+    beacon: BlockKey,
     homestead_core: BlockKey,
     drop_pad: BlockKey,
     wireless_terminal: BlockKey,
     crafting_table: BlockKey,
     iron_trophy: BlockKey,
+    gold_trophy: BlockKey,
+    diamond_trophy: BlockKey,
     nova_trophy: BlockKey,
 }
 
@@ -62,18 +71,27 @@ impl HubBlockKeys {
     fn from_registrar(r: &mut dyn Registrar) -> Self {
         Self {
             polished_deepslate: r.block_key("minecraft:polished_deepslate"),
+            deepslate_bricks: r.block_key("minecraft:deepslate_bricks"),
+            deepslate_brick_wall: r.block_key("minecraft:deepslate_brick_wall"),
             quartz_block: r.block_key("minecraft:quartz_block"),
             smooth_stone: r.block_key("minecraft:smooth_stone"),
             polished_andesite: r.block_key("minecraft:polished_andesite"),
+            copper_block: r.block_key("minecraft:copper_block"),
+            cut_copper: r.block_key("minecraft:cut_copper"),
+            gold_block: r.block_key("minecraft:gold_block"),
+            iron_block: r.block_key("minecraft:iron_block"),
             sea_lantern: r.block_key("minecraft:sea_lantern"),
             stone: r.block_key("minecraft:stone"),
             diorite_wall: r.block_key("minecraft:diorite_wall"),
             lantern: r.block_key("minecraft:lantern"),
+            beacon: r.block_key("minecraft:beacon"),
             homestead_core: r.block_key("baf2:homestead_core"),
             drop_pad: r.block_key("baf2:drop_pad"),
             wireless_terminal: r.block_key("baf2:wireless_terminal"),
             crafting_table: r.block_key("minecraft:crafting_table"),
             iron_trophy: r.block_key("baf2:iron_trophy"),
+            gold_trophy: r.block_key("baf2:gold_trophy"),
+            diamond_trophy: r.block_key("baf2:diamond_trophy"),
             nova_trophy: r.block_key("baf2:nova_trophy"),
         }
     }
@@ -186,8 +204,14 @@ pub fn open_static_runtime_dimensions(host: &mut dyn ServerHost) {
     }
 }
 
-/// Procedural generator for `baf2_engine:hub`: builds the protected Community Hub Plaza directly
-/// inside chunks `[-1..=1, -1..=1]` with zero chunk tickets and pure void everywhere else.
+/// Procedural generator for `baf2_engine:hub` (Hub v1 Launch):
+/// Builds the Solar-Industrial 33×33 octagonal Community Hub Plaza strictly inside chunks
+/// `[-1..=1, -1..=1]` with zero chunk tickets and pure void everywhere else:
+/// - **Center `(0, 0)`**: Welcome Homestead Core monument + unobstructed spawn deck at `(0.5, 65.5, 4.5)`
+/// - **North (`z = -10..-12`)**: 3-step physical Top-10 Industrial Podium (`#1 Nova`, `#2 Diamond`, `#3 Gold`)
+/// - **South (`z = 10..12`)**: Monumental The Wilds Portal Archway + live Drop Pad
+/// - **West (`x = -8`)**: Logistics & Factory Station (Wireless Terminal, Crafting Table, Drop Pad)
+/// - **East (`x = +8`)**: Return-Island & Community Beacon Pad flanked by trophies
 pub struct HubChunkGenerator {
     keys: HubBlockKeys,
 }
@@ -201,18 +225,27 @@ impl ChunkGenerator for HubChunkGenerator {
         let oy = horizon_baf2_proto::ISLAND_SURFACE_Y;
         let k = self.keys;
         let deepslate = chunk.state(k.polished_deepslate);
+        let ds_bricks = chunk.state(k.deepslate_bricks);
+        let ds_wall = chunk.state(k.deepslate_brick_wall);
         let quartz = chunk.state(k.quartz_block);
         let smooth = chunk.state(k.smooth_stone);
         let andesite = chunk.state(k.polished_andesite);
+        let copper = chunk.state(k.copper_block);
+        let cut_copper = chunk.state(k.cut_copper);
+        let gold = chunk.state(k.gold_block);
+        let iron = chunk.state(k.iron_block);
         let lantern_blk = chunk.state(k.sea_lantern);
         let stone = chunk.state(k.stone);
         let wall = chunk.state(k.diorite_wall);
         let lantern = chunk.state(k.lantern);
+        let beacon = chunk.state(k.beacon);
         let homestead_core = chunk.state(k.homestead_core);
         let drop_pad = chunk.state(k.drop_pad);
         let wireless_terminal = chunk.state(k.wireless_terminal);
         let crafting_table = chunk.state(k.crafting_table);
         let iron_trophy = chunk.state(k.iron_trophy);
+        let gold_trophy = chunk.state(k.gold_trophy);
+        let diamond_trophy = chunk.state(k.diamond_trophy);
         let nova_trophy = chunk.state(k.nova_trophy);
 
         let base_x = cp.x * 16;
@@ -229,29 +262,78 @@ impl ChunkGenerator for HubChunkGenerator {
                     continue;
                 }
                 let edge = x.abs() == 16 || z.abs() == 16 || x.abs() + z.abs() >= 25;
-                let on_cross = x.abs() <= 2 || z.abs() <= 2;
+                let on_avenue = x.abs() <= 1 || z.abs() <= 1;
+                let avenue_trim = (x.abs() == 2 && z.abs() > 4 && z.abs() < 14)
+                    || (z.abs() == 2 && x.abs() > 4 && x.abs() < 14);
+                let in_podium_bay = (-5..=5).contains(&x) && (-13..=-8).contains(&z);
+                let in_wilds_bay = (-3..=3).contains(&x) && (9..=13).contains(&z);
+                let in_west_bay = (-10..=-6).contains(&x) && (-3..=3).contains(&z);
+                let in_east_bay = (6..=10).contains(&x) && (-3..=3).contains(&z);
+
                 let top = if edge {
                     deepslate
+                } else if (x, z) == (0, 0) || matches!((x.abs(), z.abs()), (4, 4) | (3, 10) | (8, 3)) {
+                    lantern_blk
+                } else if (x, z) == (8, 0) {
+                    beacon
                 } else if x.abs() <= 4 && z.abs() <= 4 {
-                    if (x + z).rem_euclid(2) == 0 {
+                    if x.abs() == 3 && z.abs() == 3 {
+                        cut_copper
+                    } else if (x + z).rem_euclid(2) == 0 {
                         quartz
                     } else {
                         smooth
                     }
-                } else if on_cross {
+                } else if in_podium_bay {
+                    if z == -12 && x.abs() <= 4 {
+                        ds_bricks
+                    } else if x.abs() == 5 || z == -8 {
+                        cut_copper
+                    } else {
+                        deepslate
+                    }
+                } else if in_wilds_bay {
+                    if (x, z) == (0, 11) || (x, z) == (0, 12) {
+                        lantern_blk
+                    } else if x.abs() == 3 {
+                        cut_copper
+                    } else {
+                        ds_bricks
+                    }
+                } else if in_west_bay || in_east_bay {
+                    if x.abs() == 10 || x.abs() == 6 || z.abs() == 3 {
+                        cut_copper
+                    } else {
+                        quartz
+                    }
+                } else if avenue_trim {
+                    cut_copper
+                } else if on_avenue {
                     andesite
-                } else if (x * 5 + z * 7).rem_euclid(13) == 0 {
+                } else if (x * 5 + z * 7).rem_euclid(19) == 0 {
                     lantern_blk
                 } else {
                     smooth
                 };
+
                 chunk.set_block([x, oy, z], top);
-                chunk.set_block([x, oy - 1, z], deepslate);
-                if x.abs() <= 10 && z.abs() <= 10 {
+                // Provide 3×3 iron base directly beneath the East Community Beacon so it shines cleanly
+                let sub = if (7..=9).contains(&x) && (-1..=1).contains(&z) {
+                    iron
+                } else {
+                    deepslate
+                };
+                chunk.set_block([x, oy - 1, z], sub);
+                if x.abs() <= 12 && z.abs() <= 12 {
                     chunk.set_block([x, oy - 2, z], stone);
                 }
 
-                // Illuminated perimeter pillars
+                // Low anti-fall outer parapet with panoramic openings at the 4 cardinal avenues
+                if edge && x.abs() > 3 && z.abs() > 3 && (x + z).rem_euclid(2) == 0 {
+                    chunk.set_block([x, oy + 1, z], ds_wall);
+                }
+
+                // 8 Solar-Industrial illuminated perimeter colonnade pillars
                 if matches!(
                     (x, z),
                     (-11, -11)
@@ -263,19 +345,59 @@ impl ChunkGenerator for HubChunkGenerator {
                         | (0, -14)
                         | (0, 14)
                 ) {
-                    chunk.set_block([x, oy + 1, z], wall);
+                    chunk.set_block([x, oy + 1, z], deepslate);
                     chunk.set_block([x, oy + 2, z], wall);
-                    chunk.set_block([x, oy + 3, z], lantern);
+                    chunk.set_block([x, oy + 3, z], cut_copper);
+                    chunk.set_block([x, oy + 4, z], lantern);
                 }
 
-                // Central Monument & Utility stations
+                // North Wing: Raised Top-10 Industrial Podium backdrop & 3 stepped plinths
+                if z == -12 && x.abs() <= 4 {
+                    chunk.set_block([x, oy + 1, z], ds_bricks);
+                    if x.abs() == 4 {
+                        chunk.set_block([x, oy + 2, z], wall);
+                        chunk.set_block([x, oy + 3, z], lantern);
+                    }
+                }
+                match (x, z) {
+                    // #1 Center Podium (2-high Gold + Nova Trophy)
+                    (0, -10) => {
+                        chunk.set_block([x, oy + 1, z], gold);
+                        chunk.set_block([x, oy + 2, z], gold);
+                        chunk.set_block([x, oy + 3, z], nova_trophy);
+                    }
+                    // #2 Left Podium (1-high Iron + Diamond Trophy)
+                    (-3, -10) => {
+                        chunk.set_block([x, oy + 1, z], iron);
+                        chunk.set_block([x, oy + 2, z], diamond_trophy);
+                    }
+                    // #3 Right Podium (1-high Copper + Gold Trophy)
+                    (3, -10) => {
+                        chunk.set_block([x, oy + 1, z], copper);
+                        chunk.set_block([x, oy + 2, z], gold_trophy);
+                    }
+                    _ => {}
+                }
+
+                // South Wing: Monumental The Wilds Portal Archway (`z = 12`, `x = -2..=2`)
+                if z == 12 && x.abs() == 2 {
+                    chunk.set_block([x, oy + 1, z], deepslate);
+                    chunk.set_block([x, oy + 2, z], cut_copper);
+                    chunk.set_block([x, oy + 3, z], deepslate);
+                    chunk.set_block([x, oy + 4, z], cut_copper);
+                    chunk.set_block([x, oy + 5, z], lantern);
+                } else if z == 12 && x.abs() <= 1 {
+                    chunk.set_block([x, oy + 4, z], if x == 0 { lantern_blk } else { deepslate });
+                }
+
+                // Central Welcome Core & Functional Hub Stations (all public read-only safe)
                 let special = match (x, z) {
                     (0, 0) => Some(homestead_core),
-                    (0, -4) => Some(drop_pad),
-                    (-4, 0) => Some(wireless_terminal),
-                    (4, 0) => Some(crafting_table),
-                    (-2, -4) => Some(iron_trophy),
-                    (2, -4) => Some(nova_trophy),
+                    (0, 10) => Some(drop_pad),
+                    (-8, 0) => Some(wireless_terminal),
+                    (-8, -2) => Some(crafting_table),
+                    (-8, 2) => Some(drop_pad),
+                    (8, -2) | (8, 2) => Some(iron_trophy),
                     _ => None,
                 };
                 if let Some(st) = special {

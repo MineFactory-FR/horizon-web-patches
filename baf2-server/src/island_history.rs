@@ -10,7 +10,8 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::Duration;
 
 const BUCKET_AGES_SECS: &[(&str, i64)] = &[
     ("1h", 0),
@@ -20,6 +21,18 @@ const BUCKET_AGES_SECS: &[(&str, i64)] = &[
     ("7d", 7 * 86_400),
 ];
 const MAX_PINS_PER_ISLAND: i64 = 10;
+const ASYNC_QUEUE_CAPACITY: usize = 64;
+
+enum HistoryJob {
+    Rolling {
+        island_id: String,
+        voxel_blob: Vec<u8>,
+        state_json: String,
+        block_count: u32,
+        now: i64,
+    },
+    Flush(mpsc::Sender<()>),
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IslandSnapshotInfo {
@@ -49,6 +62,7 @@ pub struct LoadedIslandSnapshot {
 pub struct IslandHistoryDb {
     conn: Arc<Mutex<Connection>>,
     path: PathBuf,
+    worker_tx: Arc<OnceLock<mpsc::SyncSender<HistoryJob>>>,
 }
 
 impl IslandHistoryDb {
@@ -94,7 +108,85 @@ impl IslandHistoryDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path: p,
+            worker_tx: Arc::new(OnceLock::new()),
         })
+    }
+
+    fn worker_sender(&self) -> &mpsc::SyncSender<HistoryJob> {
+        self.worker_tx.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<HistoryJob>(ASYNC_QUEUE_CAPACITY);
+            let db = self.clone();
+            let _ = std::thread::Builder::new()
+                .name("hf-island-history".to_owned())
+                .spawn(move || {
+                    while let Ok(job) = rx.recv() {
+                        match job {
+                            HistoryJob::Rolling {
+                                island_id,
+                                voxel_blob,
+                                state_json,
+                                block_count,
+                                now,
+                            } => {
+                                if let Err(err) = db.record_rolling_snapshot(
+                                    &island_id,
+                                    &voxel_blob,
+                                    &state_json,
+                                    block_count,
+                                    now,
+                                ) {
+                                    log::warn!(
+                                        "baf2 island_history: async rolling snapshot failed for {island_id}: {err}"
+                                    );
+                                }
+                            }
+                            HistoryJob::Flush(ack) => {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                });
+            tx
+        })
+    }
+
+    /// Non-blocking enqueue for 20 Hz tick-path rolling snapshots: offloads SHA-256 hashing,
+    /// SQLite WAL transaction, and orphan blob GC to the dedicated `hf-island-history` worker thread.
+    /// Never stalls the server tick loop (drops gracefully if the bounded queue is saturated).
+    pub fn enqueue_rolling_snapshot(
+        &self,
+        island_id: impl Into<String>,
+        voxel_blob: Vec<u8>,
+        state_json: String,
+        block_count: u32,
+        now: i64,
+    ) -> bool {
+        let job = HistoryJob::Rolling {
+            island_id: island_id.into(),
+            voxel_blob,
+            state_json,
+            block_count,
+            now,
+        };
+        match self.worker_sender().try_send(job) {
+            Ok(()) => true,
+            Err(mpsc::TrySendError::Full(_)) => {
+                log::warn!("baf2 island_history: async queue full ({ASYNC_QUEUE_CAPACITY}) — skipping non-critical rolling checkpoint");
+                false
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// Waits (bounded to 5 s) for all already-enqueued rolling snapshots to commit on graceful shutdown.
+    pub fn flush_pending(&self) {
+        let Some(tx) = self.worker_tx.get() else {
+            return;
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send(HistoryJob::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     #[allow(dead_code)]
@@ -447,6 +539,40 @@ mod tests {
         let loaded = hist.load_snapshot(pin1).unwrap().unwrap();
         assert_eq!(loaded.voxel_blob, b"voxel-v1");
         assert_eq!(loaded.block_count, 42);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_worker_commits_and_flushes_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "baf2-hist-async-test-{}",
+            crate::world_db::unix_now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hist = IslandHistoryDb::open(dir.join("island_history.sqlite")).unwrap();
+
+        let t0 = 1_700_100_000i64;
+        assert!(hist.enqueue_rolling_snapshot(
+            "isl_async",
+            b"voxel-async-v1".to_vec(),
+            r#"{"tier":3}"#.to_owned(),
+            99,
+            t0,
+        ));
+        assert!(hist.enqueue_rolling_snapshot(
+            "isl_async",
+            b"voxel-async-v2".to_vec(),
+            r#"{"tier":4}"#.to_owned(),
+            140,
+            t0 + 7 * 3600,
+        ));
+        hist.flush_pending();
+
+        let list = hist.list_snapshots("isl_async", 10).unwrap();
+        assert!(list.iter().any(|s| s.bucket == "1h" && s.block_count == 140));
+        assert!(list.iter().any(|s| s.bucket == "6h" && s.block_count == 99));
+        assert_eq!(hist.unique_blob_count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

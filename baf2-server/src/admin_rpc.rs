@@ -179,6 +179,31 @@ struct IslandProgressionRpcReq {
     reason: String,
 }
 
+#[derive(Deserialize)]
+struct VaultExportRpcReq {
+    #[serde(default = "default_true_rpc")]
+    include_island: bool,
+    #[serde(default = "default_true_rpc")]
+    include_inventory: bool,
+}
+
+fn default_true_rpc() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct VaultRestoreRpcReq {
+    #[serde(default)]
+    preset_id: String,
+    bundle: serde_json::Value,
+    #[serde(default = "default_true_rpc")]
+    restore_island: bool,
+    #[serde(default = "default_true_rpc")]
+    restore_inventory: bool,
+    #[serde(default)]
+    actor: String,
+}
+
 fn wait_for_sync_reply(
     reply: &crate::staff::RpcSyncReply,
     timeout: Duration,
@@ -989,6 +1014,64 @@ pub fn try_handle_admin_rpc(
             });
         }
         return Some(wait_for_sync_reply(&reply, Duration::from_secs(20)));
+    }
+
+    // 18. POST /internal/admin/player/{uuid}/vault-export (export Admin's home island + real survival inventory)
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/internal/admin/player/")
+        && let Some(raw_uuid) = rest.strip_suffix("/vault-export")
+    {
+        let Some(player_uuid) = parse_uuid_u128(raw_uuid) else {
+            return Some((400, serde_json::json!({ "error": "invalid player_uuid" })));
+        };
+        let req = serde_json::from_slice::<VaultExportRpcReq>(body).unwrap_or(VaultExportRpcReq {
+            include_island: true,
+            include_inventory: true,
+        });
+        let reply = new_rpc_sync_reply();
+        if let Ok(mut g) = ctx.staff.inner.lock() {
+            g.pending_rpc_actions
+                .push_back(StaffRpcAction::ExportAdminVaultWorld {
+                    player_uuid,
+                    include_island: req.include_island,
+                    include_inventory: req.include_inventory,
+                    reply: reply.clone(),
+                });
+        }
+        return Some(wait_for_sync_reply(&reply, Duration::from_secs(10)));
+    }
+
+    // 19. POST /internal/admin/player/{uuid}/vault-restore (manual restore of saved Admin island/inventory)
+    if method == "POST"
+        && let Some(rest) = path.strip_prefix("/internal/admin/player/")
+        && let Some(raw_uuid) = rest.strip_suffix("/vault-restore")
+    {
+        let Some(player_uuid) = parse_uuid_u128(raw_uuid) else {
+            return Some((400, serde_json::json!({ "error": "invalid player_uuid" })));
+        };
+        let Ok(req) = serde_json::from_slice::<VaultRestoreRpcReq>(body) else {
+            return Some((400, serde_json::json!({ "error": "invalid vault-restore payload" })));
+        };
+        let actor = if req.actor.trim().is_empty() {
+            "admin-web".to_owned()
+        } else {
+            req.actor.trim().to_owned()
+        };
+        let reply = new_rpc_sync_reply();
+        if let Ok(mut g) = ctx.staff.inner.lock() {
+            g.pending_rpc_actions
+                .push_back(StaffRpcAction::ApplyAdminVaultWorld {
+                    player_uuid,
+                    preset_id: req.preset_id,
+                    bundle: req.bundle,
+                    restore_island: req.restore_island,
+                    restore_inventory: req.restore_inventory,
+                    manual: true,
+                    actor,
+                    reply: Some(reply.clone()),
+                });
+        }
+        return Some(wait_for_sync_reply(&reply, Duration::from_secs(15)));
     }
 
     None

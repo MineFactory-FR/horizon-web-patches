@@ -415,10 +415,10 @@ impl Baf2Engine {
                                     ) {
                                         Ok(()) => {
                                             if let Some(hist) = shared_history() {
-                                                let _ = hist.record_rolling_snapshot(
-                                                    &job.island_id,
-                                                    &blob,
-                                                    &state_json,
+                                                let _ = hist.enqueue_rolling_snapshot(
+                                                    job.island_id.clone(),
+                                                    blob.clone(),
+                                                    state_json.clone(),
                                                     block_count,
                                                     world_db::unix_now(),
                                                 );
@@ -575,12 +575,12 @@ impl Baf2Engine {
                                 has_data,
                             )
                             .is_ok()
-                        && let (Some(hist), Some(blob)) = (shared_history(), blob_opt.as_deref())
+                        && let (Some(hist), Some(blob)) = (shared_history(), blob_opt)
                     {
-                        let _ = hist.record_rolling_snapshot(
-                            &job.island_id,
+                        let _ = hist.enqueue_rolling_snapshot(
+                            job.island_id.clone(),
                             blob,
-                            &state_json,
+                            state_json,
                             block_count,
                             world_db::unix_now(),
                         );
@@ -1616,6 +1616,39 @@ impl Baf2Engine {
                 let mut holograms = std::mem::take(&mut rt.holograms);
                 holograms.sync(host, &player_positions, desired);
                 rt.holograms = holograms;
+            }
+
+            // Hub v1: diff-sync Community Hub orientation holograms & Live Top-10 Podium (0 entities when empty)
+            let any_in_hub = active_players
+                .iter()
+                .any(|&p| player_dim_id(&*host, p) == DIM_HUB);
+            {
+                let mut rt = self.runtime.lock().unwrap();
+                if any_in_hub {
+                    if rt.hub_leaderboard_cached_tick == 0
+                        || tick.saturating_sub(rt.hub_leaderboard_cached_tick) >= 600
+                    {
+                        if let Some(db) = shared_world_db()
+                            && let Ok(rows) = db.leaderboard(10)
+                        {
+                            rt.hub_leaderboard_cache = rows;
+                        }
+                        rt.hub_leaderboard_cached_tick = tick.max(1);
+                    }
+                    let wilds_rem = rt
+                        .wilds
+                        .as_ref()
+                        .map(|w| w.reset_in_secs(world_db::unix_now()))
+                        .unwrap_or(10_800);
+                    let desired = build_hub_holograms(&rt.hub_leaderboard_cache, wilds_rem);
+                    let mut hub_holograms = std::mem::take(&mut rt.hub_holograms);
+                    hub_holograms.sync(host, true, desired);
+                    rt.hub_holograms = hub_holograms;
+                } else {
+                    let mut hub_holograms = std::mem::take(&mut rt.hub_holograms);
+                    hub_holograms.sync(host, false, Vec::new());
+                    rt.hub_holograms = hub_holograms;
+                }
             }
         }
 

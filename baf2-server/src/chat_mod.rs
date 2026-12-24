@@ -159,10 +159,36 @@ impl ChatModerationState {
     }
 }
 
+const OFFICIAL_DISCORD_INVITE_CODE: &str = "csyzd2wrbz";
+
+fn is_official_discord_invite(after_prefix: &str) -> bool {
+    let code: String = after_prefix
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    code == OFFICIAL_DISCORD_INVITE_CODE
+}
+
+fn is_allowed_host(host: &str) -> bool {
+    let clean = host
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['.', ',', '!', '?', ';', ')', ']', '>']);
+    clean == "minefactory.fr" || clean.ends_with(".minefactory.fr")
+}
+
 fn contains_blocked_external_link(raw: &str) -> bool {
     let low = raw.to_ascii_lowercase();
-    if low.contains("discord.gg/") || low.contains("discord.com/invite/") {
-        return true;
+    for invite_prefix in ["discord.gg/", "discord.com/invite/"] {
+        let mut rest = low.as_str();
+        while let Some(idx) = rest.find(invite_prefix) {
+            let after = &rest[idx + invite_prefix.len()..];
+            if !is_official_discord_invite(after) {
+                return true;
+            }
+            rest = after;
+        }
     }
     for scheme in ["http://", "https://", "www."] {
         let mut rest = low.as_str();
@@ -170,9 +196,17 @@ fn contains_blocked_external_link(raw: &str) -> bool {
             let after = &rest[idx + scheme.len()..];
             let host: String = after
                 .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '/')
+                .take_while(|c| !c.is_whitespace() && *c != '/' && *c != '?' && *c != '#')
                 .collect();
-            if !host.ends_with("minefactory.fr") {
+            let is_official_discord_url = (host == "discord.gg"
+                && after
+                    .strip_prefix("discord.gg/")
+                    .is_some_and(is_official_discord_invite))
+                || ((host == "discord.com" || host == "www.discord.com")
+                    && after
+                        .strip_prefix(&format!("{host}/invite/"))
+                        .is_some_and(is_official_discord_invite));
+            if !is_allowed_host(&host) && !is_official_discord_url {
                 return true;
             }
             rest = after;
@@ -208,13 +242,33 @@ mod tests {
             ChatDecision::Allow
         );
 
-        // External link blocked, minefactory.fr allowed
+        // External link & lookalike domain blocked, minefactory.fr & official Minefactory Discord allowed
         assert!(matches!(
             cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "join https://evil.example/free", 1010),
             ChatDecision::Block { category: "link_filter", .. }
         ));
+        assert!(matches!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "phish https://evilminefactory.fr/login", 1010),
+            ChatDecision::Block { category: "link_filter", .. }
+        ));
+        assert!(matches!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "venez discord.gg/spam123", 1010),
+            ChatDecision::Block { category: "link_filter", .. }
+        ));
+        assert!(matches!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "https://discord.gg/CSyzd2wRBZfake", 1010),
+            ChatDecision::Block { category: "link_filter", .. }
+        ));
         assert_eq!(
             cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "wiki https://minefactory.fr/wiki", 1010),
+            ChatDecision::Allow
+        );
+        assert_eq!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "rejoins https://discord.gg/CSyzd2wRBZ !", 1016),
+            ChatDecision::Allow
+        );
+        assert_eq!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "discord.gg/CSyzd2wRBZ", 1022),
             ChatDecision::Allow
         );
 

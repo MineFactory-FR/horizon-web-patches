@@ -356,6 +356,8 @@ pub fn creature_loot(biome: u8, elite: bool, roll: u64) -> Vec<Loot> {
 /// Creatures a player is paid for per cycle. Past it a kill leaves nothing: what the Wild
 /// gives is counted per player (`docs/WORLDS.md`, D-10), creatures included.
 pub const KILL_LOOT_PER_CYCLE: u32 = 60;
+/// Upper bound on persisted expedition streaks so long-lived worlds stay bounded in memory & SQLite.
+pub const MAX_TRACKED_STREAKS: usize = 4096;
 
 /// Creatures that roam near one player outside the monuments, by biome: more where PvP is on.
 pub const fn ambient_budget(biome: u8) -> usize {
@@ -379,13 +381,37 @@ pub struct ExpeditionBook {
 }
 
 impl ExpeditionBook {
-    /// A new cycle pays kills again. The streaks stay.
+    /// A new cycle pays kills again. The streaks stay (zero entries pruned and capped).
     pub fn begin_cycle(&mut self, seed: i64) {
         if self.cycle_seed != seed {
             self.cycle_seed = seed;
             self.unsaved |= !self.kills.is_empty();
             self.kills.clear();
+            self.prune_streaks(MAX_TRACKED_STREAKS);
         }
+    }
+
+    /// Removes zero-streak entries and bounds `streaks` to `max_entries` (keeping highest streaks).
+    pub fn prune_streaks(&mut self, max_entries: usize) {
+        let before = self.streaks.len();
+        self.streaks.retain(|_, v| *v > 0);
+        if self.streaks.len() > max_entries {
+            let mut entries: Vec<(u128, u32)> = self.streaks.iter().map(|(&k, &v)| (k, v)).collect();
+            entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            entries.truncate(max_entries);
+            self.streaks = entries.into_iter().collect();
+        }
+        if self.streaks.len() != before {
+            self.unsaved = true;
+        }
+    }
+
+    /// Removes a deleted/expired player's expedition state from the book.
+    #[allow(dead_code)]
+    pub fn remove_player(&mut self, player: u128) {
+        let removed_s = self.streaks.remove(&player).is_some();
+        let removed_k = self.kills.remove(&player).is_some();
+        self.unsaved |= removed_s || removed_k;
     }
 
     pub fn streak(&self, player: u128) -> u32 {
@@ -396,8 +422,12 @@ impl ExpeditionBook {
     pub fn chest_opened(&mut self, player: u128) -> u32 {
         let streak = self.streaks.entry(player).or_insert(0);
         *streak = streak.saturating_add(1);
+        let val = *streak;
+        if self.streaks.len() > MAX_TRACKED_STREAKS {
+            self.prune_streaks(MAX_TRACKED_STREAKS);
+        }
         self.unsaved = true;
-        *streak
+        val
     }
 
     /// The player died in the Wild. Returns the streak they lost.
@@ -481,10 +511,10 @@ impl ExpeditionBook {
                 continue;
             };
             match tag {
-                "s" => {
+                "s" if count > 0 => {
                     book.streaks.insert(player, count);
                 }
-                "k" => {
+                "k" if count > 0 => {
                     book.kills.insert(player, count.min(KILL_LOOT_PER_CYCLE));
                 }
                 _ => {}
@@ -817,5 +847,23 @@ mod tests {
         assert_eq!(book.streak(2), 5);
         assert_eq!(book.kills.get(&1), None);
         assert_eq!(book.kills.get(&2), Some(&7));
+    }
+
+    #[test]
+    fn prune_streaks_drops_zeros_and_keeps_highest_within_cap() {
+        let mut book = ExpeditionBook::from_text("v1 9\ns 00000000000000000000000000000001 0\ns 00000000000000000000000000000002 4\n");
+        assert_eq!(book.streaks.len(), 1);
+        assert_eq!(book.streak(2), 4);
+        book.streaks.insert(10, 0);
+        book.streaks.insert(11, 1);
+        book.streaks.insert(12, 9);
+        book.streaks.insert(13, 3);
+        book.prune_streaks(2);
+        assert_eq!(book.streaks.len(), 2);
+        assert_eq!(book.streak(12), 9);
+        assert_eq!(book.streak(2), 4);
+        assert_eq!(book.streak(11), 0);
+        book.remove_player(12);
+        assert_eq!(book.streak(12), 0);
     }
 }

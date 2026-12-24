@@ -1,6 +1,6 @@
-//! Tab 4 — Islands & 5-Point Snapshots Browser (Admin Only):
-//! Search, quick-select current island, Pin Snapshot, Quarantine ON/OFF, Unload, Clone to Lab,
-//! Reset T1 (+Pin Auto) with inline 5s confirm, and Rollback any snapshot.
+//! Tab 5 — `Îles` (Admin Only):
+//! Search, quick-select island underfoot, Pin Snapshot, Quarantine ON/OFF, Unload, Clone to Lab,
+//! Reset T1 (+Pin Auto) with inline 5s confirm, Snapshots & Rollback, Core Tier & Quests.
 
 use super::{
     AdminAction, AdminInputField, draw_admin_input, draw_badge, draw_clipped_button,
@@ -10,13 +10,16 @@ use super::{
 use crate::{
     BX_CYAN, BX_DANGER_RED, BX_GOLD, BX_SAFE_GREEN, BX_TEXT_MUTED, ButtonAction,
     BxButtonStyle, ClientUiState, HitButton, MC_BG_LIGHT, MC_TEXT_DARK, MC_TEXT_SUB,
-    draw_mc_stone_card, draw_scaled_text, truncate_str,
+    draw_item_id, draw_mc_stone_card, draw_scaled_text, truncate_str,
 };
-use horizon_baf2_proto::{AdminUiAction, STAFF_QUICK_REASONS_ISLANDS, StaffHudState, UiAction};
-use mod_api::{DrawContext, Text};
+use horizon_baf2_proto::{
+    AdminUiAction, MAIN_QUESTS, SIDE_QUESTS, STAFF_QUICK_REASONS_ISLANDS, StaffHudState, UiAction,
+};
+use mod_api::{ClientHost, DrawContext, Text};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_islands_tab(
+    host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
     staff: &StaffHudState,
     st: &ClientUiState,
@@ -59,7 +62,7 @@ pub(super) fn render_islands_tab(
     }
     cy += 19.0;
 
-    // Contextual audit reason chips + editable reason input
+    // Isolated audit reason chips + editable reason input for Islands
     let chips_h = draw_quick_reason_chips(
         draw,
         buttons,
@@ -69,7 +72,8 @@ pub(super) fn render_islands_tab(
         cy,
         iw,
         STAFF_QUICK_REASONS_ISLANDS,
-        &st.admin.reason_input,
+        &st.admin.island_reason,
+        AdminInputField::IslandReason,
     );
     cy += chips_h + 3.0;
     draw_admin_input(
@@ -78,10 +82,10 @@ pub(super) fn render_islands_tab(
         mouse,
         clip,
         [ix, cy, iw, 14.0],
-        AdminInputField::Reason,
-        &st.admin.reason_input,
-        "Motif d'audit (Pin / Quarantaine / Rollback / Reset)…",
-        st.admin.focused == AdminInputField::Reason,
+        AdminInputField::IslandReason,
+        &st.admin.island_reason,
+        "Motif d'audit Île (Pin / Quarantaine / Rollback / Reset / Progression)…",
+        st.admin.focused == AdminInputField::IslandReason,
         st.tick_counter,
     );
     cy += 18.0;
@@ -176,11 +180,11 @@ pub(super) fn render_islands_tab(
         }
     }
 
-    // Selected Island Action Bar + Snapshots List
+    // Selected Island Action Bar + Snapshots List + Island Progression (Core Tier & Quests)
     if let Some(ref sel_id) = active_island_id {
         let sel_entry = staff.islands_list.iter().find(|i| i.island_id == *sel_id);
         let quarantined = sel_entry.is_some_and(|i| i.quarantined);
-        let reason = st.admin.effective_reason("Intervention Staff Console");
+        let reason = st.admin.effective_island_reason("Intervention Console Staff");
 
         cy += 4.0;
         draw_section_title(draw, clip, ix, cy, &format!("Actions Île : {sel_id}"));
@@ -316,6 +320,98 @@ pub(super) fn render_islands_tab(
                             snapshot_id: snap.id,
                             reason: reason.clone(),
                         },
+                    );
+                }
+                cy += 20.0;
+            }
+        }
+
+        // Consolidated Island Progression (Core Tier + Quests) for `sel_id`
+        cy += 5.0;
+        draw_section_title(draw, clip, ix, cy, &format!("Progression Île : {sel_id} (Core Tier & Quêtes)"));
+        cy += 11.0;
+        let tier_w = ((iw - 12.0) / 5.0).floor();
+        for (i, tier) in [1u32, 4, 8, 12, 15].iter().enumerate() {
+            draw_clipped_button(
+                draw,
+                buttons,
+                mouse,
+                clip,
+                [ix + (i as f32) * (tier_w + 3.0), cy, tier_w, 15.0],
+                &format!("Core T{tier}"),
+                BxButtonStyle::PrimaryBlue,
+                false,
+                Some(ButtonAction::Send(UiAction::Admin(
+                    AdminUiAction::IslandSetCoreTier {
+                        island_id: sel_id.clone(),
+                        tier: *tier,
+                        reason: reason.clone(),
+                    },
+                ))),
+            );
+        }
+        cy += 19.0;
+
+        draw_admin_input(
+            draw,
+            buttons,
+            mouse,
+            clip,
+            [ix, cy, iw, 14.0],
+            AdminInputField::ProgSearch,
+            &st.admin.prog_search,
+            "Filtrer une quête à valider sur cette île…",
+            st.admin.focused == AdminInputField::ProgSearch,
+            st.tick_counter,
+        );
+        cy += 17.0;
+
+        let pq = st.admin.prog_search.trim().to_ascii_lowercase();
+        let quests: Vec<_> = MAIN_QUESTS
+            .iter()
+            .chain(SIDE_QUESTS.iter())
+            .filter(|qd| {
+                pq.is_empty()
+                    || qd.id.to_ascii_lowercase().contains(&pq)
+                    || qd.title.to_ascii_lowercase().contains(&pq)
+            })
+            .take(10)
+            .collect();
+        if quests.is_empty() {
+            draw_empty_monitor(draw, clip, [ix, cy, iw, 18.0], "Aucune quête correspondante.");
+            cy += 21.0;
+        } else {
+            for qd in quests {
+                let row = [ix, cy, iw, 18.0];
+                if rect_visible_in(row, clip) {
+                    draw_mc_stone_card(draw, row, Some(MC_BG_LIGHT), None, None);
+                    draw_item_id(host, draw, qd.reward_item, [row[0] + 3.0, row[1] + 2.0], 14.0);
+                    let lbl = format!("T{} · {} ({})", qd.phase, qd.title, qd.id);
+                    draw_scaled_text(
+                        draw,
+                        &truncate_str(&lbl, 40),
+                        [row[0] + 20.0, row[1] + 5.0],
+                        0.64,
+                        MC_TEXT_DARK,
+                        false,
+                        false,
+                    );
+                    draw_clipped_button(
+                        draw,
+                        buttons,
+                        mouse,
+                        clip,
+                        [row[0] + iw - 48.0, row[1] + 2.5, 44.0, 13.0],
+                        "Valider",
+                        BxButtonStyle::PrimaryGreen,
+                        false,
+                        Some(ButtonAction::Send(UiAction::Admin(
+                            AdminUiAction::IslandGrantQuest {
+                                island_id: sel_id.clone(),
+                                quest_id: qd.id.to_owned(),
+                                reason: reason.clone(),
+                            },
+                        ))),
                     );
                 }
                 cy += 20.0;

@@ -859,6 +859,35 @@ impl Baf2Engine {
         if first_time {
             grant_starter_kit(host, player);
         }
+        // Admin Anti-Reset Vault (`/data/admin-vault`): fetch live summary for the in-game `Moi`
+        // tab on every Admin login, and trigger one-time post-reset auto-restore when saved island
+        // or inventory exists and has not yet been restored in the current world lifecycle.
+        if effective_role.is_admin() {
+            let bridge = crate::gateway_bridge::shared_gateway_bridge();
+            let _ = bridge.enqueue_vault_status_fetch(event.player);
+            let (preset_id_opt, vault_flags) = self.staff.admin_vault_login_hints(event.player);
+            let want_island = (vault_flags & (1 << 1)) != 0;
+            let want_inventory = (vault_flags & (1 << 2)) != 0;
+            if (want_island || want_inventory)
+                && let Some(db) = shared_world_db()
+            {
+                let pid = preset_id_opt.unwrap_or_else(|| uuid_dashed.clone());
+                let marker_key = format!("admin_vault_restored:{pid}");
+                let already_restored = db.get_meta(&marker_key).ok().flatten().is_some();
+                let island_pristine = home_island_row
+                    .as_ref()
+                    .is_none_or(|isl| !isl.has_relevant_data && isl.core_tier <= 1);
+                if !already_restored && island_pristine {
+                    let _ = bridge.enqueue_vault_world_fetch(
+                        event.player,
+                        pid,
+                        want_island,
+                        want_inventory,
+                        false,
+                    );
+                }
+            }
+        }
         // P0-26: Restore any death-saved items persisted across a crash/restart!
         if let Some((_, items)) = persisted_death_restore {
             for it in items {
@@ -1052,6 +1081,9 @@ impl Baf2Engine {
         self.flush_all_online_player_locations(&*host, false);
         // ADR-0012 durability guard: synchronously ACID-commit every loaded active island on clean shutdown!
         let committed = self.flush_all_active_islands(host);
+        if let Some(hist) = shared_history() {
+            hist.flush_pending();
+        }
         save_wilds_harvest(&mut self.runtime.lock().unwrap());
         log::info!(
             "baf2_engine: graceful shutdown flushed {committed} active island(s) to baf2-world.sqlite."

@@ -1,270 +1,23 @@
-//! Tab 6 (World, Weather, Solar Pop Skies & Island Progression: Core Tier / Quests / Achievements)
-//! and Tab 7 (Emergency Kill Switches, Custom HUD Broadcast & Top-5 Island Tick Telemetry).
+//! Tab 6 — `Serveur` (Global Scope):
+//! - Moderator & Admin: Private Staff Chat (`/sc`) & Global Chat Slowmode.
+//! - Admin Only: Economy Kill Switches (`/trade`, `/claim_recovery`), Global Server Weather,
+//!   The Wilds Regeneration, Live Server HUD Alert Broadcast & Top-5 Island Tick Telemetry.
 
 use super::{
     AdminAction, AdminInputField, draw_admin_input, draw_clipped_button,
-    draw_clipped_confirm_button, draw_empty_monitor, draw_section_title, rect_visible_in,
+    draw_clipped_confirm_button, draw_section_title, rect_visible_in,
 };
 use crate::{
     BX_CYAN, BX_DANGER_RED, BX_GOLD, BX_TEXT_MUTED, BX_TEXT_WHITE, ButtonAction, BxButtonStyle,
-    ClientUiState, HitButton, MC_BG_LIGHT, MC_MONITOR_BG, MC_MONITOR_BORDER, MC_TEXT_DARK,
-    MC_TEXT_SUB, draw_item_id, draw_mc_stone_card, draw_rect_outline, draw_scaled_text,
-    truncate_str,
+    ClientUiState, HitButton, MC_MONITOR_BG, MC_MONITOR_BORDER, MC_TEXT_SUB, draw_rect_outline,
+    draw_scaled_text, truncate_str,
 };
-use horizon_baf2_proto::{
-    AdminUiAction, BAF2_ACHIEVEMENTS, MAIN_QUESTS, SIDE_QUESTS, StaffHudState, UiAction,
-};
-use mod_api::{ClientHost, DrawContext, Text};
+use horizon_baf2_proto::{AdminUiAction, StaffHudState, UiAction};
+use mod_api::{DrawContext, Text};
 
-/// Tab 6 — Local Weather, 6 Solar Pop Skies, Core Tier Stepper, Searchable Quests & Achievements.
+/// Tab 6 — Global Server Controls, Staff Chat, Economy Kill Switches, Global Weather & HUD Alerts.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_world_quests_tab(
-    host: &dyn ClientHost,
-    draw: &mut dyn DrawContext,
-    staff: &StaffHudState,
-    st: &ClientUiState,
-    buttons: &mut Vec<HitButton>,
-    mouse: [f32; 2],
-    inner: [f32; 4],
-    clip: [f32; 4],
-    scroll: f32,
-) -> (f32, Option<Vec<Text>>) {
-    let [ix, iy, iw, _] = inner;
-    let mut cy = iy - scroll;
-
-    // Local Weather Controls
-    draw_section_title(draw, clip, ix, cy, "Météo Locale (Dimension courante)");
-    cy += 11.0;
-    let ww3 = ((iw - 6.0) / 3.0).floor();
-    for (mode, lbl) in [(0u8, "Clair"), (1, "Pluie"), (2, "Orage")] {
-        draw_clipped_button(
-            draw,
-            buttons,
-            mouse,
-            clip,
-            [ix + (mode as f32) * (ww3 + 3.0), cy, ww3, 16.0],
-            lbl,
-            if staff.weather_mode == mode { BxButtonStyle::PrimaryGold } else { BxButtonStyle::Secondary },
-            false,
-            Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::SetWeather(mode)))),
-        );
-    }
-    cy += 20.0;
-
-    // 6 Solar Pop Skies
-    draw_section_title(draw, clip, ix, cy, "Heure Locale & 6 Ciels Solar Pop");
-    cy += 11.0;
-    let tw6 = ((iw - 15.0) / 6.0).floor();
-    let skies: [(&str, i64); 6] = [
-        ("Aube", 23_468),
-        ("Zénith", 6_000),
-        ("Doré", 11_960),
-        ("Coucher", 12_557),
-        ("Crép.", 13_396),
-        ("Nuit", 14_117),
-    ];
-    for (i, &(lbl, ticks)) in skies.iter().enumerate() {
-        draw_clipped_button(
-            draw,
-            buttons,
-            mouse,
-            clip,
-            [ix + (i as f32) * (tw6 + 3.0), cy, tw6, 15.0],
-            lbl,
-            BxButtonStyle::Secondary,
-            false,
-            Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::SetLocalTime(ticks)))),
-        );
-    }
-    cy += 20.0;
-
-    // Target Island Core Tier Stepper
-    let target_island = st
-        .admin
-        .selected_island_id
-        .as_deref()
-        .or(staff.selected_island_id.as_deref())
-        .or(staff.current_island_id.as_deref())
-        .map(str::to_owned);
-    let reason = st.admin.effective_reason("Support progression Staff");
-
-    draw_section_title(
-        draw,
-        clip,
-        ix,
-        cy,
-        &format!(
-            "Progression Île : {}",
-            target_island.as_deref().unwrap_or("(Sélectionner une île dans 5. Îles)")
-        ),
-    );
-    cy += 11.0;
-    let tier_w = ((iw - 12.0) / 5.0).floor();
-    for (i, tier) in [1u32, 4, 8, 12, 15].iter().enumerate() {
-        draw_clipped_button(
-            draw,
-            buttons,
-            mouse,
-            clip,
-            [ix + (i as f32) * (tier_w + 3.0), cy, tier_w, 15.0],
-            &format!("Core T{tier}"),
-            BxButtonStyle::PrimaryBlue,
-            target_island.is_none(),
-            target_island.as_ref().map(|isl| {
-                ButtonAction::Send(UiAction::Admin(AdminUiAction::IslandSetCoreTier {
-                    island_id: isl.clone(),
-                    tier: *tier,
-                    reason: reason.clone(),
-                }))
-            }),
-        );
-    }
-    cy += 20.0;
-
-    // Searchable Quests + Achievements filter
-    draw_admin_input(
-        draw,
-        buttons,
-        mouse,
-        clip,
-        [ix, cy, iw, 14.0],
-        AdminInputField::ProgSearch,
-        &st.admin.prog_search,
-        "Filtrer une quête ou un succès par titre / ID…",
-        st.admin.focused == AdminInputField::ProgSearch,
-        st.tick_counter,
-    );
-    cy += 18.0;
-
-    let q = st.admin.prog_search.trim().to_ascii_lowercase();
-
-    // Quests catalog (MAIN + SIDE)
-    draw_section_title(draw, clip, ix, cy, "Valider une Quête sur l'île cible");
-    cy += 11.0;
-    let quests: Vec<_> = MAIN_QUESTS
-        .iter()
-        .chain(SIDE_QUESTS.iter())
-        .filter(|qd| {
-            q.is_empty()
-                || qd.id.to_ascii_lowercase().contains(&q)
-                || qd.title.to_ascii_lowercase().contains(&q)
-        })
-        .take(10)
-        .collect();
-    if quests.is_empty() {
-        draw_empty_monitor(draw, clip, [ix, cy, iw, 18.0], "Aucune quête correspondante.");
-        cy += 21.0;
-    } else {
-        for qd in quests {
-            let row = [ix, cy, iw, 18.0];
-            if rect_visible_in(row, clip) {
-                draw_mc_stone_card(draw, row, Some(MC_BG_LIGHT), None, None);
-                draw_item_id(host, draw, qd.reward_item, [row[0] + 3.0, row[1] + 2.0], 14.0);
-                let lbl = format!("T{} · {} ({})", qd.phase, qd.title, qd.id);
-                draw_scaled_text(
-                    draw,
-                    &truncate_str(&lbl, 40),
-                    [row[0] + 20.0, row[1] + 5.0],
-                    0.64,
-                    MC_TEXT_DARK,
-                    false,
-                    false,
-                );
-                draw_clipped_button(
-                    draw,
-                    buttons,
-                    mouse,
-                    clip,
-                    [row[0] + iw - 48.0, row[1] + 2.5, 44.0, 13.0],
-                    "Valider",
-                    BxButtonStyle::PrimaryGreen,
-                    target_island.is_none(),
-                    target_island.as_ref().map(|isl| {
-                        ButtonAction::Send(UiAction::Admin(AdminUiAction::IslandGrantQuest {
-                            island_id: isl.clone(),
-                            quest_id: qd.id.to_owned(),
-                            reason: reason.clone(),
-                        }))
-                    }),
-                );
-            }
-            cy += 20.0;
-        }
-    }
-
-    cy += 4.0;
-    let ach_target = st
-        .admin
-        .selected_player
-        .clone()
-        .or_else(|| staff.online_roster.first().map(|p| p.name.clone()));
-    draw_section_title(
-        draw,
-        clip,
-        ix,
-        cy,
-        &format!(
-            "Débloquer un Succès (Joueur : {})",
-            ach_target.as_deref().unwrap_or("Sélectionner dans 1. Joueurs")
-        ),
-    );
-    cy += 11.0;
-    let achs: Vec<_> = BAF2_ACHIEVEMENTS
-        .iter()
-        .filter(|a| {
-            q.is_empty()
-                || a.id.to_ascii_lowercase().contains(&q)
-                || a.title.to_ascii_lowercase().contains(&q)
-        })
-        .take(10)
-        .collect();
-    if achs.is_empty() {
-        draw_empty_monitor(draw, clip, [ix, cy, iw, 18.0], "Aucun succès correspondant.");
-        cy += 21.0;
-    } else {
-        for ach in achs {
-            let row = [ix, cy, iw, 18.0];
-            if rect_visible_in(row, clip) {
-                draw_mc_stone_card(draw, row, Some(MC_BG_LIGHT), None, Some(BX_GOLD));
-                draw_item_id(host, draw, ach.icon_item, [row[0] + 3.0, row[1] + 2.0], 14.0);
-                let lbl = format!("{} ({})", ach.title, ach.id);
-                draw_scaled_text(
-                    draw,
-                    &truncate_str(&lbl, 40),
-                    [row[0] + 20.0, row[1] + 5.0],
-                    0.64,
-                    MC_TEXT_DARK,
-                    false,
-                    false,
-                );
-                draw_clipped_button(
-                    draw,
-                    buttons,
-                    mouse,
-                    clip,
-                    [row[0] + iw - 54.0, row[1] + 2.5, 50.0, 13.0],
-                    "Débloquer",
-                    BxButtonStyle::PrimaryGold,
-                    ach_target.is_none(),
-                    ach_target.as_ref().map(|t| {
-                        ButtonAction::Send(UiAction::Admin(AdminUiAction::IslandUnlockAchievement {
-                            target: t.clone(),
-                            achievement_id: ach.id.to_owned(),
-                            reason: reason.clone(),
-                        }))
-                    }),
-                );
-            }
-            cy += 20.0;
-        }
-    }
-
-    ((cy + scroll - iy).max(10.0), None)
-}
-
-/// Tab 7 — Emergency Kill Switches, Wilds Reset, Custom HUD Broadcast & Top-5 Island Tick Monitor.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn render_ops_emergency_tab(
+pub(super) fn render_server_tab(
     draw: &mut dyn DrawContext,
     staff: &StaffHudState,
     st: &ClientUiState,
@@ -278,9 +31,68 @@ pub(super) fn render_ops_emergency_tab(
     let mut cy = iy - scroll;
     let half = ((iw - 6.0) * 0.5).floor();
 
-    draw_section_title(draw, clip, ix, cy, "Coupe-Circuits d'Urgence & Protections Économie");
+    // -------------------------------------------------------------------------
+    // 1. Chat Staff Privé (`/sc`) & Slowmode Chat Global (Moderator + Admin)
+    // -------------------------------------------------------------------------
+    draw_section_title(draw, clip, ix, cy, "Chat Staff Privé (/sc · visible Staff uniquement)");
     cy += 11.0;
+    let chat_w = (iw - 58.0).max(80.0);
+    draw_admin_input(
+        draw,
+        buttons,
+        mouse,
+        clip,
+        [ix, cy, chat_w, 15.0],
+        AdminInputField::StaffChat,
+        &st.admin.staff_chat_input,
+        "Message Staff (/sc) + Entrée…",
+        st.admin.focused == AdminInputField::StaffChat,
+        st.tick_counter,
+    );
+    draw_clipped_button(
+        draw,
+        buttons,
+        mouse,
+        clip,
+        [ix + chat_w + 4.0, cy, iw - chat_w - 4.0, 15.0],
+        "Envoyer",
+        BxButtonStyle::PrimaryBlue,
+        st.admin.staff_chat_input.trim().is_empty(),
+        Some(ButtonAction::Admin(AdminAction::SendStaffChatNow)),
+    );
+    cy += 20.0;
 
+    draw_section_title(draw, clip, ix, cy, "Modération Chat Global");
+    cy += 11.0;
+    draw_clipped_button(
+        draw,
+        buttons,
+        mouse,
+        clip,
+        [ix, cy, iw, 17.0],
+        &format!(
+            "Slowmode Chat Global : {}s (cliquer pour basculer 0 → 3 → 5 → 10 → 30s)",
+            staff.slowmode_secs
+        ),
+        if staff.slowmode_secs > 0 {
+            BxButtonStyle::PrimaryGold
+        } else {
+            BxButtonStyle::Secondary
+        },
+        false,
+        Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::CycleSlowmode))),
+    );
+    cy += 22.0;
+
+    if !staff.role.is_admin() {
+        return ((cy + scroll - iy).max(10.0), None);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Coupe-Circuits Économie (Admin Only)
+    // -------------------------------------------------------------------------
+    draw_section_title(draw, clip, ix, cy, "Coupe-Circuits Économie (Effet immédiat serveur)");
+    cy += 11.0;
     draw_clipped_button(
         draw,
         buttons,
@@ -298,71 +110,65 @@ pub(super) fn render_ops_emergency_tab(
         mouse,
         clip,
         [ix + half + 6.0, cy, half, 17.0],
-        if staff.recovery_claim_enabled { "/claim_recovery : ACTIF" } else { "/claim_recovery : COUPÉ" },
-        if staff.recovery_claim_enabled { BxButtonStyle::PrimaryGreen } else { BxButtonStyle::DangerRed },
+        if staff.recovery_claim_enabled {
+            "/claim_recovery : ACTIF"
+        } else {
+            "/claim_recovery : COUPÉ"
+        },
+        if staff.recovery_claim_enabled {
+            BxButtonStyle::PrimaryGreen
+        } else {
+            BxButtonStyle::DangerRed
+        },
         false,
-        Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::ToggleRecoveryClaimEnabled))),
+        Some(ButtonAction::Send(UiAction::Admin(
+            AdminUiAction::ToggleRecoveryClaimEnabled,
+        ))),
     );
-    cy += 20.0;
+    cy += 22.0;
 
-    draw_clipped_button(
-        draw,
-        buttons,
-        mouse,
-        clip,
-        [ix, cy, half, 17.0],
-        &format!("Slowmode Chat : {}s", staff.slowmode_secs),
-        if staff.slowmode_secs > 0 { BxButtonStyle::PrimaryGold } else { BxButtonStyle::Secondary },
-        false,
-        Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::CycleSlowmode))),
-    );
+    // -------------------------------------------------------------------------
+    // 3. Météo Serveur (Globale) & Régénération The Wilds (Admin Only)
+    // -------------------------------------------------------------------------
+    draw_section_title(draw, clip, ix, cy, "Météo Serveur (Globale) & The Wilds");
+    cy += 11.0;
+    let ww3 = ((iw - 6.0) / 3.0).floor();
+    for (mode, lbl) in [(0u8, "Clair"), (1, "Pluie"), (2, "Orage")] {
+        draw_clipped_button(
+            draw,
+            buttons,
+            mouse,
+            clip,
+            [ix + (mode as f32) * (ww3 + 3.0), cy, ww3, 15.0],
+            lbl,
+            if staff.weather_mode == mode {
+                BxButtonStyle::PrimaryGold
+            } else {
+                BxButtonStyle::Secondary
+            },
+            false,
+            Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::SetWeather(mode)))),
+        );
+    }
+    cy += 18.0;
     draw_clipped_confirm_button(
         draw,
         buttons,
         mouse,
         clip,
-        [ix + half + 6.0, cy, half, 17.0],
-        "Régénérer The Wilds",
+        [ix, cy, iw, 16.0],
+        "Régénérer The Wilds maintenant (Alerte HUD + Transit sécurisé)",
         BxButtonStyle::PrimaryGold,
         false,
         "Régénérer The Wilds (Alerte HUD + Transit)".into(),
         AdminUiAction::TriggerWildsReset,
     );
-    cy += 20.0;
+    cy += 21.0;
 
-    draw_clipped_button(
-        draw,
-        buttons,
-        mouse,
-        clip,
-        [ix, cy, half, 17.0],
-        "Pin Île Courante",
-        BxButtonStyle::PrimaryBlue,
-        false,
-        Some(ButtonAction::Send(UiAction::Admin(
-            AdminUiAction::PinCurrentIslandSnapshot {
-                reason: st.admin.effective_reason("Pin rapide Secours Staff"),
-            },
-        ))),
-    );
-    draw_clipped_confirm_button(
-        draw,
-        buttons,
-        mouse,
-        clip,
-        [ix + half + 6.0, cy, half, 17.0],
-        "Reset Île Courante (+Pin)",
-        BxButtonStyle::DangerRed,
-        false,
-        "Reset Île Courante vers T1 (+Pin pré-reset)".into(),
-        AdminUiAction::ResetCurrentIslandWithBackup {
-            reason: st.admin.effective_reason("Reset Île via Console Staff"),
-        },
-    );
-    cy += 23.0;
-
-    // Custom HUD Alert Broadcast
-    draw_section_title(draw, clip, ix, cy, "Bannière Alerte HUD Serveur (Temps réel)");
+    // -------------------------------------------------------------------------
+    // 4. Bannière Alerte HUD Serveur (Temps réel)
+    // -------------------------------------------------------------------------
+    draw_section_title(draw, clip, ix, cy, "Bannière Alerte HUD Serveur (Tous les joueurs)");
     cy += 11.0;
     draw_admin_input(
         draw,
@@ -443,7 +249,9 @@ pub(super) fn render_ops_emergency_tab(
     );
     cy += 21.0;
 
-    // Top-5 Island Tick Telemetry Monitor
+    // -------------------------------------------------------------------------
+    // 5. Top-5 Island Tick Telemetry Monitor
+    // -------------------------------------------------------------------------
     let mon_h = 64.0;
     let box_r = [ix, cy, iw, mon_h];
     if rect_visible_in(box_r, clip) {
@@ -470,7 +278,13 @@ pub(super) fn render_ops_emergency_tab(
             );
         } else {
             for (i, (id, ms)) in staff.top_islands.iter().take(5).enumerate() {
-                let col = if *ms > 8.0 { BX_DANGER_RED } else if *ms > 4.0 { BX_GOLD } else { BX_TEXT_WHITE };
+                let col = if *ms > 8.0 {
+                    BX_DANGER_RED
+                } else if *ms > 4.0 {
+                    BX_GOLD
+                } else {
+                    BX_TEXT_WHITE
+                };
                 draw_scaled_text(
                     draw,
                     &format!("• {} : {:.2} ms/tick", truncate_str(id, 30), ms),

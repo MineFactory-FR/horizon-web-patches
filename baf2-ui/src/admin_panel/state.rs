@@ -1,19 +1,23 @@
-//! State, text inputs, inline 5-second destructive confirmation & action dispatcher for
-//! the full-frame native In-Game Admin Console V2 (`ModalKind::AdminPanel`, default `V`).
+//! State, isolated text inputs, Anti-Reset Vault toggles, inline 5-second destructive
+//! confirmation & action dispatcher for the native In-Game Admin Console (`ModalKind::AdminPanel`, `V`).
 
-use horizon_baf2_proto::{AdminUiAction, UiAction};
+use horizon_baf2_proto::{AdminUiAction, StaffVaultSummary, UiAction};
 
-/// Active editable text field inside `ModalKind::AdminPanel`.
+/// Active editable text field inside `ModalKind::AdminPanel` (strictly isolated per tab/context).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AdminInputField {
     #[default]
     None,
+    EditOverrideReason,
     PlayerSearch,
-    Reason,
+    SanctionReason,
+    ReportNote,
     StaffChat,
     LabGuest,
     IslandSearch,
+    IslandReason,
     SpawnerSearch,
+    RecoveryReason,
     ProgSearch,
     Broadcast,
 }
@@ -23,15 +27,24 @@ pub enum AdminInputField {
 pub enum AdminAction {
     FocusInput(AdminInputField),
     ClearInput(AdminInputField),
-    SetReason(String),
+    SetContextReason {
+        field: AdminInputField,
+        value: String,
+    },
+    ToggleVaultOpt(u8),
+    SaveAdminVaultNow,
     SelectPlayer(String),
     ClearSelectedPlayer,
+    OpenRecoveryForSelectedPlayer,
     SetSanctionKind(String),
     SetSanctionDuration(Option<u64>),
     SubmitSanction,
     SetReportFilter(u8),
     ToggleReportEvidence(i64),
-    SanctionFromReport { target: String, reason: String },
+    SanctionFromReport {
+        target: String,
+        reason: String,
+    },
     SendStaffChatNow,
     InviteLabGuestNow,
     SelectIsland(String),
@@ -41,21 +54,28 @@ pub enum AdminAction {
     SpawnerClickItem(String),
     SetBroadcastUrgent(bool),
     SendBroadcastNow,
-    RequestConfirm { label: String, action: AdminUiAction },
+    RequestConfirm {
+        label: String,
+        action: AdminUiAction,
+    },
     ExecuteConfirm,
     CancelConfirm,
 }
 
-/// Persistent UI state for the In-Game Admin Console V2 while the session is active.
+/// Persistent UI state for the In-Game Admin Console while the session is active.
 #[derive(Clone, Debug)]
 pub struct AdminConsoleState {
     pub focused: AdminInputField,
+    pub edit_override_reason: String,
     pub player_search: String,
-    pub reason_input: String,
+    pub sanction_reason: String,
+    pub report_note: String,
     pub staff_chat_input: String,
     pub lab_guest_input: String,
     pub island_search: String,
+    pub island_reason: String,
     pub spawner_search: String,
+    pub recovery_reason: String,
     pub prog_search: String,
     pub broadcast_input: String,
     pub broadcast_urgent: bool,
@@ -71,6 +91,14 @@ pub struct AdminConsoleState {
     /// `0=Tous, 1=Machines, 2=Logistique, 3=Énergie, 4=Outils, 5=Ressources, 6=Vanilla`
     pub spawner_category: u8,
     pub spawner_qty: u32,
+    /// Anti-Reset Vault toggles in `Moi` tab
+    pub vault_save_username: bool,
+    pub vault_save_skin: bool,
+    pub vault_save_settings: bool,
+    pub vault_save_passkeys: bool,
+    pub vault_save_island: bool,
+    pub vault_save_inventory: bool,
+    pub vault_toggles_synced: bool,
     /// Inline 5-second destructive confirmation banner `(label, action, ticks_left)`.
     pub confirm_pending: Option<(String, AdminUiAction, u16)>,
 }
@@ -79,12 +107,16 @@ impl Default for AdminConsoleState {
     fn default() -> Self {
         Self {
             focused: AdminInputField::None,
+            edit_override_reason: String::new(),
             player_search: String::new(),
-            reason_input: String::new(),
+            sanction_reason: String::new(),
+            report_note: String::new(),
             staff_chat_input: String::new(),
             lab_guest_input: String::new(),
             island_search: String::new(),
+            island_reason: String::new(),
             spawner_search: String::new(),
+            recovery_reason: String::new(),
             prog_search: String::new(),
             broadcast_input: String::new(),
             broadcast_urgent: false,
@@ -97,12 +129,33 @@ impl Default for AdminConsoleState {
             spawner_recovery_mode: false,
             spawner_category: 0,
             spawner_qty: 1,
+            vault_save_username: true,
+            vault_save_skin: true,
+            vault_save_settings: true,
+            vault_save_passkeys: true,
+            vault_save_island: true,
+            vault_save_inventory: true,
+            vault_toggles_synced: false,
             confirm_pending: None,
         }
     }
 }
 
 impl AdminConsoleState {
+    /// Synchronizes the 6 Anti-Reset Vault toggles once from the server's saved summary.
+    pub fn sync_vault_toggles_once(&mut self, summary: &StaffVaultSummary) {
+        if self.vault_toggles_synced || !summary.has_saved_profile {
+            return;
+        }
+        self.vault_save_username = summary.save_username;
+        self.vault_save_skin = summary.save_skin;
+        self.vault_save_settings = summary.save_settings;
+        self.vault_save_passkeys = summary.save_passkeys;
+        self.vault_save_island = summary.save_island;
+        self.vault_save_inventory = summary.save_inventory;
+        self.vault_toggles_synced = true;
+    }
+
     /// Whether any Admin Console text field currently holds keyboard focus.
     pub fn is_typing(&self) -> bool {
         self.focused != AdminInputField::None
@@ -124,12 +177,16 @@ impl AdminConsoleState {
     pub fn text_for(&self, field: AdminInputField) -> &str {
         match field {
             AdminInputField::None => "",
+            AdminInputField::EditOverrideReason => &self.edit_override_reason,
             AdminInputField::PlayerSearch => &self.player_search,
-            AdminInputField::Reason => &self.reason_input,
+            AdminInputField::SanctionReason => &self.sanction_reason,
+            AdminInputField::ReportNote => &self.report_note,
             AdminInputField::StaffChat => &self.staff_chat_input,
             AdminInputField::LabGuest => &self.lab_guest_input,
             AdminInputField::IslandSearch => &self.island_search,
+            AdminInputField::IslandReason => &self.island_reason,
             AdminInputField::SpawnerSearch => &self.spawner_search,
+            AdminInputField::RecoveryReason => &self.recovery_reason,
             AdminInputField::ProgSearch => &self.prog_search,
             AdminInputField::Broadcast => &self.broadcast_input,
         }
@@ -138,25 +195,48 @@ impl AdminConsoleState {
     fn text_mut_and_cap(&mut self, field: AdminInputField) -> Option<(&mut String, usize)> {
         match field {
             AdminInputField::None => None,
+            AdminInputField::EditOverrideReason => Some((&mut self.edit_override_reason, 120)),
             AdminInputField::PlayerSearch => Some((&mut self.player_search, 32)),
-            AdminInputField::Reason => Some((&mut self.reason_input, 120)),
+            AdminInputField::SanctionReason => Some((&mut self.sanction_reason, 120)),
+            AdminInputField::ReportNote => Some((&mut self.report_note, 120)),
             AdminInputField::StaffChat => Some((&mut self.staff_chat_input, 160)),
             AdminInputField::LabGuest => Some((&mut self.lab_guest_input, 32)),
             AdminInputField::IslandSearch => Some((&mut self.island_search, 40)),
+            AdminInputField::IslandReason => Some((&mut self.island_reason, 120)),
             AdminInputField::SpawnerSearch => Some((&mut self.spawner_search, 36)),
+            AdminInputField::RecoveryReason => Some((&mut self.recovery_reason, 120)),
             AdminInputField::ProgSearch => Some((&mut self.prog_search, 36)),
             AdminInputField::Broadcast => Some((&mut self.broadcast_input, 180)),
         }
     }
 
-    /// Returns effective audit reason trimmed, or the supplied fallback.
-    pub fn effective_reason(&self, fallback: &str) -> String {
-        let r = self.reason_input.trim();
+    fn effective_text(raw: &str, fallback: &str) -> String {
+        let r = raw.trim();
         if r.len() >= 3 {
             r.to_owned()
         } else {
             fallback.to_owned()
         }
+    }
+
+    pub fn effective_edit_reason(&self, fallback: &str) -> String {
+        Self::effective_text(&self.edit_override_reason, fallback)
+    }
+
+    pub fn effective_sanction_reason(&self, fallback: &str) -> String {
+        Self::effective_text(&self.sanction_reason, fallback)
+    }
+
+    pub fn effective_report_note(&self, fallback: &str) -> String {
+        Self::effective_text(&self.report_note, fallback)
+    }
+
+    pub fn effective_island_reason(&self, fallback: &str) -> String {
+        Self::effective_text(&self.island_reason, fallback)
+    }
+
+    pub fn effective_recovery_reason(&self, fallback: &str) -> String {
+        Self::effective_text(&self.recovery_reason, fallback)
     }
 
     /// Handles a typed character while `ModalKind::AdminPanel` is active.
@@ -184,7 +264,6 @@ impl AdminConsoleState {
     }
 
     /// Handles special keys (Backspace, Enter, Escape) while `ModalKind::AdminPanel` is active.
-    /// Returns `true` if handled (cancels propagation).
     pub fn handle_key(
         &mut self,
         key: &str,
@@ -296,14 +375,43 @@ impl AdminConsoleState {
                 }
                 *modal_scroll = 0.0;
             }
-            AdminAction::SetReason(r) => {
-                self.reason_input = r;
+            AdminAction::SetContextReason { field, value } => {
+                if let Some((buf, cap)) = self.text_mut_and_cap(field) {
+                    *buf = value.chars().take(cap).collect();
+                }
+            }
+            AdminAction::ToggleVaultOpt(oid) => {
+                self.vault_toggles_synced = true;
+                match oid {
+                    0 => self.vault_save_username = !self.vault_save_username,
+                    1 => self.vault_save_skin = !self.vault_save_skin,
+                    2 => self.vault_save_settings = !self.vault_save_settings,
+                    3 => self.vault_save_passkeys = !self.vault_save_passkeys,
+                    4 => self.vault_save_island = !self.vault_save_island,
+                    5 => self.vault_save_inventory = !self.vault_save_inventory,
+                    _ => {}
+                }
+            }
+            AdminAction::SaveAdminVaultNow => {
+                pending_actions.push(UiAction::Admin(AdminUiAction::SaveAdminVault {
+                    save_username: self.vault_save_username,
+                    save_skin: self.vault_save_skin,
+                    save_settings: self.vault_save_settings,
+                    save_passkeys: self.vault_save_passkeys,
+                    save_island: self.vault_save_island,
+                    save_inventory: self.vault_save_inventory,
+                }));
             }
             AdminAction::SelectPlayer(name) => {
                 self.selected_player = Some(name);
             }
             AdminAction::ClearSelectedPlayer => {
                 self.selected_player = None;
+            }
+            AdminAction::OpenRecoveryForSelectedPlayer => {
+                self.spawner_recovery_mode = true;
+                *admin_tab = 4; // Spawner tab
+                *modal_scroll = 0.0;
             }
             AdminAction::SetSanctionKind(kind) => {
                 self.sanction_kind = kind;
@@ -326,7 +434,7 @@ impl AdminConsoleState {
                 } else {
                     None
                 };
-                let reason = self.effective_reason("Modération Staff en jeu");
+                let reason = self.effective_sanction_reason("Modération Staff en jeu");
                 let action = AdminUiAction::ApplyInGameSanction {
                     target: target.clone(),
                     kind: kind.clone(),
@@ -353,9 +461,9 @@ impl AdminConsoleState {
             }
             AdminAction::SanctionFromReport { target, reason } => {
                 self.selected_player = Some(target);
-                self.reason_input = reason;
+                self.sanction_reason = reason;
                 self.sanction_kind = "warn".into();
-                *admin_tab = 0;
+                *admin_tab = 1; // Joueurs tab
                 *modal_scroll = 0.0;
             }
             AdminAction::SendStaffChatNow => {
@@ -393,7 +501,7 @@ impl AdminConsoleState {
                     let Some(target) = self.selected_player.clone() else {
                         return;
                     };
-                    let reason = self.effective_reason("Support Staff (Recovery)");
+                    let reason = self.effective_recovery_reason("Support Staff (Recovery)");
                     let lbl = format!("Donner ×{qty} {} à {target}", item_id);
                     let action = AdminUiAction::GrantRecoveryItem {
                         target,

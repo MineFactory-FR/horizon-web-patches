@@ -232,6 +232,14 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         sandbox_only: false,
     },
     CommandHelpEntry {
+        root: "discord",
+        usage: "/discord",
+        category: "Communauté",
+        summary: "Lien du serveur Discord officiel Minefactory",
+        min_role: ROLE_PLAYER,
+        sandbox_only: false,
+    },
+    CommandHelpEntry {
         root: "help",
         usage: "/help [page]",
         category: "Progression",
@@ -362,6 +370,7 @@ pub const PLAYER_ALLOWED_ROOTS: &[&str] = &[
     "step",
     "rd",
     "report",
+    "discord",
     "help",
 ];
 
@@ -929,6 +938,7 @@ mod tests {
         assert!(!help_p0.contains("set_tier"));
         assert!(help_p0.contains("/visit"));
         assert!(help_p0.contains("/tpa"));
+        assert!(is_root_allowed_for_role("discord", ROLE_PLAYER, false));
     }
 
     #[test]

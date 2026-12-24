@@ -319,7 +319,7 @@ pub enum ButtonAction {
     OpenPatchNotes,
     /// Opens the role-filtered Staff & Admin Lab panel (`F8`, Staff only).
     OpenAdminPanel,
-    /// Switches the active section in `ModalKind::AdminPanel` (0..=7).
+    /// Switches the active section in `ModalKind::AdminPanel` (0..=6).
     SelectAdminTab(u8),
     /// Internal interactive action inside `ModalKind::AdminPanel` V2.
     Admin(admin_panel::AdminAction),
@@ -451,7 +451,7 @@ pub struct ClientUiState {
     pub last_synced_quest_sounds: Option<bool>,
     /// What changed on the quest HUD lately: a new mission, a new step, a gain, a banner.
     pub quest_anim: quest_hud::QuestHudAnim,
-    /// Active section index in `ModalKind::AdminPanel` (Staff only, `0..=7`).
+    /// Active section index in `ModalKind::AdminPanel` (Staff only, `0..=6`, default `0 = Moi`).
     pub admin_tab: u8,
     /// Full-frame In-Game Admin Console V2 state (inputs, selection, inline 5s confirm).
     pub admin: admin_panel::AdminConsoleState,
@@ -1549,6 +1549,7 @@ impl Hooks for Baf2UiMod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
                     }
                     send_now(host, &UiAction::RequestSync);
+                    send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
                 }
             }
             keybinds::KEY_QUESTS => {
@@ -1569,6 +1570,7 @@ impl Hooks for Baf2UiMod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
                     }
                     send_now(host, &UiAction::RequestSync);
+                    send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
                 }
             }
             keybinds::KEY_DIRECT_CRAFT if host.playing() => {
@@ -1592,6 +1594,7 @@ impl Hooks for Baf2UiMod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
                     }
                     send_now(host, &UiAction::RequestSync);
+                    send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
                 }
             }
             keybinds::KEY_ADMIN_PANEL if is_staff => {
@@ -1613,6 +1616,7 @@ impl Hooks for Baf2UiMod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
                     }
                     send_now(host, &UiAction::RequestSync);
+                    send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
                 }
             }
             keybinds::KEY_STAFF_MODE if is_staff && host.playing() => {
@@ -2303,10 +2307,12 @@ impl Hooks for Baf2UiMod {
                     st.modal_scroll = 0.0;
                     st.flash_rect = None;
                     st.pending_actions.push(UiAction::RequestSync);
+                    st.pending_actions
+                        .push(UiAction::Admin(AdminUiAction::RefreshAdminVault));
                 }
             }
             ButtonAction::SelectAdminTab(tab) => {
-                st.admin_tab = tab.min(7);
+                st.admin_tab = tab.min(6);
                 st.admin.confirm_pending = None;
                 st.admin.unfocus();
                 st.modal_scroll = 0.0;

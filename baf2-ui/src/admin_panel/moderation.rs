@@ -13,8 +13,8 @@ use crate::{
     draw_scaled_text, point_in, truncate_str,
 };
 use horizon_baf2_proto::{
-    AdminUiAction, STAFF_QUICK_REASONS_MOD, StaffHudState, StaffInvSeeSnapshot, StaffPlayerEntry,
-    StaffRole, UiAction, pretty_item_name,
+    AdminUiAction, BAF2_ACHIEVEMENTS, STAFF_QUICK_REASONS_MOD, StaffHudState, StaffInvSeeSnapshot,
+    StaffPlayerEntry, StaffRole, UiAction, pretty_item_name,
 };
 use mod_api::{ClientHost, DrawContext, Text};
 
@@ -39,30 +39,18 @@ pub(super) fn render_players_tab(
     let [ix, iy, iw, _] = inner;
     let mut cy = iy - scroll;
 
-    // Search + Slowmode bar
-    let search_w = (iw - 96.0).max(90.0);
+    // Search bar (Slowmode lives exclusively in the `Serveur` tab — zero duplicate)
     draw_admin_input(
         draw,
         buttons,
         mouse,
         clip,
-        [ix, cy, search_w, 15.0],
+        [ix, cy, iw, 15.0],
         AdminInputField::PlayerSearch,
         &st.admin.player_search,
         "Filtrer joueur, map, île…",
         st.admin.focused == AdminInputField::PlayerSearch,
         st.tick_counter,
-    );
-    draw_clipped_button(
-        draw,
-        buttons,
-        mouse,
-        clip,
-        [ix + search_w + 4.0, cy, iw - search_w - 4.0, 15.0],
-        &format!("Slowmode {}s", staff.slowmode_secs),
-        if staff.slowmode_secs > 0 { BxButtonStyle::PrimaryGold } else { BxButtonStyle::Secondary },
-        false,
-        Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::CycleSlowmode))),
     );
     cy += 19.0;
 
@@ -208,7 +196,7 @@ pub(super) fn render_players_tab(
                     Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::FreezePlayer {
                         target: p.name.clone(),
                         freeze: !p.frozen,
-                        reason: st.admin.effective_reason("Contrôle Staff en jeu"),
+                        reason: st.admin.effective_sanction_reason("Contrôle Staff en jeu"),
                     }))),
                 );
                 draw_clipped_button(
@@ -228,8 +216,8 @@ pub(super) fn render_players_tab(
                     mouse,
                     clip,
                     [card[0] + 5.0 + 5.0 * (bw + gap), by, bw, 13.0],
-                    if selected { "Cible ✓" } else { "Sanction" },
-                    if selected { BxButtonStyle::DangerRed } else { BxButtonStyle::PrimaryGold },
+                    if selected { "Cible ✓" } else { "Cibler" },
+                    if selected { BxButtonStyle::ActiveTab } else { BxButtonStyle::PrimaryGold },
                     false,
                     Some(ButtonAction::Admin(if selected {
                         AdminAction::ClearSelectedPlayer
@@ -309,7 +297,7 @@ pub(super) fn render_players_tab(
             cy += 16.0;
         }
 
-        // Quick 1-click contextual reasons
+        // Quick 1-click contextual reasons (isolated to Sanctions!)
         let chips_h = draw_quick_reason_chips(
             draw,
             buttons,
@@ -319,7 +307,8 @@ pub(super) fn render_players_tab(
             cy,
             iw - 12.0,
             STAFF_QUICK_REASONS_MOD,
-            &st.admin.reason_input,
+            &st.admin.sanction_reason,
+            AdminInputField::SanctionReason,
         );
         cy += chips_h + 3.0;
 
@@ -331,10 +320,10 @@ pub(super) fn render_players_tab(
             mouse,
             clip,
             [ix + 6.0, cy, inp_w, 15.0],
-            AdminInputField::Reason,
-            &st.admin.reason_input,
-            "Motif obligatoire (3–120 car.)…",
-            st.admin.focused == AdminInputField::Reason,
+            AdminInputField::SanctionReason,
+            &st.admin.sanction_reason,
+            "Motif sanction (3–120 car.)…",
+            st.admin.focused == AdminInputField::SanctionReason,
             st.tick_counter,
         );
         draw_clipped_button(
@@ -360,7 +349,88 @@ pub(super) fn render_players_tab(
                 false,
             );
         }
-        cy += 12.0;
+        cy += 14.0;
+
+        // Admin-only Player Support Drawer: Direct Recovery shortcut + Explicit Achievements unlock
+        if staff.role.is_admin() {
+            draw_section_title(draw, clip, ix, cy, &format!("Support & Succès -> {target}"));
+            draw_clipped_button(
+                draw,
+                buttons,
+                mouse,
+                clip,
+                [ix + iw - 118.0, cy - 2.0, 118.0, 13.0],
+                "Don Recovery -> Spawner",
+                BxButtonStyle::PrimaryGold,
+                false,
+                Some(ButtonAction::Admin(AdminAction::OpenRecoveryForSelectedPlayer)),
+            );
+            cy += 13.0;
+            draw_admin_input(
+                draw,
+                buttons,
+                mouse,
+                clip,
+                [ix, cy, iw, 14.0],
+                AdminInputField::ProgSearch,
+                &st.admin.prog_search,
+                "Filtrer un succès à débloquer pour ce joueur…",
+                st.admin.focused == AdminInputField::ProgSearch,
+                st.tick_counter,
+            );
+            cy += 17.0;
+            let aq = st.admin.prog_search.trim().to_ascii_lowercase();
+            let achs: Vec<_> = BAF2_ACHIEVEMENTS
+                .iter()
+                .filter(|a| {
+                    aq.is_empty()
+                        || a.id.to_ascii_lowercase().contains(&aq)
+                        || a.title.to_ascii_lowercase().contains(&aq)
+                })
+                .take(8)
+                .collect();
+            let reason = st.admin.effective_sanction_reason("Support succès Admin");
+            if achs.is_empty() {
+                draw_empty_monitor(draw, clip, [ix, cy, iw, 18.0], "Aucun succès correspondant.");
+                cy += 21.0;
+            } else {
+                for ach in achs {
+                    let row = [ix, cy, iw, 18.0];
+                    if rect_visible_in(row, clip) {
+                        draw_mc_stone_card(draw, row, Some(MC_BG_LIGHT), None, Some(BX_GOLD));
+                        draw_item_id(host, draw, ach.icon_item, [row[0] + 3.0, row[1] + 2.0], 14.0);
+                        let lbl = format!("{} ({})", ach.title, ach.id);
+                        draw_scaled_text(
+                            draw,
+                            &truncate_str(&lbl, 38),
+                            [row[0] + 20.0, row[1] + 5.0],
+                            0.64,
+                            MC_TEXT_DARK,
+                            false,
+                            false,
+                        );
+                        draw_clipped_button(
+                            draw,
+                            buttons,
+                            mouse,
+                            clip,
+                            [row[0] + iw - 54.0, row[1] + 2.5, 50.0, 13.0],
+                            "Débloquer",
+                            BxButtonStyle::PrimaryGold,
+                            false,
+                            Some(ButtonAction::Send(UiAction::Admin(
+                                AdminUiAction::IslandUnlockAchievement {
+                                    target: target.clone(),
+                                    achievement_id: ach.id.to_owned(),
+                                    reason: reason.clone(),
+                                },
+                            ))),
+                        );
+                    }
+                    cy += 20.0;
+                }
+            }
+        }
     }
 
     ((cy + scroll - iy).max(10.0), None)
@@ -517,17 +587,17 @@ pub(super) fn render_reports_tab(
     }
     cy += 18.0;
 
-    // Shared resolution note input + quick resolution presets
+    // Isolated resolution note input + quick resolution presets (never leaks into Islands/Sanctions)
     draw_admin_input(
         draw,
         buttons,
         mouse,
         clip,
         [ix, cy, iw, 14.0],
-        AdminInputField::Reason,
-        &st.admin.reason_input,
+        AdminInputField::ReportNote,
+        &st.admin.report_note,
         "Note de résolution (partagée avec /admin web)…",
-        st.admin.focused == AdminInputField::Reason,
+        st.admin.focused == AdminInputField::ReportNote,
         st.tick_counter,
     );
     cy += 17.0;
@@ -540,7 +610,8 @@ pub(super) fn render_reports_tab(
         cy,
         iw,
         &["Traité en jeu", "Sanction appliquée", "Faux positif", "Doublon"],
-        &st.admin.reason_input,
+        &st.admin.report_note,
+        AdminInputField::ReportNote,
     );
     cy += chips_h + 5.0;
 
@@ -638,7 +709,7 @@ pub(super) fn render_reports_tab(
 
             // Action row
             let ay = card[1] + 27.0 + ev_h;
-            let note = st.admin.effective_reason("Traité via Console Staff");
+            let note = st.admin.effective_report_note("Traité via Console Staff");
             let gap = 2.0;
             let abw = ((iw - 12.0 - gap * 5.0) / 6.0).floor();
             draw_clipped_button(

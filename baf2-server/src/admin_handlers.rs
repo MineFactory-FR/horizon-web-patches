@@ -9,7 +9,10 @@ use super::{
 };
 use crate::chat_text;
 use crate::community;
-use crate::gateway_bridge::{InGameAuditRelay, InGameSanctionRelay, shared_gateway_bridge};
+use crate::gateway_bridge::{
+    GatewayVaultEvent, InGameAuditRelay, InGameSanctionRelay, decode_base64_std, encode_base64_std,
+    shared_gateway_bridge,
+};
 use crate::staff::{
     ActiveAlertBanner, StaffRpcAction, StaffRuntime, clear_player_inventory,
     complete_rpc_sync_reply, parse_uuid_u128, save_persisted_reset_notice,
@@ -1422,32 +1425,58 @@ impl Baf2Engine {
             }
             AdminUiAction::ToggleFly => {
                 if !self.staff.is_quarantined_staff(uuid) {
-                    set_toast(rt, uuid, "Activez d'abord /staff ou l'Admin Lab pour utiliser le vol.");
+                    if let Some(db) = shared_world_db() {
+                        match self.staff.enter_staff_mode(host, db, player) {
+                            Ok(()) => set_toast(
+                                rt,
+                                uuid,
+                                "Mode /staff activé (quarantaine survie) + Vol Créatif ON.",
+                            ),
+                            Err(e) => set_toast(rt, uuid, format!("Erreur /staff : {e}")),
+                        }
+                    }
                 } else {
                     let on = self.staff.toggle_fly(host, player);
-                    set_toast(rt, uuid, if on { "Vol Staff activé." } else { "Vol Staff désactivé." });
+                    set_toast(rt, uuid, if on { "Vol Créatif ON." } else { "Vol Créatif OFF." });
                 }
                 push_hud_sync(host, level, rt, player);
             }
             AdminUiAction::ToggleGod => {
                 if !self.staff.is_quarantined_staff(uuid) {
-                    set_toast(rt, uuid, "Activez d'abord /staff ou l'Admin Lab pour le God Mode.");
+                    if let Some(db) = shared_world_db() {
+                        match self.staff.enter_staff_mode(host, db, player) {
+                            Ok(()) => set_toast(
+                                rt,
+                                uuid,
+                                "Mode /staff activé (quarantaine survie) + God Mode ON.",
+                            ),
+                            Err(e) => set_toast(rt, uuid, format!("Erreur /staff : {e}")),
+                        }
+                    }
                 } else {
                     let on = self.staff.toggle_god(host, player);
-                    set_toast(rt, uuid, if on { "God Mode activé." } else { "God Mode désactivé." });
+                    set_toast(rt, uuid, if on { "God Mode ON." } else { "God Mode OFF." });
                 }
                 push_hud_sync(host, level, rt, player);
             }
             AdminUiAction::ToggleVanish => {
                 let on = self.staff.toggle_vanish(host, player);
-                set_toast(rt, uuid, if on { "Vanish activé." } else { "Vanish désactivé." });
+                set_toast(rt, uuid, if on { "Vanish ON (invisible)." } else { "Vanish OFF." });
                 push_hud_sync(host, level, rt, player);
             }
             AdminUiAction::SetSpeed(tier) => {
-                if !self.staff.set_speed(host, player, tier) {
-                    set_toast(rt, uuid, "Activez d'abord /staff ou l'Admin Lab pour régler la vitesse.");
+                if !self.staff.is_quarantined_staff(uuid)
+                    && let Some(db) = shared_world_db()
+                    && let Err(e) = self.staff.enter_staff_mode(host, db, player)
+                {
+                    set_toast(rt, uuid, format!("Erreur /staff : {e}"));
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                }
+                if self.staff.set_speed(host, player, tier) {
+                    set_toast(rt, uuid, format!("Vitesse Staff réglée sur ×{tier}."));
                 } else {
-                    set_toast(rt, uuid, format!("Vitesse de vol ×{tier}."));
+                    set_toast(rt, uuid, "Impossible de régler la vitesse.");
                 }
                 push_hud_sync(host, level, rt, player);
             }
@@ -1644,7 +1673,7 @@ impl Baf2Engine {
                     push_hud_sync(host, level, rt, player);
                     return;
                 }
-                let r = if reason.trim().is_empty() { "Pin manuel F8" } else { reason.trim() };
+                let r = if reason.trim().is_empty() { "Pin manuel Console Staff" } else { reason.trim() };
                 if player_dim_id(&*host, player) != DIM_ISLANDS {
                     set_toast(rt, uuid, "Placez-vous sur une île chargée pour épingler un snapshot.");
                     push_hud_sync(host, level, rt, player);
@@ -1710,7 +1739,7 @@ impl Baf2Engine {
                 {
                     let isl_id = isl_id.to_owned();
                     let actor = player.name(&*host).unwrap_or_else(|| "Admin".into());
-                    let r = if reason.trim().is_empty() { "Reset Île F8".to_owned() } else { reason.trim().to_owned() };
+                    let r = if reason.trim().is_empty() { "Reset Île Console Staff".to_owned() } else { reason.trim().to_owned() };
                     // Queue via `pending_rpc_actions` so `execute_island_reset_to_starter` runs cleanly
                     // without double-locking `self.runtime`!
                     if let Ok(mut g) = self.staff.inner.lock() {
@@ -2083,13 +2112,19 @@ impl Baf2Engine {
                 }
                 push_hud_sync(host, level, rt, player);
             }
-            AdminUiAction::LabEvictGuest(raw_uuid) => {
+            AdminUiAction::LabEvictGuest(raw_target) => {
                 if !role.is_admin() {
                     set_toast(rt, uuid, "Réservé aux Administrateurs.");
-                } else if let (Some(db), Some(gid)) = (shared_world_db(), parse_uuid_u128(&raw_uuid)) {
-                    match self.admin_lab.evict_guest_by_uuid(host, db, &self.staff, gid) {
-                        Ok(msg) => set_toast(rt, uuid, msg),
-                        Err(e) => set_toast(rt, uuid, e),
+                } else if let Some(db) = shared_world_db() {
+                    let guest_uuid = parse_uuid_u128(&raw_target)
+                        .or_else(|| find_online_player_by_name(&*host, &raw_target).map(|p| p.uuid()));
+                    if let Some(gid) = guest_uuid {
+                        match self.admin_lab.evict_guest_by_uuid(host, db, &self.staff, gid) {
+                            Ok(msg) => set_toast(rt, uuid, msg),
+                            Err(e) => set_toast(rt, uuid, e),
+                        }
+                    } else {
+                        set_toast(rt, uuid, format!("Invité '{raw_target}' introuvable dans le Lab."));
                     }
                 }
                 push_hud_sync(host, level, rt, player);
@@ -2381,11 +2416,620 @@ impl Baf2Engine {
                 }
                 push_hud_sync(host, level, rt, player);
             }
+            AdminUiAction::SaveAdminVault {
+                save_username,
+                save_skin,
+                save_settings,
+                save_passkeys,
+                save_island,
+                save_inventory,
+            } => {
+                if !role.is_admin() {
+                    set_toast(rt, uuid, "Réservé aux Administrateurs.");
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                }
+                let world_bundle = if save_island || save_inventory {
+                    match self.export_admin_vault_world_locked(
+                        host,
+                        level,
+                        rt,
+                        uuid,
+                        save_island,
+                        save_inventory,
+                    ) {
+                        Ok(val) => Some(val),
+                        Err(e) => {
+                            set_toast(rt, uuid, format!("Erreur capture île/inv. : {e}"));
+                            push_hud_sync(host, level, rt, player);
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let payload = serde_json::json!({
+                    "actor_uuid": format_uuid_dashed(uuid),
+                    "save_username": save_username,
+                    "save_skin": save_skin,
+                    "save_settings": save_settings,
+                    "save_passkeys": save_passkeys,
+                    "save_island": save_island,
+                    "save_inventory": save_inventory,
+                    "world_bundle": world_bundle,
+                });
+                if shared_gateway_bridge().enqueue_vault_save(uuid, payload) {
+                    set_toast(rt, uuid, "Sauvegarde du Coffre Anti-Reset en cours…");
+                } else {
+                    set_toast(
+                        rt,
+                        uuid,
+                        "Pont Gateway indisponible (vérifiez GATEWAY_INTERNAL_URL).",
+                    );
+                }
+                push_hud_sync(host, level, rt, player);
+            }
+            AdminUiAction::RestoreAdminVaultWorld {
+                restore_island,
+                restore_inventory,
+            } => {
+                if !role.is_admin() {
+                    set_toast(rt, uuid, "Réservé aux Administrateurs.");
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                }
+                let (pid_opt, _) = self.staff.admin_vault_login_hints(uuid);
+                let fallback_pid = pid_opt.unwrap_or_else(|| format_uuid_dashed(uuid));
+                if shared_gateway_bridge().enqueue_vault_world_fetch(
+                    uuid,
+                    fallback_pid,
+                    restore_island,
+                    restore_inventory,
+                    true,
+                ) {
+                    set_toast(rt, uuid, "Restauration Île / Inventaire depuis le Coffre…");
+                } else {
+                    set_toast(rt, uuid, "Pont Gateway indisponible pour restaurer le Coffre.");
+                }
+                push_hud_sync(host, level, rt, player);
+            }
+            AdminUiAction::DeleteAdminVault => {
+                if !role.is_admin() {
+                    set_toast(rt, uuid, "Réservé aux Administrateurs.");
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                }
+                if shared_gateway_bridge().enqueue_vault_delete(uuid) {
+                    set_toast(rt, uuid, "Suppression de votre sauvegarde Coffre en cours…");
+                } else {
+                    set_toast(rt, uuid, "Pont Gateway indisponible.");
+                }
+                push_hud_sync(host, level, rt, player);
+            }
+            AdminUiAction::RefreshAdminVault => {
+                if role.is_admin() {
+                    let _ = shared_gateway_bridge().enqueue_vault_status_fetch(uuid);
+                }
+                push_hud_sync(host, level, rt, player);
+            }
+            AdminUiAction::QuickTeleportHome => {
+                if self.staff.is_in_admin_lab(uuid) {
+                    self.admin_lab
+                        .detach_lab_keeping_staff_mode(host, &self.staff, player);
+                }
+                self.request_return_home(host, level, rt, player);
+            }
+            AdminUiAction::QuickTeleportHub => {
+                if self.staff.is_in_admin_lab(uuid) {
+                    self.admin_lab
+                        .detach_lab_keeping_staff_mode(host, &self.staff, player);
+                }
+                self.request_teleport_hub(host, level, rt, player);
+            }
         }
+    }
+
+    /// Exports an Admin's home island (live voxels + logic state + achievements + prefs) and
+    /// REAL survival inventory (`staff_saved_state` if currently in `/staff`/Lab, else live slots)
+    /// into a JSON `AdminVaultWorldBundle` compatible with `factory-core`.
+    pub(crate) fn export_admin_vault_world_locked(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        rt: &mut FactoryRuntime,
+        player_uuid: u128,
+        include_island: bool,
+        include_inventory: bool,
+    ) -> Result<serde_json::Value, String> {
+        let db = shared_world_db().ok_or_else(|| "baf2-world.sqlite indisponible".to_owned())?;
+        let uuid_dashed = format_uuid_dashed(player_uuid);
+
+        let island_val = if include_island {
+            if let Some(isl) = db.find_player_home_island(&uuid_dashed)? {
+                let mut voxel_blob_opt: Option<Vec<u8>> = None;
+                let mut block_count: u32 = 0;
+                let mut state_json = db
+                    .load_island_state_blob(&isl.island_id)?
+                    .unwrap_or_else(|| "{}".to_owned());
+                let mut core_tier = isl.core_tier.max(1);
+                let mut expanded_tier = isl.expanded_tier.max(core_tier);
+                let mut starwright_stage = isl.starwright_stage.max(1);
+                let mut starwright_done = isl.starwright_done;
+                let mut star_forge_deliveries = isl.star_forge_deliveries;
+                let mut power = isl.power;
+                let mut quests_completed_count: u32 = 0;
+
+                if let Some(slot) = rt.slots.slot_for_island(&isl.island_id) {
+                    let cap = crate::island_store::capture_slot_snapshot_full(&*host, level, slot);
+                    if cap.missing_chunks == 0 && cap.snapshot.block_count() > 0 {
+                        block_count = cap.snapshot.block_count();
+                        voxel_blob_opt =
+                            crate::island_store::encode_voxel_snapshot_gzip(&cap.snapshot).ok();
+                    }
+                    let logic =
+                        super::extract_slot_logic_snapshot(host, rt, &isl.island_id, slot, false);
+                    core_tier = logic.progress.core_tier.max(1);
+                    expanded_tier = logic.progress.expanded_tier.max(core_tier);
+                    starwright_stage = logic.progress.starwright_stage.max(1);
+                    starwright_done = logic.progress.starwright_done;
+                    star_forge_deliveries = logic.progress.star_forge_deliveries;
+                    power = logic.progress.power;
+                    quests_completed_count = logic.progress.quest_completed.len() as u32;
+                    if let Ok(sj) = serde_json::to_string(&logic) {
+                        state_json = sj;
+                    }
+                } else if let Ok(logic) = serde_json::from_str::<super::IslandLogicSnapshot>(&state_json) {
+                    quests_completed_count = logic.progress.quest_completed.len() as u32;
+                }
+
+                if voxel_blob_opt.is_none()
+                    && let Ok(Some(db_blob)) = db.load_island_voxel_blob(&isl.island_id)
+                {
+                    if let Ok(decoded) = crate::island_store::decode_voxel_snapshot_gzip(&db_blob) {
+                        block_count = decoded.block_count();
+                    }
+                    voxel_blob_opt = Some(db_blob);
+                }
+
+                if let Some(vbytes) = voxel_blob_opt {
+                    let achievements = db
+                        .load_player_achievements(&uuid_dashed)
+                        .unwrap_or_default();
+                    let prefs = db
+                        .load_player_prefs(&uuid_dashed)
+                        .ok()
+                        .and_then(|p| serde_json::to_value(p).ok());
+                    Some(serde_json::json!({
+                        "island_id": isl.island_id,
+                        "island_name": isl.name,
+                        "core_tier": core_tier,
+                        "expanded_tier": expanded_tier,
+                        "starwright_stage": starwright_stage,
+                        "starwright_done": starwright_done,
+                        "star_forge_deliveries": star_forge_deliveries,
+                        "power": power,
+                        "allow_visitors": isl.allow_visitors,
+                        "block_count": block_count,
+                        "quests_completed_count": quests_completed_count,
+                        "voxel_blob_b64": encode_base64_std(&vbytes),
+                        "state_json": state_json,
+                        "achievements": achievements,
+                        "prefs": prefs,
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let inventory_val = if include_inventory {
+            // ANTI-DUPE INVARIANT: when the Admin is currently in `/staff` or Admin Lab mode,
+            // read their real saved survival inventory from `staff_saved_state`, NEVER their Lab/empty slots!
+            if let Ok(Some(saved_staff)) = db.peek_staff_state(&uuid_dashed) {
+                Some(serde_json::json!({
+                    "slots": saved_staff.slots,
+                    "source": "staff_saved",
+                }))
+            } else if let Some(p) = host.player(player_uuid) {
+                let slots: Vec<crate::world_db::SavedStaffSlot> = p
+                    .inventory_slots(&*host)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|(slot, st)| {
+                        if st.count() == 0 {
+                            return None;
+                        }
+                        Some(crate::world_db::SavedStaffSlot {
+                            slot,
+                            item_id: st.item().id(&*host),
+                            count: st.count(),
+                        })
+                    })
+                    .collect();
+                Some(serde_json::json!({
+                    "slots": slots,
+                    "source": "survival",
+                }))
+            } else {
+                self.staff
+                    .inner
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.cached_inventories.get(&player_uuid).cloned())
+                    .map(|cached| {
+                        serde_json::json!({
+                            "slots": cached,
+                            "source": "cached",
+                        })
+                    })
+            }
+        } else {
+            None
+        };
+
+        Ok(serde_json::json!({
+            "island": island_val,
+            "inventory": inventory_val,
+        }))
+    }
+
+    /// Restores an Admin's saved island (voxels + machines + quests + achievements + prefs) and/or
+    /// survival inventory from `/data/admin-vault`.
+    /// - Automatic (`!manual`): runs AT MOST ONCE per world lifecycle (guarded by `world_meta` key
+    ///   `admin_vault_restored:<preset_id>` which resets on Level 3/4 resets) and NEVER overwrites
+    ///   an island that already has player progress.
+    /// - Manual (`manual`): auto-pins `pin_pre_rollback` on the current island BEFORE overwriting.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_admin_vault_world_on_tick(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        player_uuid: u128,
+        preset_id: &str,
+        bundle: &serde_json::Value,
+        restore_island: bool,
+        restore_inventory: bool,
+        manual: bool,
+        actor: &str,
+    ) -> Result<serde_json::Value, String> {
+        let db = shared_world_db().ok_or_else(|| "baf2-world.sqlite indisponible".to_owned())?;
+        let uuid_dashed = format_uuid_dashed(player_uuid);
+        let host_perm = host
+            .player(player_uuid)
+            .and_then(|p| p.permission_level(&*host))
+            .unwrap_or(0);
+        let eff_role = self.staff.effective_role(player_uuid, host_perm);
+        if !manual && !eff_role.is_admin() {
+            return Err("Restauration automatique réservée aux Administrateurs".into());
+        }
+
+        let marker_id = if preset_id.trim().is_empty() {
+            uuid_dashed.as_str()
+        } else {
+            preset_id.trim()
+        };
+        let meta_key = format!("admin_vault_restored:{marker_id}");
+        if !manual && db.get_meta(&meta_key).ok().flatten().is_some() {
+            return Ok(serde_json::json!({ "ok": true, "skipped": "already_restored" }));
+        }
+
+        let player_opt = host.player(player_uuid);
+        let pname = player_opt
+            .and_then(|p| p.name(&*host))
+            .unwrap_or_else(|| actor.to_owned());
+
+        let mut island_restored = false;
+        let mut restored_island_id: Option<String> = None;
+        let mut island_was_pristine = true;
+
+        if restore_island && let Some(isl_obj) = bundle.get("island").and_then(|v| v.as_object()) {
+            let (home_row, _created) = match db.find_player_home_island(&uuid_dashed)? {
+                Some(row) => (row, false),
+                None => db.ensure_player_island(&uuid_dashed, &pname)?,
+            };
+            island_was_pristine = !home_row.has_relevant_data && home_row.core_tier <= 1;
+
+            if manual || island_was_pristine {
+                let b64 = isl_obj
+                    .get("voxel_blob_b64")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let voxel_bytes = decode_base64_std(b64)
+                    .map_err(|e| format!("voxel_blob_b64 invalide : {e}"))?;
+                if voxel_bytes.is_empty() {
+                    return Err("Blob voxel de l'île sauvegardée vide".into());
+                }
+                let state_json = isl_obj
+                    .get("state_json")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("{}");
+                let island_name = isl_obj
+                    .get("island_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Mon Île");
+                let core_tier = isl_obj
+                    .get("core_tier")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1)
+                    .max(1) as u32;
+                let expanded_tier = isl_obj
+                    .get("expanded_tier")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(u64::from(core_tier))
+                    .max(u64::from(core_tier)) as u32;
+                let starwright_stage = isl_obj
+                    .get("starwright_stage")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as u32;
+                let starwright_done = isl_obj
+                    .get("starwright_done")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let star_forge_deliveries = isl_obj
+                    .get("star_forge_deliveries")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let power = isl_obj.get("power").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let allow_visitors = isl_obj
+                    .get("allow_visitors")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let block_count = isl_obj
+                    .get("block_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+
+                // Safety pin BEFORE manual overwrite so even a manual vault restore is 100% reversible
+                if manual {
+                    let _ = self.flush_all_active_islands(host);
+                    let _ = StaffRuntime::snapshot_island_to_history(
+                        shared_history(),
+                        db,
+                        &home_row.island_id,
+                        Some("pin_pre_rollback"),
+                        &format!("Auto pré-restauration Coffre par {actor}"),
+                    );
+                }
+
+                // Evacuate & schedule wipe-only unload if the island is currently loaded in a slot
+                {
+                    let mut rt = self.runtime.lock().unwrap();
+                    if let Some((slot, _was_loading)) = rt.slots.mark_force_unloading(&home_row.island_id) {
+                        for job in rt.load_jobs.iter_mut().filter(|j| j.island_id == home_row.island_id) {
+                            job.release_tickets(host);
+                        }
+                        rt.load_jobs.retain(|j| j.island_id != home_row.island_id);
+                        for p in host.players().server_players() {
+                            if player_dim_id(&*host, p) == DIM_ISLANDS
+                                && let Some(pos) = EntityRef::from(p).position(&*host)
+                            {
+                                let bp = [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32];
+                                if slot.contains_xz(bp) {
+                                    let _ = EntityRef::from(p).teleport_to_level(
+                                        host,
+                                        DIM_HUB,
+                                        HOME_POS,
+                                        Some([180.0, 8.0]),
+                                    );
+                                }
+                            }
+                        }
+                        if !rt.unload_jobs.iter().any(|u| u.island_id == home_row.island_id) {
+                            rt.unload_jobs.push(IslandUnloadJob::new_wipe_only(
+                                home_row.island_id.clone(),
+                                slot,
+                            ));
+                            self.ensure_overworld_ticking(host, &mut rt);
+                        }
+                    }
+                    rt.island_progress.remove(&home_row.island_id);
+                }
+
+                let logic: super::IslandLogicSnapshot =
+                    serde_json::from_str(state_json).unwrap_or_default();
+                let mut q_ids: Vec<String> = logic.progress.quest_completed.iter().cloned().collect();
+                q_ids.sort();
+                let quests_json = serde_json::to_string(&q_ids).unwrap_or_else(|_| "[]".into());
+
+                db.overwrite_island_from_vault(
+                    &home_row.island_id,
+                    island_name,
+                    allow_visitors,
+                    &voxel_bytes,
+                    block_count,
+                    state_json,
+                    core_tier,
+                    starwright_stage,
+                    starwright_done,
+                    star_forge_deliveries,
+                    power,
+                    expanded_tier,
+                    &quests_json,
+                )?;
+                let _ = db.clear_last_locations_for_island(&home_row.island_id);
+
+                // Restore saved achievements & player_prefs
+                if let Some(arr) = isl_obj.get("achievements").and_then(|v| v.as_array()) {
+                    let mut rt = self.runtime.lock().unwrap();
+                    let entry = rt.player_achievements.entry(player_uuid).or_default();
+                    for item in arr {
+                        if let Some(aid) = item.as_str()
+                            && !aid.trim().is_empty()
+                        {
+                            let _ = db.grant_player_achievement(&uuid_dashed, aid);
+                            entry.insert(aid.to_owned());
+                        }
+                    }
+                }
+                if let Some(prefs_val) = isl_obj.get("prefs")
+                    && let Ok(pr) = serde_json::from_value::<crate::world_db::PlayerPrefsRow>(prefs_val.clone())
+                {
+                    let _ = db.update_player_prefs(
+                        &uuid_dashed,
+                        &pname,
+                        crate::world_db::PlayerPrefsPatch {
+                            tutorial_dismissed: Some(pr.tutorial_dismissed),
+                            quest_guide_disabled: Some(pr.quest_guide_disabled),
+                            welcomed: Some(true),
+                            pvp_opt_in: Some(pr.pvp_opt_in),
+                            auto_step: Some(pr.auto_step),
+                            dynamic_render_distance: Some(pr.dynamic_render_distance),
+                        },
+                    );
+                }
+
+                island_restored = true;
+                restored_island_id = Some(home_row.island_id);
+            }
+        }
+
+        let mut inventory_restored_slots = 0usize;
+        if restore_inventory
+            && let Some(inv_obj) = bundle.get("inventory").and_then(|v| v.as_object())
+            && let Some(raw_slots) = inv_obj.get("slots")
+            && let Ok(slots) = serde_json::from_value::<Vec<crate::world_db::SavedStaffSlot>>(raw_slots.clone())
+        {
+            if db.has_staff_state(&uuid_dashed) {
+                // Admin is in /staff or Admin Lab: update survival backup cleanly without touching Lab inventory!
+                if db.update_staff_state_slots(&uuid_dashed, &slots).unwrap_or(false) {
+                    inventory_restored_slots = slots.len();
+                }
+            } else if let Some(p) = player_opt {
+                let can_restore_inv = manual || island_was_pristine;
+                if can_restore_inv {
+                    clear_player_inventory(host, p);
+                    for s in &slots {
+                        if let Some(st) = crate::make_stack(&*host, &s.item_id, s.count.clamp(1, 64)) {
+                            let _ = p.set_inventory_slot(host, s.slot, Some(st));
+                            inventory_restored_slots += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = db.set_meta(&meta_key, &unix_now().to_string());
+
+        if let Some(p) = player_opt
+            && (island_restored || inventory_restored_slots > 0)
+        {
+            let msg = match (island_restored, inventory_restored_slots > 0) {
+                (true, true) => format!(
+                    "[Coffre Anti-Reset] Île et inventaire survie ({inventory_restored_slots} slots) restaurés ! Tapez /home pour retrouver votre île."
+                ),
+                (true, false) => {
+                    "[Coffre Anti-Reset] Votre île sauvegardée a été restaurée ! Tapez /home pour y accéder."
+                        .to_owned()
+                }
+                (false, true) => format!(
+                    "[Coffre Anti-Reset] Inventaire survie restauré ({inventory_restored_slots} slots)."
+                ),
+                _ => String::new(),
+            };
+            if !msg.is_empty() {
+                let _ = p.tell(host, Text::literal(msg.clone()));
+                let mut rt = self.runtime.lock().unwrap();
+                set_toast(&mut rt, player_uuid, msg);
+                push_hud_sync(host, level, &mut rt, p);
+            }
+        }
+
+        relay_ingame_audit(
+            player_uuid,
+            actor,
+            StaffRole::Admin,
+            "config",
+            "warn",
+            "ADMIN_VAULT_WORLD_RESTORED",
+            Some(player_uuid),
+            Some(&pname),
+            if manual {
+                "Restauration manuelle Coffre Anti-Reset"
+            } else {
+                "Auto-restauration post-reset Coffre Anti-Reset"
+            },
+            serde_json::json!({
+                "preset_id": marker_id,
+                "manual": manual,
+                "island_restored": island_restored,
+                "island_id": restored_island_id,
+                "inventory_restored_slots": inventory_restored_slots,
+            }),
+        );
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "island_restored": island_restored,
+            "island_id": restored_island_id,
+            "inventory_restored_slots": inventory_restored_slots,
+        }))
     }
 
     /// Drains internal RPC staff/moderation/island actions every server tick (`< 50ms` latency).
     pub(crate) fn drain_staff_rpc_actions(&self, host: &mut dyn ServerHost, level: LevelRef) {
+        // Drain async Admin Vault bridge responses first so in-game `Moi` tab & post-reset restores apply live.
+        for ev in shared_gateway_bridge().drain_vault_events() {
+            match ev {
+                GatewayVaultEvent::SummaryUpdated {
+                    player_uuid,
+                    summary,
+                    toast,
+                } => {
+                    self.staff.set_admin_vault_summary(player_uuid, summary);
+                    if let Some(p) = host.player(player_uuid) {
+                        let mut rt = self.runtime.lock().unwrap();
+                        if let Some(msg) = toast {
+                            set_toast(&mut rt, player_uuid, msg);
+                        }
+                        push_hud_sync(host, level, &mut rt, p);
+                    }
+                }
+                GatewayVaultEvent::WorldBundleReady {
+                    player_uuid,
+                    preset_id,
+                    bundle,
+                    restore_island,
+                    restore_inventory,
+                    manual,
+                } => {
+                    let actor = host
+                        .player(player_uuid)
+                        .and_then(|p| p.name(&*host))
+                        .unwrap_or_else(|| "Admin".into());
+                    if let Err(e) = self.apply_admin_vault_world_on_tick(
+                        host,
+                        level,
+                        player_uuid,
+                        &preset_id,
+                        &bundle,
+                        restore_island,
+                        restore_inventory,
+                        manual,
+                        &actor,
+                    ) && let Some(p) = host.player(player_uuid)
+                    {
+                        let mut rt = self.runtime.lock().unwrap();
+                        set_toast(&mut rt, player_uuid, format!("Coffre Anti-Reset : {e}"));
+                        push_hud_sync(host, level, &mut rt, p);
+                    }
+                }
+                GatewayVaultEvent::ErrorToast {
+                    player_uuid,
+                    message,
+                } => {
+                    if let Some(p) = host.player(player_uuid) {
+                        let mut rt = self.runtime.lock().unwrap();
+                        set_toast(&mut rt, player_uuid, message);
+                        push_hud_sync(host, level, &mut rt, p);
+                    }
+                }
+            }
+        }
+
         let actions: Vec<StaffRpcAction> = {
             let Ok(mut g) = self.staff.inner.lock() else {
                 return;
@@ -2904,6 +3548,50 @@ impl Baf2Engine {
                             }
                         }
                         _ => {}
+                    }
+                }
+                StaffRpcAction::ExportAdminVaultWorld {
+                    player_uuid,
+                    include_island,
+                    include_inventory,
+                    reply,
+                } => {
+                    let res = {
+                        let mut rt = self.runtime.lock().unwrap();
+                        self.export_admin_vault_world_locked(
+                            host,
+                            level,
+                            &mut rt,
+                            player_uuid,
+                            include_island,
+                            include_inventory,
+                        )
+                    };
+                    complete_rpc_sync_reply(&reply, res);
+                }
+                StaffRpcAction::ApplyAdminVaultWorld {
+                    player_uuid,
+                    preset_id,
+                    bundle,
+                    restore_island,
+                    restore_inventory,
+                    manual,
+                    actor,
+                    reply,
+                } => {
+                    let res = self.apply_admin_vault_world_on_tick(
+                        host,
+                        level,
+                        player_uuid,
+                        &preset_id,
+                        &bundle,
+                        restore_island,
+                        restore_inventory,
+                        manual,
+                        &actor,
+                    );
+                    if let Some(r) = reply {
+                        complete_rpc_sync_reply(&r, res);
                     }
                 }
             }

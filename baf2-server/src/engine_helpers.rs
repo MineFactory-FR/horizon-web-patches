@@ -163,11 +163,11 @@ impl Baf2Engine {
                 )
                 .is_ok()
             {
-                if let (Some(hist), Some(blob)) = (shared_history(), blob_opt.as_deref()) {
-                    let _ = hist.record_rolling_snapshot(
-                        &isl_id,
+                if let (Some(hist), Some(blob)) = (shared_history(), blob_opt) {
+                    let _ = hist.enqueue_rolling_snapshot(
+                        isl_id.clone(),
                         blob,
-                        &state_json,
+                        state_json,
                         block_count,
                         world_db::unix_now(),
                     );

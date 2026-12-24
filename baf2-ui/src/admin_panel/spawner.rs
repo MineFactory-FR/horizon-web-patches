@@ -235,37 +235,74 @@ pub(super) fn render_spawner_tab(
             true
         }
     } else {
-        if let Some(ref target) = st.admin.selected_player {
-            draw_section_title(
+        // Inline target player selector right inside Spawner > Don Recovery (no detour to Joueurs!)
+        let roster_names: Vec<String> = if !staff.online_roster.is_empty() {
+            staff.online_roster.iter().map(|p| p.name.clone()).collect()
+        } else {
+            staff.recent_players.clone()
+        };
+        draw_section_title(
+            draw,
+            clip,
+            ix,
+            cy,
+            &format!(
+                "Cible Recovery : {} (audit + confirm 5s)",
+                st.admin.selected_player.as_deref().unwrap_or("Choisir ci-dessous")
+            ),
+        );
+        cy += 11.0;
+        if roster_names.is_empty() {
+            draw_empty_monitor(
                 draw,
                 clip,
-                ix,
-                cy,
-                &format!("Cible Recovery : {target} (audit + confirm 5s)"),
+                [ix, cy, iw, 18.0],
+                "Aucun joueur connecté (pour un joueur hors-ligne : admin.minefactory.fr).",
             );
-            cy += 11.0;
+            cy += 21.0;
+        } else {
+            let mut cx = ix;
+            let chip_h = 13.0;
+            for name in roster_names.iter().take(12) {
+                let short = truncate_str(name, 16);
+                let cw = (short.len() as f32 * 4.5 + 10.0).clamp(40.0, iw);
+                if cx > ix && cx + cw > ix + iw {
+                    cx = ix;
+                    cy += chip_h + 2.0;
+                }
+                let is_sel = st.admin.selected_player.as_deref() == Some(name.as_str());
+                draw_clipped_button(
+                    draw,
+                    buttons,
+                    mouse,
+                    clip,
+                    [cx, cy, cw, chip_h],
+                    &short,
+                    if is_sel { BxButtonStyle::PrimaryGold } else { BxButtonStyle::Secondary },
+                    false,
+                    Some(ButtonAction::Admin(AdminAction::SelectPlayer(name.clone()))),
+                );
+                cx += cw + 3.0;
+            }
+            cy += chip_h + 4.0;
+        }
+
+        if st.admin.selected_player.is_some() {
             draw_admin_input(
                 draw,
                 buttons,
                 mouse,
                 clip,
                 [ix, cy, iw, 14.0],
-                AdminInputField::Reason,
-                &st.admin.reason_input,
+                AdminInputField::RecoveryReason,
+                &st.admin.recovery_reason,
                 "Motif du don Recovery (ex: Compensation bug)…",
-                st.admin.focused == AdminInputField::Reason,
+                st.admin.focused == AdminInputField::RecoveryReason,
                 st.tick_counter,
             );
             cy += 17.0;
             true
         } else {
-            draw_empty_monitor(
-                draw,
-                clip,
-                [ix, cy, iw, 20.0],
-                "Sélectionnez d'abord un joueur dans « 1. Joueurs » (bouton Sanction/Cible).",
-            );
-            cy += 24.0;
             false
         }
     };

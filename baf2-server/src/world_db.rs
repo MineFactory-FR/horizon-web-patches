@@ -641,6 +641,89 @@ impl WorldDb {
         Ok(())
     }
 
+    /// Exact-set ACID island restore from an Admin's anti-reset vault snapshot (overwrites voxels,
+    /// logic state, island name, visitor flag, Core Tier, quests & power cleanly).
+    #[allow(clippy::too_many_arguments)]
+    pub fn overwrite_island_from_vault(
+        &self,
+        island_id: &str,
+        island_name: &str,
+        allow_visitors: bool,
+        voxel_blob: &[u8],
+        block_count: u32,
+        state_json: &str,
+        core_tier: u32,
+        starwright_stage: u32,
+        starwright_done: u32,
+        star_forge_deliveries: u32,
+        power: f64,
+        expanded_tier: u32,
+        quest_completed_json: &str,
+    ) -> Result<(), String> {
+        let now = unix_now();
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin overwrite_island_from_vault: {e}"))?;
+        tx.execute(
+            "INSERT INTO island_voxel_blobs (island_id, voxel_blob, block_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(island_id) DO UPDATE SET
+               voxel_blob = excluded.voxel_blob,
+               block_count = excluded.block_count,
+               updated_at = excluded.updated_at",
+            params![island_id, voxel_blob, i64::from(block_count), now],
+        )
+        .map_err(|e| format!("vault upsert island_voxel_blobs: {e}"))?;
+        tx.execute(
+            "INSERT INTO island_state_blobs (island_id, state_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(island_id) DO UPDATE SET
+               state_json = excluded.state_json,
+               updated_at = excluded.updated_at",
+            params![island_id, state_json, now],
+        )
+        .map_err(|e| format!("vault upsert island_state_blobs: {e}"))?;
+        let clean_name = island_name.trim();
+        let effective_name = if clean_name.is_empty() { "Mon Île" } else { clean_name };
+        tx.execute(
+            "UPDATE islands
+             SET name = ?2,
+                 allow_visitors = ?3,
+                 core_tier = ?4,
+                 starwright_stage = ?5,
+                 starwright_done = ?6,
+                 star_forge_deliveries = ?7,
+                 power = ?8,
+                 expanded_tier = ?9,
+                 quest_completed_json = ?10,
+                 has_relevant_data = 1,
+                 last_active_at = ?11,
+                 updated_at = ?11
+             WHERE island_id = ?1",
+            params![
+                island_id,
+                effective_name,
+                i32::from(allow_visitors),
+                core_tier.max(1),
+                starwright_stage.max(1),
+                starwright_done,
+                star_forge_deliveries,
+                power,
+                expanded_tier.max(core_tier).max(1),
+                quest_completed_json,
+                now
+            ],
+        )
+        .map_err(|e| format!("vault update islands: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit overwrite_island_from_vault: {e}"))?;
+        Ok(())
+    }
+
     /// Commits periodic logical state snapshots for multiple active islands in a SINGLE SQLite
     /// transaction (eliminates N per-island WAL fsyncs every 60s under multi-island load).
     pub fn save_island_logic_states_batch(&self, rows: &[LogicCheckpointRow<'_>]) -> Result<usize, String> {
@@ -1172,6 +1255,49 @@ impl WorldDb {
         )
         .optional()
         .map_err(|e| format!("find_island_by_id: {e}"))
+    }
+
+    /// Finds a player's home island (checking `player_prefs.home_island_id` first, then ownership).
+    pub fn find_player_home_island(
+        &self,
+        player_uuid: &str,
+    ) -> Result<Option<WorldIslandRow>, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let home_id: Option<String> = conn
+            .query_row(
+                "SELECT home_island_id FROM player_prefs WHERE player_uuid = ?1",
+                params![player_uuid],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(|e| format!("find_player_home_island pref: {e}"))?
+            .flatten();
+        if let Some(id) = home_id
+            && let Some(row) = conn
+                .query_row(
+                    "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
+                            starwright_stage, starwright_done, star_forge_deliveries, power,
+                            is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                     FROM islands WHERE island_id = ?1",
+                    params![id],
+                    row_to_island,
+                )
+                .optional()
+                .map_err(|e| format!("find_player_home_island id: {e}"))?
+        {
+            return Ok(Some(row));
+        }
+        conn.query_row(
+            "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
+                    starwright_stage, starwright_done, star_forge_deliveries, power,
+                    is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+             FROM islands WHERE owner_uuid = ?1 AND is_sandbox = 0
+             ORDER BY created_at ASC LIMIT 1",
+            params![player_uuid],
+            row_to_island,
+        )
+        .optional()
+        .map_err(|e| format!("find_player_home_island owner: {e}"))
     }
 
     pub fn find_island_by_owner_name(
@@ -3650,6 +3776,50 @@ impl WorldDb {
         .is_some()
     }
 
+    /// Read-only peek of `staff_saved_state` (used when an Admin saves their anti-reset survival
+    /// inventory while actively in `/staff` or Admin Lab mode).
+    pub fn peek_staff_state(&self, player_uuid: &str) -> Result<Option<SavedStaffState>, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.query_row(
+            "SELECT player_uuid, dim_id, pos_x, pos_y, pos_z, gamemode, inventory_json, saved_at
+             FROM staff_saved_state WHERE player_uuid = ?1",
+            params![player_uuid],
+            |r| {
+                let inv_raw: String = r.get(6)?;
+                let slots: Vec<SavedStaffSlot> =
+                    serde_json::from_str(&inv_raw).unwrap_or_default();
+                Ok(SavedStaffState {
+                    player_uuid: r.get(0)?,
+                    dim_id: r.get(1)?,
+                    pos: [r.get(2)?, r.get(3)?, r.get(4)?],
+                    gamemode: r.get(5)?,
+                    slots,
+                    saved_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("peek_staff_state: {e}"))
+    }
+
+    /// Updates ONLY the saved survival inventory slots inside `staff_saved_state` when an Admin
+    /// triggers a vault inventory restore while in `/staff` or Admin Lab mode.
+    pub fn update_staff_state_slots(
+        &self,
+        player_uuid: &str,
+        slots: &[SavedStaffSlot],
+    ) -> Result<bool, String> {
+        let inv_json = serde_json::to_string(slots).unwrap_or_else(|_| "[]".into());
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let updated = conn
+            .execute(
+                "UPDATE staff_saved_state SET inventory_json = ?1 WHERE player_uuid = ?2",
+                params![&inv_json, player_uuid],
+            )
+            .map_err(|e| format!("update_staff_state_slots: {e}"))?;
+        Ok(updated > 0)
+    }
+
     pub fn save_player_last_location(&self, loc: &PlayerLastLocation) -> Result<(), String> {
         let conn = self
             .conn
@@ -4276,6 +4446,10 @@ impl WorldDb {
         let _ = tx.execute("DELETE FROM island_quarantine", []);
         let _ = tx.execute("DELETE FROM admin_plots", []);
         let _ = tx.execute("DELETE FROM world_meta WHERE key LIKE 'wilds_%'", []);
+        let _ = tx.execute(
+            "DELETE FROM world_meta WHERE key LIKE 'admin_vault_restored:%'",
+            [],
+        );
         tx.commit()
             .map_err(|e| format!("commit wipe_world_for_reset: {e}"))?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -4987,6 +5161,126 @@ mod admin_query_tests {
         let _ = db.wipe_world_for_reset().unwrap();
         assert_eq!(
             db.get_member_role(&g_isl.island_id, "u-bob-oldest").unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_vault_world_overwrite_staff_state_and_reset_marker_clear() {
+        let dir = std::env::temp_dir().join(format!(
+            "baf2-world-admin-vault-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = WorldDb::open(dir.join("baf2-world.sqlite")).expect("open world db");
+
+        let admin_uuid = "11111111-2222-4333-8444-555555555555";
+        let (isl, _) = db.ensure_player_island(admin_uuid, "VaultAdmin").unwrap();
+        assert_eq!(
+            db.find_player_home_island(admin_uuid).unwrap().map(|r| r.island_id),
+            Some(isl.island_id.clone())
+        );
+
+        // 1. Overwrite island from Admin Vault restores voxels, state, name, quests, Core Tier & power
+        let snap = crate::island_store::IslandVoxelSnapshot {
+            version: 1,
+            palette: vec!["baf2:solar_panel".into()],
+            runs: vec![crate::island_store::VoxelRun {
+                dx: 2,
+                y: 65,
+                dz: -2,
+                height: 4,
+                block_idx: 0,
+            }],
+            block_entities: Vec::new(),
+        };
+        let blob = crate::island_store::encode_voxel_snapshot_gzip(&snap).unwrap();
+        db.overwrite_island_from_vault(
+            &isl.island_id,
+            "Bastion Admin",
+            false,
+            &blob,
+            4,
+            r#"{"machines":9}"#,
+            5,
+            3,
+            2,
+            11,
+            4800.0,
+            5,
+            r#"["q_intro","q_reactor"]"#,
+        )
+        .expect("overwrite_island_from_vault");
+
+        let reloaded = db.find_island_by_id(&isl.island_id).unwrap().unwrap();
+        assert_eq!(reloaded.name, "Bastion Admin");
+        assert!(!reloaded.allow_visitors);
+        assert_eq!(reloaded.core_tier, 5);
+        assert_eq!(reloaded.star_forge_deliveries, 11);
+        assert!(reloaded.has_relevant_data);
+        assert_eq!(
+            db.load_island_state_blob(&isl.island_id).unwrap().as_deref(),
+            Some(r#"{"machines":9}"#)
+        );
+        assert_eq!(
+            db.load_island_voxel_blob(&isl.island_id).unwrap().as_deref(),
+            Some(blob.as_slice())
+        );
+        let prog = db.player_progression(admin_uuid).unwrap();
+        assert_eq!(prog.completed_quests, vec!["q_intro", "q_reactor"]);
+
+        // 2. Staff saved state peek + slot update preserves survival inventory cleanly while in /staff
+        let initial_slots = vec![SavedStaffSlot {
+            slot: 0,
+            item_id: "baf2:wrench".into(),
+            count: 1,
+        }];
+        db.save_staff_state(&SavedStaffState {
+            player_uuid: admin_uuid.into(),
+            dim_id: "minecraft:overworld".into(),
+            pos: [0.0, 66.0, 0.0],
+            gamemode: "survival".into(),
+            slots: initial_slots,
+            saved_at: unix_now(),
+        })
+        .expect("save_staff_state");
+        assert_eq!(
+            db.peek_staff_state(admin_uuid).unwrap().unwrap().slots.len(),
+            1
+        );
+        let restored_slots = vec![
+            SavedStaffSlot {
+                slot: 0,
+                item_id: "baf2:wrench".into(),
+                count: 1,
+            },
+            SavedStaffSlot {
+                slot: 1,
+                item_id: "baf2:solar_panel".into(),
+                count: 32,
+            },
+        ];
+        assert!(db.update_staff_state_slots(admin_uuid, &restored_slots).unwrap());
+        let peeked = db.peek_staff_state(admin_uuid).unwrap().unwrap();
+        assert_eq!(peeked.slots.len(), 2);
+        assert_eq!(peeked.slots[1].item_id, "baf2:solar_panel");
+
+        // 3. World reset clears `admin_vault_restored:*` markers so 1-time post-reset auto-restore re-arms!
+        db.set_meta("admin_vault_restored:adm-test123", "1700000000")
+            .unwrap();
+        assert!(
+            db.get_meta("admin_vault_restored:adm-test123")
+                .unwrap()
+                .is_some()
+        );
+        let _ = db.wipe_world_for_reset().unwrap();
+        assert_eq!(
+            db.get_meta("admin_vault_restored:adm-test123").unwrap(),
             None
         );
 

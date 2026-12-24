@@ -17,7 +17,7 @@ use crate::world_db::{SavedStaffSlot, SavedStaffState, WorldDb, unix_now};
 use horizon_baf2_proto::{
     AdminLabZone, AlertBannerHud, StaffHudState, StaffInvSeeSnapshot, StaffInvSlot,
     StaffIslandEntry, StaffLabGuestEntry, StaffLabSlotEntry, StaffPlayerEntry, StaffReportEntry,
-    StaffRole, StaffSnapshotEntry,
+    StaffRole, StaffSnapshotEntry, StaffVaultSummary,
 };
 use mod_api::{
     EntityRef, GameMode, PlayerRef, ProfileProperty, ServerHost, Text,
@@ -277,6 +277,26 @@ pub enum StaffRpcAction {
         actor: String,
         reason: String,
     },
+    /// Exports an Admin's home island (voxels + logic state + achievements + prefs) and real
+    /// survival inventory for anti-reset storage inside `/data/admin-vault`.
+    ExportAdminVaultWorld {
+        player_uuid: u128,
+        include_island: bool,
+        include_inventory: bool,
+        reply: RpcSyncReply,
+    },
+    /// Applies a saved Admin Vault island and/or survival inventory bundle (either automatic once
+    /// after a World/Full Reset or manually requested from `Moi` with `pin_pre_rollback` safety).
+    ApplyAdminVaultWorld {
+        player_uuid: u128,
+        preset_id: String,
+        bundle: serde_json::Value,
+        restore_island: bool,
+        restore_inventory: bool,
+        manual: bool,
+        actor: String,
+        reply: Option<RpcSyncReply>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +343,9 @@ pub struct StaffInner {
     pub active_invsee: HashMap<u128, StaffInvSeeSnapshot>,
     pub selected_island_id: HashMap<u128, String>,
     pub weather_mode: u8,
+    pub admin_preset_ids: HashMap<u128, String>,
+    pub admin_vault_flags: HashMap<u128, u8>,
+    pub admin_vault_summaries: HashMap<u128, StaffVaultSummary>,
 }
 
 #[derive(Clone, Default)]
@@ -630,6 +653,8 @@ impl StaffRuntime {
         let mut is_guest = false;
         let mut muted_opt: Option<Option<i64>> = None;
         let mut eco_frozen = false;
+        let mut admin_preset_id: Option<String> = None;
+        let mut admin_vault_flags: Option<u8> = None;
 
         for prop in properties.iter() {
             match prop.name.as_str() {
@@ -643,6 +668,17 @@ impl StaffRuntime {
                     }
                 }
                 "mf_eco_frozen" => eco_frozen = prop.value.eq_ignore_ascii_case("true"),
+                "mf_admin_preset_id" => {
+                    let t = prop.value.trim();
+                    if !t.is_empty() && t.len() <= 48 {
+                        admin_preset_id = Some(t.to_owned());
+                    }
+                }
+                "mf_admin_vault_flags" => {
+                    if let Ok(v) = prop.value.trim().parse::<u8>() {
+                        admin_vault_flags = Some(v);
+                    }
+                }
                 _ => {}
             }
         }
@@ -671,6 +707,46 @@ impl StaffRuntime {
             } else {
                 g.eco_frozen.remove(&uuid);
             }
+            match admin_preset_id {
+                Some(pid) => {
+                    g.admin_preset_ids.insert(uuid, pid);
+                }
+                None => {
+                    g.admin_preset_ids.remove(&uuid);
+                }
+            }
+            match admin_vault_flags {
+                Some(flags) => {
+                    g.admin_vault_flags.insert(uuid, flags);
+                }
+                None => {
+                    g.admin_vault_flags.remove(&uuid);
+                }
+            }
+        }
+    }
+
+    pub fn admin_vault_login_hints(&self, uuid: u128) -> (Option<String>, u8) {
+        self.inner
+            .lock()
+            .ok()
+            .map(|g| {
+                (
+                    g.admin_preset_ids.get(&uuid).cloned(),
+                    g.admin_vault_flags.get(&uuid).copied().unwrap_or(0),
+                )
+            })
+            .unwrap_or((None, 0))
+    }
+
+    pub fn set_admin_vault_summary(&self, uuid: u128, summary: StaffVaultSummary) {
+        if let Ok(mut g) = self.inner.lock() {
+            if let Some(ref pid) = summary.preset_id {
+                g.admin_preset_ids.insert(uuid, pid.clone());
+            } else {
+                g.admin_preset_ids.remove(&uuid);
+            }
+            g.admin_vault_summaries.insert(uuid, summary);
         }
     }
 
@@ -917,6 +993,11 @@ impl StaffRuntime {
             selected_island_snapshots,
             lab_slots,
             lab_guests,
+            admin_vault: if role.is_admin() {
+                g.admin_vault_summaries.get(&uuid).cloned()
+            } else {
+                None
+            },
         })
     }
 
@@ -934,6 +1015,9 @@ impl StaffRuntime {
             g.frozen_players.remove(&uuid);
             g.active_invsee.remove(&uuid);
             g.selected_island_id.remove(&uuid);
+            g.admin_preset_ids.remove(&uuid);
+            g.admin_vault_flags.remove(&uuid);
+            g.admin_vault_summaries.remove(&uuid);
         }
     }
 

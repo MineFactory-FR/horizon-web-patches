@@ -235,8 +235,13 @@ mod tests {
     #[test]
     fn debug_lines_stay_empty_for_non_staff_and_populate_for_staff() {
         let mut hud = HudSync::default();
-        assert!(build_debug_lines_for_hud(&hud, F3_SERVER_PERF).is_empty());
-        assert!(build_debug_lines_for_hud(&hud, F3_ISLAND_SLOT).is_empty());
+        // DA-16 stealth invariant: zero debug lines for regular players across all 4 entries,
+        // and no registered F3+F6 entry ID exposes "admin" or "staff" terminology.
+        for id in [F3_SERVER_PERF, F3_ISLAND_SLOT, F3_NETWORK_POWER, F3_WILDS_ZONE] {
+            assert!(build_debug_lines_for_hud(&hud, id).is_empty(), "{id} leaked to non-staff");
+            let low = id.to_ascii_lowercase();
+            assert!(!low.contains("admin") && !low.contains("staff"), "{id} must stay stealthy");
+        }
 
         hud.staff = Some(StaffHudState {
             role: StaffRole::Admin,

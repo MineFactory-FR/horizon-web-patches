@@ -264,6 +264,36 @@ pub struct StaffLabGuestEntry {
     pub expires_in_secs: u64,
 }
 
+/// Compact live summary of an Admin's out-of-DB anti-reset vault (`/data/admin-vault`)
+/// displayed in the in-game `Moi` tab (`ModalKind::AdminPanel`). Strictly `None` for non-Admins!
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaffVaultSummary {
+    pub can_save: bool,
+    pub has_saved_profile: bool,
+    #[serde(default)]
+    pub preset_id: Option<String>,
+    pub save_username: bool,
+    pub save_skin: bool,
+    pub save_settings: bool,
+    pub save_passkeys: bool,
+    pub save_island: bool,
+    pub save_inventory: bool,
+    #[serde(default)]
+    pub saved_custom_skins_count: u16,
+    #[serde(default)]
+    pub saved_passkeys_count: u16,
+    #[serde(default)]
+    pub saved_island_tier: Option<u32>,
+    #[serde(default)]
+    pub saved_island_blocks: Option<u32>,
+    #[serde(default)]
+    pub saved_inventory_slots: u16,
+    #[serde(default)]
+    pub anchors_count: u16,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
 /// Compact live summary for Staff HUD pill, F3 debug entries, and `ModalKind::AdminPanel`.
 /// Strictly `None` inside `HudSync` for non-staff players!
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -317,6 +347,8 @@ pub struct StaffHudState {
     pub lab_slots: Vec<StaffLabSlotEntry>,
     #[serde(default)]
     pub lab_guests: Vec<StaffLabGuestEntry>,
+    #[serde(default)]
+    pub admin_vault: Option<StaffVaultSummary>,
 }
 
 /// Prominent temporary server/reset alert banner rendered top-center on the HUD.
@@ -434,4 +466,28 @@ pub enum AdminUiAction {
         count: u32,
         reason: String,
     },
+    /// Saves the calling Admin's selected anti-reset vault categories (pseudo, full skin library,
+    /// client settings, WebAuthn passkeys, own island voxels+state, survival inventory) to `/data/admin-vault`.
+    SaveAdminVault {
+        save_username: bool,
+        save_skin: bool,
+        save_settings: bool,
+        save_passkeys: bool,
+        save_island: bool,
+        save_inventory: bool,
+    },
+    /// Manually restores the calling Admin's saved island and/or survival inventory from `/data/admin-vault`
+    /// (pins `pin_pre_rollback` automatically before touching the island).
+    RestoreAdminVaultWorld {
+        restore_island: bool,
+        restore_inventory: bool,
+    },
+    /// Deletes the calling Admin's own anti-reset vault profile from `/data/admin-vault`.
+    DeleteAdminVault,
+    /// Requests a live refresh of the calling Admin's vault summary from `factory-gateway`.
+    RefreshAdminVault,
+    /// 1-click quick teleport to the Staff member's own island (`/home`) from the `Moi` tab.
+    QuickTeleportHome,
+    /// 1-click quick teleport to the central Hub (`/hub`) from the `Moi` tab.
+    QuickTeleportHub,
 }
