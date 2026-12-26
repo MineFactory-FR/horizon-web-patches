@@ -875,6 +875,50 @@ impl Baf2Engine {
         if first_time {
             grant_starter_kit(host, player);
         }
+        // ADR-0021: Keep isolated per-profile inventory consistent across v14 upgrades, hard
+        // restarts, and offline Co-op kicks/ownership shifts.
+        if !self.staff.is_quarantined_staff(event.player)
+            && spawn_dim != horizon_baf2_proto::DIM_ADMIN_LAB
+            && let Some(ref isl) = home_island_row
+            && let Some(db) = shared_world_db()
+        {
+            let dat_key = format!("dat_island:{uuid_dashed}");
+            let dat_isl = db
+                .get_meta(&dat_key)
+                .ok()
+                .flatten()
+                .or_else(|| db.latest_inventory_island_for_player(&uuid_dashed).ok().flatten());
+            if dat_isl
+                .as_deref()
+                .is_some_and(|last| last != isl.island_id)
+            {
+                // Player's `.dat` carries a different profile's inventory (e.g. Guest adopted into
+                // a new slot, offline Co-op kick, or offline Admin island reset): restore the
+                // active island's isolated profile inventory cleanly without clobbering SQLite!
+                match db.load_profile_inventory(&uuid_dashed, &isl.island_id) {
+                    Ok(Some(saved)) => {
+                        islands_hub::restore_player_profile_inventory(host, player, &saved.slots);
+                        if !saved.starter_kit_granted {
+                            islands_hub::grant_profile_starter_kit(host, player);
+                        }
+                        let live = islands_hub::capture_player_profile_inventory(&*host, player);
+                        let _ = db.save_profile_inventory(&uuid_dashed, &isl.island_id, &live, true);
+                    }
+                    Ok(None) => {
+                        islands_hub::restore_player_profile_inventory(host, player, &[]);
+                        islands_hub::grant_profile_starter_kit(host, player);
+                        let live = islands_hub::capture_player_profile_inventory(&*host, player);
+                        let _ = db.save_profile_inventory(&uuid_dashed, &isl.island_id, &live, true);
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                // `.dat` already belongs to the active island — seed/refresh the SQLite profile snapshot.
+                let live = islands_hub::capture_player_profile_inventory(&*host, player);
+                let _ = db.save_profile_inventory(&uuid_dashed, &isl.island_id, &live, true);
+            }
+            let _ = db.set_meta(&dat_key, &isl.island_id);
+        }
         // Admin Anti-Reset Vault (`/data/admin-vault`): fetch live summary for the in-game `Moi`
         // tab on every Admin login, and trigger one-time post-reset auto-restore when saved island
         // or inventory exists and has not yet been restored in the current world lifecycle.
@@ -915,6 +959,12 @@ impl Baf2Engine {
             );
         }
         load_chat_look(host, player);
+        if let Some(uname) = player.name(&*host) {
+            chat_text::set_founder_badge_for_name(
+                &uname,
+                self.staff.has_founder_badge_visible(event.player),
+            );
+        }
         let mut rt = self.runtime.lock().unwrap();
         apply_dynamic_view_distance(host, &rt, player, &spawn_dim);
         rt.last_pvp_zone.remove(&event.player);
@@ -1279,7 +1329,8 @@ impl Baf2Engine {
 
                 let dim = player_dim_id(&*host, player);
                 if is_wilds_dimension(&dim) {
-                    let lost = rt.wilds_expedition.died(uuid);
+                    let wuid = islands_hub::wilds_profile_uid(&rt, uuid);
+                    let lost = rt.wilds_expedition.died(wuid);
                     if lost > 0 {
                         let _ = player.tell(host, Text::literal(wilds_expedition::streak_lost_message(lost)));
                     }
@@ -1353,20 +1404,22 @@ impl Baf2Engine {
                 }
             } else if let Some(uuid) = killer
                 && let Some(player) = host.player(uuid)
-                && rt.wilds_expedition.pay_kill(uuid)
             {
-                let roll = wilds_harvest::kill_roll(event.entity, tick, seed);
-                let mut gained: Vec<String> = Vec::new();
-                let loot = match fallen.role {
-                    wilds_mobs::Role::Animal { .. } => Vec::new(),
-                    role => wilds_expedition::creature_loot(fallen.biome, role == wilds_mobs::Role::Elite, roll),
-                };
-                for loot in loot {
-                    give_item(host, player, loot.item, loot.count);
-                    gained.push(format!("+{} {}", loot.count, short_name(loot.item)));
-                }
-                if !gained.is_empty() {
-                    set_toast(&mut rt, uuid, format!("{} : {}", fallen.name, gained.join(", ")));
+                let wuid = islands_hub::wilds_profile_uid(&rt, uuid);
+                if rt.wilds_expedition.pay_kill(wuid) {
+                    let roll = wilds_harvest::kill_roll(event.entity, tick, seed);
+                    let mut gained: Vec<String> = Vec::new();
+                    let loot = match fallen.role {
+                        wilds_mobs::Role::Animal { .. } => Vec::new(),
+                        role => wilds_expedition::creature_loot(fallen.biome, role == wilds_mobs::Role::Elite, roll),
+                    };
+                    for loot in loot {
+                        give_item(host, player, loot.item, loot.count);
+                        gained.push(format!("+{} {}", loot.count, short_name(loot.item)));
+                    }
+                    if !gained.is_empty() {
+                        set_toast(&mut rt, uuid, format!("{} : {}", fallen.name, gained.join(", ")));
+                    }
                 }
             }
         }
@@ -1379,9 +1432,11 @@ impl Baf2Engine {
         if self.staff.is_promo_reconnect_pending(event.player) {
             self.staff.capture_promo_position(&*host, event.player);
         }
-        // Persist exact last safe location BEFORE `clear_player_on_logout` exits `/staff` or `Admin Lab`!
+        // Persist exact last safe location + active profile inventory BEFORE `clear_player_on_logout`
+        // exits `/staff` or `Admin Lab`!
         let logout_location = host.player(event.player).and_then(|player| {
             let rt = self.runtime.lock().ok()?;
+            let _ = self.checkpoint_player_profile_inventory(&*host, &rt, player);
             self.capture_player_last_location(&*host, &rt, player)
         });
         if let Some(loc) = logout_location
@@ -1390,6 +1445,9 @@ impl Baf2Engine {
             let _ = db.save_player_last_location(&loc);
         }
         // 0. Cleanly exit quarantined /staff mode, evict any Lab guests hosted by this Admin & clear staff/chat state
+        if let Some(uname) = host.player(event.player).and_then(|p| p.name(&*host)) {
+            chat_text::set_founder_badge_for_name(&uname, false);
+        }
         if let Some(db) = shared_world_db() {
             self.admin_lab
                 .evict_guests_of_admin(host, db, &self.staff, event.player);
@@ -1457,9 +1515,29 @@ impl Baf2Engine {
             rt.social.clear_player(event.player);
             rt.security.clear_player(event.player);
             rt.ore_scans.remove(&event.player);
+            rt.hover_pos.remove(&event.player);
+            rt.hover_entity.remove(&event.player);
             rt.player_entity_ids.retain(|_, &mut u| u != event.player);
             if let Some(w) = rt.wilds.as_mut() {
                 w.clear_player(host, event.player);
+            }
+            let staff_unloads = rt.slots.remove_staff_inspector(event.player);
+            for (isl_id, slot, wipe_only) in staff_unloads {
+                if wipe_only {
+                    let mut kept = Vec::with_capacity(rt.load_jobs.len());
+                    for mut job in rt.load_jobs.drain(..) {
+                        if job.island_id == isl_id {
+                            job.release_tickets(host);
+                        } else {
+                            kept.push(job);
+                        }
+                    }
+                    rt.load_jobs = kept;
+                    let _ = clear_slot_logic_state(host, &mut rt, &isl_id, slot, true);
+                    rt.unload_jobs.push(IslandUnloadJob::new_wipe_only(isl_id, slot));
+                } else {
+                    rt.unload_jobs.push(IslandUnloadJob::new(isl_id, slot));
+                }
             }
             Self::detach_member_from_slots(host, &mut rt, &uuid_dashed)
         } else {
@@ -1587,19 +1665,20 @@ impl Baf2Engine {
             return;
         };
         let seed = rt.wilds_seed();
+        let wuid = islands_hub::wilds_profile_uid(&rt, event.uuid);
         rt.wilds_chests.begin_cycle(seed);
-        let Some(state) = rt.wilds_chests.state(event.uuid, open.pos) else {
+        let Some(state) = rt.wilds_chests.state(wuid, open.pos) else {
             return;
         };
-        let lines = wilds_places::chest_lines(seed, open.pos, event.uuid, open.rank, open.biome, state.streak);
+        let lines = wilds_places::chest_lines(seed, open.pos, wuid, open.rank, open.biome, state.streak);
         let Some((index, line)) = lines.iter().enumerate().find(|(_, line)| line.slot == slot) else {
             return;
         };
-        if !rt.wilds_chests.take(event.uuid, open.pos, index) {
+        if !rt.wilds_chests.take(wuid, open.pos, index) {
             return;
         }
         give_item(host, player, line.item, line.count);
-        let state = rt.wilds_chests.state(event.uuid, open.pos).unwrap_or(state);
+        let state = rt.wilds_chests.state(wuid, open.pos).unwrap_or(state);
         let _ = host.menu_set_items(event.uuid, open.window, wilds_chest_stacks(&*host, &lines, state));
         if let Some(level) = EntityRef::from(player).level(&*host) {
             play_oneshot(host, level, &mut rt, player, "minecraft:entity.item.pickup", 0.6, 1.2);

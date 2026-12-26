@@ -48,6 +48,7 @@ pub enum AdminAction {
     SendStaffChatNow,
     InviteLabGuestNow,
     SelectIsland(String),
+    CloseIslandDetail,
     SetSpawnerMode(bool),
     SetSpawnerCategory(u8),
     SetSpawnerQty(u32),
@@ -86,6 +87,8 @@ pub struct AdminConsoleState {
     pub report_filter: u8,
     pub expanded_report_id: Option<i64>,
     pub selected_island_id: Option<String>,
+    /// When `true`, tab `5: Îles` renders the dedicated embedded Detail sub-panel instead of the list (`ADR-0021`).
+    pub island_detail_open: bool,
     /// `false` = Spawner Lab (quarantine), `true` = Recovery Chest Grant (audited)
     pub spawner_recovery_mode: bool,
     /// `0=Tous, 1=Machines, 2=Logistique, 3=Énergie, 4=Outils, 5=Ressources, 6=Vanilla`
@@ -126,6 +129,7 @@ impl Default for AdminConsoleState {
             report_filter: 1, // Open by default
             expanded_report_id: None,
             selected_island_id: None,
+            island_detail_open: false,
             spawner_recovery_mode: false,
             spawner_category: 0,
             spawner_qty: 1,
@@ -482,7 +486,13 @@ impl AdminConsoleState {
             }
             AdminAction::SelectIsland(island_id) => {
                 self.selected_island_id = Some(island_id.clone());
+                self.island_detail_open = true;
+                *modal_scroll = 0.0;
                 pending_actions.push(UiAction::Admin(AdminUiAction::RequestIslandSnapshots(island_id)));
+            }
+            AdminAction::CloseIslandDetail => {
+                self.island_detail_open = false;
+                *modal_scroll = 0.0;
             }
             AdminAction::SetSpawnerMode(recovery) => {
                 self.spawner_recovery_mode = recovery;

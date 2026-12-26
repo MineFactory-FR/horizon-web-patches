@@ -1,6 +1,7 @@
 //! `Baf2Engine` server & level tick loop (islands, machines, belts, fluids, Wilds).
 
 use super::*;
+use horizon_baf2_proto::MachineActivity as Activity;
 
 impl Baf2Engine {
     /// Drives budgeted dynamic island loading (`IslandLoadJob`) and zero-residue unloading
@@ -583,18 +584,16 @@ impl Baf2Engine {
                 if job.phase == island_store::VoxelCheckpointPhase::ReadyToCapture {
                     let cap = island_store::capture_slot_snapshot_full(&*host, level, job.slot);
                     let block_count = cap.snapshot.block_count();
-                    let blob_opt = if cap.missing_chunks == 0 && block_count > 0 {
-                        island_store::encode_voxel_snapshot_gzip(&cap.snapshot).ok()
-                    } else {
+                    let can_encode_voxels = cap.missing_chunks == 0 && block_count > 0;
+                    if !can_encode_voxels && cap.missing_chunks > 0 {
                         log::warn!(
                             "baf2 island_store: voxel checkpoint for {} still had {}/{} unloaded chunks — saving logic only",
                             job.island_id,
                             cap.missing_chunks,
                             cap.total_chunks
                         );
-                        None
-                    };
-                    let (state_json, progress, has_data) = {
+                    }
+                    let (logic_snap, has_data) = {
                         let mut rt = self.runtime.lock().unwrap();
                         let logic_snap = extract_slot_logic_snapshot(
                             host,
@@ -608,36 +607,50 @@ impl Baf2Engine {
                             || logic_snap.progress.star_forge_deliveries > 0
                             || !logic_snap.silos.is_empty()
                             || !logic_snap.machine_slots.is_empty();
-                        let json = serde_json::to_string(&logic_snap).unwrap_or_default();
-                        (json, logic_snap.progress, has_data)
+                        (logic_snap, has_data)
                     };
-                    if let Some(db) = shared_world_db()
-                        && db
-                            .save_island_snapshot_atomic(
-                                &job.island_id,
-                                blob_opt.as_deref(),
-                                if blob_opt.is_some() { block_count } else { 0 },
-                                &state_json,
-                                progress.core_tier,
-                                progress.starwright_stage,
-                                progress.starwright_done,
-                                progress.star_forge_deliveries,
-                                progress.power,
-                                progress.expanded_tier,
-                                has_data,
-                            )
-                            .is_ok()
-                        && let (Some(hist), Some(blob)) = (shared_history(), blob_opt)
-                    {
-                        let _ = hist.enqueue_rolling_snapshot(
-                            job.island_id.clone(),
-                            blob,
-                            state_json,
-                            block_count,
-                            world_db::unix_now(),
-                        );
-                    }
                     job.release_tickets(host);
+                    // Offload gzip compression + JSON serialization + SQLite WAL commit off the
+                    // main 20 TPS tick thread so 5-min checkpoints NEVER cause tick stalls on 2 vCPUs!
+                    let island_id_bg = job.island_id.clone();
+                    let snapshot_bg = cap.snapshot;
+                    let _ = std::thread::Builder::new()
+                        .name("baf2-voxel-save".into())
+                        .spawn(move || {
+                            let blob_opt = if can_encode_voxels {
+                                island_store::encode_voxel_snapshot_gzip(&snapshot_bg).ok()
+                            } else {
+                                None
+                            };
+                            let progress = logic_snap.progress.clone();
+                            let state_json = serde_json::to_string(&logic_snap).unwrap_or_default();
+                            if let Some(db) = shared_world_db()
+                                && db
+                                    .save_island_snapshot_atomic(
+                                        &island_id_bg,
+                                        blob_opt.as_deref(),
+                                        if blob_opt.is_some() { block_count } else { 0 },
+                                        &state_json,
+                                        progress.core_tier,
+                                        progress.starwright_stage,
+                                        progress.starwright_done,
+                                        progress.star_forge_deliveries,
+                                        progress.power,
+                                        progress.expanded_tier,
+                                        has_data,
+                                    )
+                                    .is_ok()
+                                && let (Some(hist), Some(blob)) = (shared_history(), blob_opt)
+                            {
+                                let _ = hist.enqueue_rolling_snapshot(
+                                    island_id_bg,
+                                    blob,
+                                    state_json,
+                                    block_count,
+                                    world_db::unix_now(),
+                                );
+                            }
+                        });
                 } else {
                     remaining_checkpoints.push(job);
                 }
@@ -805,22 +818,36 @@ impl Baf2Engine {
         if !placed_batch.is_empty() || deferred_fluid {
             let mut rt = self.runtime.lock().unwrap();
             let mut need_fluid_recompute = deferred_fluid;
-            for (pos, block_id, flip_facing) in placed_batch {
+            for (target_dim, pos, block_id, flip_facing) in placed_batch {
+                let is_lab = target_dim == horizon_baf2_proto::DIM_ADMIN_LAB;
+                let Some(target_level) = (if is_lab {
+                    host.level(horizon_baf2_proto::DIM_ADMIN_LAB)
+                } else {
+                    Some(level)
+                }) else {
+                    continue;
+                };
                 // Only register & apply if the block was genuinely written into the world (not canceled/rejected)
-                if !level
+                if !target_level
                     .block(&*host, pos)
                     .is_some_and(|k| k.id(&*host) == block_id)
                 {
                     continue;
                 }
-                if is_tracked_machine(&block_id) {
+                if !is_lab && is_tracked_machine(&block_id) {
+                    rt.live.draw_per_s.remove(&pos);
+                    rt.live.visuals.remove(&pos);
                     rt.machines.insert(pos, block_id.clone());
+                    rt.slot_stats_tick = 0;
+                    if reactor::is_nuclear_block(&block_id) {
+                        rt.reactor_detect_cache.clear();
+                    }
                 }
-                if block_id == "baf2:reactor_port" {
+                if !is_lab && block_id == "baf2:reactor_port" {
                     rt.persisted.reactor_port_modes.entry(pos).or_insert(0);
                 }
                 if flip_facing
-                    && let Some(raw_f) = level.block_property(&*host, pos, "facing")
+                    && let Some(raw_f) = target_level.block_property(&*host, pos, "facing")
                 {
                     let fwd_f = opposite_facing(&raw_f);
                     let flipped_state = if is_corner_belt_block(&block_id) {
@@ -829,7 +856,7 @@ impl Baf2Engine {
                         format!("{block_id}[facing={fwd_f}]")
                     };
                     if let Some(st) = host.block_state_id(&flipped_state) {
-                        let _ = level.set_block(
+                        let _ = target_level.set_block(
                             host,
                             pos,
                             st,
@@ -838,25 +865,32 @@ impl Baf2Engine {
                     }
                 }
                 if machine_menu_for_block(&block_id).is_some() {
-                    let _ = native_slots::ensure_machine_block_entity_ready(host, level, pos, &block_id);
+                    let _ = native_slots::ensure_machine_block_entity_ready(
+                        host,
+                        target_level,
+                        pos,
+                        &block_id,
+                    );
                 }
-                if matches!(block_id.as_str(), "baf2:storage_silo" | "baf2:dense_silo") {
-                    sync_silo_visual(host, level, &mut rt, pos);
+                if !is_lab && matches!(block_id.as_str(), "baf2:storage_silo" | "baf2:dense_silo") {
+                    sync_silo_visual(host, target_level, &mut rt, pos);
                 }
-                if matches!(
-                    block_id.as_str(),
-                    "baf2:water_pump"
-                        | "baf2:condenser"
-                        | "baf2:fluid_pipe"
-                        | "baf2:fluid_tank"
-                        | "baf2:coolant_mixer"
-                        | "baf2:centrifuge"
-                        | "baf2:synthesizer"
-                        | "baf2:reactor_port"
-                ) {
+                if !is_lab
+                    && matches!(
+                        block_id.as_str(),
+                        "baf2:water_pump"
+                            | "baf2:condenser"
+                            | "baf2:fluid_pipe"
+                            | "baf2:fluid_tank"
+                            | "baf2:coolant_mixer"
+                            | "baf2:centrifuge"
+                            | "baf2:synthesizer"
+                            | "baf2:reactor_port"
+                    )
+                {
                     need_fluid_recompute = true;
                 }
-                sync_belt_and_neighbors(host, level, pos, None);
+                sync_belt_and_neighbors(host, target_level, pos, None);
             }
             if need_fluid_recompute {
                 recompute_fluid_networks(host, level, &mut rt, 0.0);
@@ -1235,7 +1269,60 @@ impl Baf2Engine {
             }
         }
 
-        // P0-02: Always ensure `DIM_ISLANDS` ticks whenever load/unload/checkpoint/expansion jobs exist,
+            // Reconcile StaffInspection slots every 1 s: unload offline-inspected islands cleanly
+            // as soon as the last Admin leaves them (wipe-only if untouched, save if Edit Override used).
+            if tick.is_multiple_of(20) {
+                let mut present_by_island: HashMap<String, HashSet<u128>> = HashMap::new();
+                {
+                    let rt = self.runtime.lock().unwrap();
+                    for &p in &active_players {
+                        let pu = p.uuid();
+                        if !self.staff.is_in_staff_mode(pu) {
+                            continue;
+                        }
+                        if player_dim_id(&*host, p) != DIM_ISLANDS {
+                            continue;
+                        }
+                        if let Some(pos) = EntityRef::from(p).position(&*host) {
+                            let bp = [
+                                pos[0].floor() as i32,
+                                pos[1].floor() as i32,
+                                pos[2].floor() as i32,
+                            ];
+                            if let Some((isl_id, _)) = rt.slots.island_at_world_pos(bp) {
+                                present_by_island
+                                    .entry(isl_id.to_owned())
+                                    .or_default()
+                                    .insert(pu);
+                            }
+                        }
+                    }
+                }
+                let mut rt = self.runtime.lock().unwrap();
+                let staff_unloads = rt.slots.sync_staff_inspectors(&present_by_island);
+                if !staff_unloads.is_empty() {
+                    for (isl_id, slot, wipe_only) in staff_unloads {
+                        if wipe_only {
+                            let mut kept = Vec::with_capacity(rt.load_jobs.len());
+                            for mut job in rt.load_jobs.drain(..) {
+                                if job.island_id == isl_id {
+                                    job.release_tickets(host);
+                                } else {
+                                    kept.push(job);
+                                }
+                            }
+                            rt.load_jobs = kept;
+                            let _ = clear_slot_logic_state(host, &mut rt, &isl_id, slot, true);
+                            rt.unload_jobs.push(IslandUnloadJob::new_wipe_only(isl_id, slot));
+                        } else {
+                            rt.unload_jobs.push(IslandUnloadJob::new(isl_id, slot));
+                        }
+                    }
+                    self.ensure_overworld_ticking(host, &mut rt);
+                }
+            }
+
+            // P0-02: Always ensure `DIM_ISLANDS` ticks whenever load/unload/checkpoint/expansion jobs exist,
         // even when 0 players are currently in `DIM_ISLANDS` (e.g. direct Hub login or empty server unload).
         {
             let mut rt = self.runtime.lock().unwrap();
@@ -1877,12 +1964,22 @@ impl Baf2Engine {
                             } else if back_id == "baf2:reactor_port"
                                 && rt.persisted.reactor_port_modes.get(&back).copied().unwrap_or(0) % 4 == 1
                             {
-                                let reader = reactor::WorldBlockReader {
-                                    host: &*host,
-                                    level,
-                                    port_modes: &rt.persisted.reactor_port_modes,
+                                let det_opt = if let Some((cached_tick, cached_det)) =
+                                    rt.reactor_detect_cache.get(&back)
+                                    && tick.saturating_sub(*cached_tick) < 40
+                                {
+                                    cached_det.clone()
+                                } else {
+                                    let reader = reactor::WorldBlockReader {
+                                        host: &*host,
+                                        level,
+                                        port_modes: &rt.persisted.reactor_port_modes,
+                                    };
+                                    let d = reactor::detect_multiblock(&reader, back);
+                                    rt.reactor_detect_cache.insert(back, (tick, d.clone()));
+                                    d
                                 };
-                                if let Some(det) = reactor::detect_multiblock(&reader, back)
+                                if let Some(det) = det_opt
                                     && rt
                                         .persisted
                                         .reactors
@@ -2094,6 +2191,11 @@ impl Baf2Engine {
                 rt.machines.iter().map(|(&p, id)| (p, id.clone())).collect();
             rt.live.night = level.clock_time(&*host).is_some_and(machine_ops::is_night);
 
+            // Laser and battery decisions need the completed collider and island budgets.
+            rt.live.draw_per_s.clear();
+            let mut lasers = Vec::new();
+            let mut firing = HashSet::new();
+            let mut storage = Vec::new();
             for (pos, block_id) in machine_list {
                 let isl_idx = SlotCoord::from_world_xz(pos[0], pos[2]);
                 // P1-21: Pause simulation cleanly whenever the island has 0 online members (`GracePeriod`/`Loading`/`Unloading`)!
@@ -2110,8 +2212,21 @@ impl Baf2Engine {
                 // The block it hands its products to (same-slot only, `P0-16`!).
                 let out = machine_ops::front_of(pos, &facing);
                 let mut drawn_this_machine = 0.0f64;
+                let mut activity = Activity::Idle;
 
                 match block_id.as_str() {
+                    "baf2:laser" => lasers.push(pos),
+                    "baf2:battery_cell" | "baf2:charge_vault" => storage.push((pos, isl_idx)),
+                    "baf2:forge_hopper" => {
+                        if rt.live.forge_deliveries.remove(&pos) {
+                            activity = Activity::Running;
+                        }
+                    }
+                    "baf2:wireless_terminal" => {
+                        if rt.open_modals.values().any(|m| m.pos == pos && m.kind == ModalKind::WirelessTerminal) {
+                            activity = Activity::Running;
+                        }
+                    }
                     "baf2:solar_panel" => {
                         *delta_by_island.entry(isl_idx).or_insert(0.0) +=
                             f64::from(machine_ops::solar_power_per_s(rt.live.night)) * 0.5;
@@ -2127,6 +2242,7 @@ impl Baf2Engine {
                                 rt.dirty = true;
                                 need_fuel = false;
                             }
+                        activity = if need_fuel { Activity::NoInput } else { Activity::Running };
                         if !need_fuel {
                             let m = rt.persisted.machine_slots.entry(pos).or_default();
                             if m.burn_ticks > 0 {
@@ -2139,14 +2255,14 @@ impl Baf2Engine {
                     }
                     "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill" => {
                         let always_on = self.allow_sandbox && pos == [512 - 6, 65, -6];
-                        drawn_this_machine =
+                        (drawn_this_machine, activity) =
                             machine_ops::run_drill(host, level, &mut rt, pos, &block_id, out, cur_isl_power, always_on);
                     }
                     "baf2:sky_tap" => {
-                        drawn_this_machine = machine_ops::run_sky_tap(host, level, &mut rt, pos, out, tick, cur_isl_power);
+                        (drawn_this_machine, activity) = machine_ops::run_sky_tap(host, level, &mut rt, pos, out, tick, cur_isl_power);
                     }
                     "baf2:condenser" | "baf2:water_pump" => {
-                        drawn_this_machine = machine_ops::run_water_maker(&mut rt, pos, cur_isl_power);
+                        (drawn_this_machine, activity) = machine_ops::run_water_maker(&mut rt, pos, cur_isl_power);
                     }
                     "baf2:tree_cutter" => {
                         machine_ops::flush_output(host, level, &mut rt, pos, &block_id, out);
@@ -2157,10 +2273,12 @@ impl Baf2Engine {
                         let back = facing_delta(opposite_facing(&facing));
                         let target = [pos[0] + back[0], pos[1], pos[2] + back[2]];
                         if !border_guard::same_slot_xz(pos, target) {
+                            machine_visuals::sync(host, level, &mut rt, pos, Activity::NoInput);
                             continue;
                         }
                         match trees::cutter_target(&*host, level, target) {
                             trees::CutterTarget::Tree(wood) => {
+                                activity = Activity::OutputFull;
                                 let log_id = trees::log_item(wood);
                                 // Fuel and power pay for cuts only: a cutter waiting on its tree, or on a
                                 // full output, spends nothing.
@@ -2177,6 +2295,13 @@ impl Baf2Engine {
                                         powered
                                     } else {
                                         machine_ops::burn_step(host, level, &mut rt, pos, &block_id)
+                                    };
+                                    activity = if running {
+                                        Activity::Running
+                                    } else if coupler > 0 {
+                                        Activity::NoPower
+                                    } else {
+                                        Activity::NoInput
                                     };
                                     let interval = (recipes::TREE_CUT_TICKS / speed).max(machine_ops::STEP_TICKS);
                                     if running
@@ -2221,10 +2346,12 @@ impl Baf2Engine {
                     "baf2:crop_harvester" => {
                         machine_ops::flush_output(host, level, &mut rt, pos, &block_id, out);
                         let draw = recipes::power_per_step(recipes::CROP_HARVEST_POWER_PER_OP, recipes::CROP_HARVEST_TICKS);
+                        activity = if cur_isl_power < draw { Activity::NoPower } else { Activity::OutputFull };
                         if cur_isl_power >= draw
                             && native_slots::outputs_can_accept(&*host, level, pos, &block_id, "minecraft:wheat", 1)
                         {
                             drawn_this_machine = draw;
+                            activity = Activity::Running;
                             let has_fert = native_slots::count_in_inputs(&*host, level, pos, &block_id, "baf2:fertiliser") > 0;
                             // The field grows a stage every second pass, every pass with Fertiliser.
                             let grows = has_fert || (tick / u64::from(recipes::CROP_HARVEST_TICKS)) % 2 == 0;
@@ -2281,6 +2408,7 @@ impl Baf2Engine {
                         machine_ops::flush_output(host, level, &mut rt, pos, &block_id, out);
                         // P0-19: Require an ACTUAL `baf2:caged_*` item inside slot 0! Remove stale
                         // `mob_farm_mobs` entry whenever slot 0 is emptied so cage-less farming is impossible.
+                        activity = Activity::NoInput;
                         let cage_mob = native_slots::read_slot(&*host, level, pos, 0)
                             .and_then(|(id, _)| recipes::mob_name_for_cage_item(&id).map(str::to_owned));
                         match &cage_mob {
@@ -2297,7 +2425,9 @@ impl Baf2Engine {
                             let (_, pwr_s, drops) = horizon_baf2_proto::mob_farm_spec(&mob);
                             let void_mask = rt.persisted.mob_farm_void.get(&pos).copied().unwrap_or(0);
                             let cost = pwr_s * 0.5;
+                            activity = if cur_isl_power < cost { Activity::NoPower } else { Activity::OutputFull };
                             if cur_isl_power >= cost && !native_slots::all_outputs_full(&*host, level, pos, &block_id) {
+                                activity = Activity::Running;
                                 drawn_this_machine = cost;
                                 if machine_ops::advance(&mut rt, pos, 240, machine_ops::STEP_TICKS) {
                                     for (di, &drop_id) in drops.iter().enumerate() {
@@ -2311,20 +2441,25 @@ impl Baf2Engine {
                         }
                     }
                     "baf2:coolant_mixer" => {
-                        drawn_this_machine = machine_ops::run_coolant_mixer(host, level, &mut rt, pos, cur_isl_power);
+                        (drawn_this_machine, activity) = machine_ops::run_coolant_mixer(host, level, &mut rt, pos, cur_isl_power);
                     }
                     "baf2:collider" => {
                         let (slots, dists, ready) = scan_collider_lasers(&*host, level, pos);
                         let draw = (ready as f64) * COLLIDER_LASER_DRAW * 0.5;
                         let is_firing_now = {
                             let st = rt.persisted.colliders.entry(pos).or_default();
-                            if !st.hold
-                                && ready > 0
-                                && st.star_alloy >= 16
-                                && st.glow_dust >= 4
-                                && st.nova_out < 16
-                                && cur_isl_power >= draw
-                            {
+                            activity = if st.hold {
+                                Activity::Paused
+                            } else if st.nova_out >= 16 {
+                                Activity::OutputFull
+                            } else if ready == 0 || st.star_alloy < 16 || st.glow_dust < 4 {
+                                Activity::NoInput
+                            } else if cur_isl_power < draw {
+                                Activity::NoPower
+                            } else {
+                                Activity::Running
+                            };
+                            if activity == Activity::Running {
                                 drawn_this_machine = draw;
                                 let gain = COLLIDER_FOCUS_BY_LASERS[(ready as usize).min(4)] / 2;
                                 st.focus = st.focus.saturating_add(gain);
@@ -2343,6 +2478,12 @@ impl Baf2Engine {
                         // ACTIVE COLLIDER LASER BEAM HAZARD: walking through any firing beam deals real damage!
                         if is_firing_now {
                             let dirs: [[i32; 3]; 4] = [[0, 0, -1], [1, 0, 0], [0, 0, 1], [-1, 0, 0]];
+                            for (i, dir) in dirs.iter().enumerate() {
+                                if slots[i] == 2 {
+                                    let dist = i32::from(dists[i]);
+                                    firing.insert([pos[0] + dir[0] * dist, pos[1], pos[2] + dir[2] * dist]);
+                                }
+                            }
                             let cx = pos[0] as f64 + 0.5;
                             let cy = pos[1] as f64 + 0.5;
                             let cz = pos[2] as f64 + 0.5;
@@ -2399,12 +2540,21 @@ impl Baf2Engine {
                         if matches!(cat, BlockCategory::Processor | BlockCategory::Assembler)
                             && native_slots::slot_layout(&block_id).is_some()
                         {
-                            drawn_this_machine =
+                            (drawn_this_machine, activity) =
                                 machine_ops::run_processor(host, level, &mut rt, pos, &block_id, out, tick, cur_isl_power);
                         }
                     }
                 }
+                // Only these machines can intentionally return to idle here. Lasers and storage
+                // depend on the result of the entire step and are synchronized below.
+                if activity != Activity::Idle || matches!(block_id.as_str(),
+                    "baf2:condenser" | "baf2:water_pump" | "baf2:tree_cutter" |
+                    "baf2:wireless_terminal" | "baf2:forge_hopper")
+                {
+                    machine_visuals::sync(host, level, &mut rt, pos, activity);
+                }
                 if drawn_this_machine > 0.0 {
+                    rt.live.draw_per_s.insert(pos, (drawn_this_machine * 2.0).round() as u32);
                     let avail = avail_power_by_island.entry(isl_idx).or_insert(cur_isl_power);
                     deduct_island_power_budget(
                         avail,
@@ -2425,13 +2575,20 @@ impl Baf2Engine {
                     continue;
                 }
                 let r_t0 = std::time::Instant::now();
-                let det_opt = {
+                let det_opt = if let Some((cached_tick, cached_det)) =
+                    rt.reactor_detect_cache.get(&anchor)
+                    && tick.saturating_sub(*cached_tick) < 40
+                {
+                    cached_det.clone()
+                } else {
                     let reader = reactor::WorldBlockReader {
                         host: &*host,
                         level,
                         port_modes: &rt.persisted.reactor_port_modes,
                     };
-                    reactor::detect_multiblock(&reader, anchor)
+                    let d = reactor::detect_multiblock(&reader, anchor);
+                    rt.reactor_detect_cache.insert(anchor, (tick, d.clone()));
+                    d
                 };
                 let Some(det) = det_opt else {
                     // P0-12: Refund stored Uranium Pellets & Spent Pellets BEFORE removing a broken
@@ -2509,7 +2666,7 @@ impl Baf2Engine {
                     let st = rt.persisted.reactors.entry(anchor).or_default();
                     (
                         st.running,
-                        st.last_visual_active,
+                        (st.last_visual_active, st.last_visual_danger),
                         st.power_pct,
                         st.overdrive,
                         st.fuel_boost_ticks,
@@ -2558,7 +2715,7 @@ impl Baf2Engine {
                 let mut produced_waste: u32 = 0;
                 let mut play_alarm = false;
 
-                let (cur_heat_pct, is_now_running) = {
+                let (cur_heat_pct, is_now_running, producing, danger) = {
                     let st = rt.persisted.reactors.entry(anchor).or_default();
                     if !det.valid && st.running {
                         st.running = false;
@@ -2624,8 +2781,9 @@ impl Baf2Engine {
                     }
 
                     let now_run = st.running && !waste_full && st.fuel_pellets > 0;
-                    st.last_visual_active = now_run;
-                    (st.heat_pct, now_run)
+                    st.last_visual_active = now_run && phys.power_mw > 0;
+                    st.last_visual_danger = st.running && st.heat_pct >= reactor::HEAT_HOT_PCT;
+                    (st.heat_pct, now_run, st.last_visual_active, st.last_visual_danger)
                 };
 
                 // Execute real destructive Meltdown inside the chamber: fuel/graphite/coolant -> `baf2:reactor_slag`!
@@ -2666,8 +2824,8 @@ impl Baf2Engine {
                 if is_now_running && overdrive && tick.is_multiple_of(20) {
                     record_quest_event_at(&mut rt, anchor, QuestEvent::OverdriveSecond);
                 }
-                if is_now_running != prev_visual {
-                    reactor::sync_frame_active_visual(host, level, &det.shell_frames, is_now_running);
+                if (producing, danger) != prev_visual {
+                    reactor::sync_frame_active_visual(host, level, &det.shell_frames, producing, danger);
                 }
 
                 // Auto-eject 1:1 Nuclear Waste out any `output` port onto adjacent belt/silo, else buffer up to `waste_cap`
@@ -2837,8 +2995,14 @@ impl Baf2Engine {
                 *slot_sim_ns.entry(isl_idx).or_insert(0) += r_t0.elapsed().as_nanos();
             }
 
+            // Refresh O(1) per-slot machine counts & power capacities once per second (1 Hz)
+            if tick % 20 == 0 || rt.slot_stats_tick == 0 {
+                rt.refresh_slot_stats_cache();
+            }
+
             // Commit independent per-island energy pools (strictly ONLY for actively simulating islands `P1-21`!)
             let active_slots = rt.slots.all_simulating_slots();
+            let mut charge_levels = HashMap::new();
             let mut active_ids = HashSet::with_capacity(active_slots.len());
             for (isl_id, slot) in &active_slots {
                 active_ids.insert(isl_id.clone());
@@ -2847,10 +3011,20 @@ impl Baf2Engine {
                 let d = delta_by_island.get(slot).copied().unwrap_or(0.0);
                 let cap = power_capacity_for_slot(&rt, *slot);
                 let next_p = (slot_power_get(&rt, *slot) + d).clamp(0.0, cap);
+                charge_levels.insert(*slot, machine_visuals::charge(next_p, cap));
                 if let Some(prog) = rt.island_progress.get_mut(isl_id) {
                     prog.power = next_p;
                     prog.power_net_per_sec = d * 2.0;
                 }
+            }
+            for (pos, slot) in storage {
+                if let Some(&state) = charge_levels.get(&slot) {
+                    machine_visuals::sync(host, level, &mut rt, pos, state);
+                }
+            }
+            for pos in lasers {
+                let activity = if firing.contains(&pos) { Activity::Running } else { Activity::Idle };
+                machine_visuals::sync(host, level, &mut rt, pos, activity);
             }
             self.staff.prune_unloaded_island_ticks(&active_ids);
 
@@ -3003,11 +3177,7 @@ impl Baf2Engine {
                     .machines
                     .iter()
                     .map(|(&p, id)| {
-                        let active = rt
-                            .persisted
-                            .machine_slots
-                            .get(&p)
-                            .is_some_and(|m| m.burn_ticks > 0 || m.progress > 0);
+                        let active = rt.live.visuals.get(&p) == Some(&Activity::Running);
                         let elec = rt.persisted.electrified.contains(&p);
                         (p, id.clone(), active, elec)
                     })
@@ -3044,15 +3214,15 @@ impl Baf2Engine {
                             spawn_particle(host, level, |p| p.electric_spark, [mx, my + 0.2, mz], [0.35, 0.3, 0.35], 0.04, 3);
                             emitted_p += 1;
                         }
-                        "baf2:water_pump" if rt.watered.contains(&mpos) => {
+                        "baf2:water_pump" if active => {
                             spawn_particle(host, level, |p| p.splash, [mx, my, mz], [0.22, 0.12, 0.22], 0.03, 2);
                             emitted_p += 1;
                         }
-                        "baf2:coolant_mixer" if rt.watered.contains(&mpos) => {
+                        "baf2:coolant_mixer" if active => {
                             spawn_particle(host, level, |p| p.snowflake, [mx, my, mz], [0.22, 0.18, 0.22], 0.02, 2);
                             emitted_p += 1;
                         }
-                        "baf2:homestead_core" | "baf2:star_forge" | "baf2:sky_tap" => {
+                        "baf2:homestead_core" | "baf2:star_forge" | "baf2:sky_tap" if bid != "baf2:sky_tap" || active => {
                             spawn_particle(host, level, |p| p.enchant, [mx, my + 0.3, mz], [0.35, 0.35, 0.35], 0.05, 2);
                             emitted_p += 1;
                         }
@@ -3103,11 +3273,33 @@ impl Baf2Engine {
                         {
                             let cur_ch = rt.sky_charges.get(&uuid).copied().unwrap_or(20);
                             let pad_slot = SlotCoord::from_world_xz(pp[0], pp[2]);
-                            let cur_p = slot_power_get(&rt, pad_slot);
+                            let mut cur_p = slot_power_get(&rt, pad_slot);
                             if cur_ch < 20 && cur_p >= 5.0 {
                                 rt.sky_charges.insert(uuid, (cur_ch + 2).min(20));
-                                slot_power_set(&mut rt, pad_slot, (cur_p - 5.0).max(0.0));
+                                cur_p = (cur_p - 5.0).max(0.0);
+                                slot_power_set(&mut rt, pad_slot, cur_p);
                                 rt.dirty = true;
+                            }
+                            // Charging Pad energy repair: repair 15 durability on the first worn
+                            // `baf2:*` gear item in inventory for 10.0 island power (2 Hz).
+                            if cur_p >= 10.0
+                                && let Some((slot_idx, mut worn_st)) = p
+                                    .inventory_slots(&*host)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .find(|(_, st)| {
+                                        st.count() > 0
+                                            && st.is_damaged()
+                                            && st.item().id(&*host).starts_with("baf2:")
+                                    })
+                            {
+                                let next_dmg = worn_st.damage().saturating_sub(15);
+                                worn_st.set_damage(next_dmg);
+                                if p.set_inventory_slot(host, slot_idx, Some(worn_st)).is_ok() {
+                                    let next_p = (cur_p - 10.0).max(0.0);
+                                    slot_power_set(&mut rt, pad_slot, next_p);
+                                    rt.dirty = true;
+                                }
                             }
                         }
 
@@ -3198,9 +3390,8 @@ impl Baf2Engine {
                                             continue;
                                         }
                                     }
-                                    let iid = stack.item().id(&*host);
-                                    let cnt = stack.count();
-                                    if give_item(host, p, &iid, cnt) {
+                                    // Preserve exact stack durability (`give_stack`) so Pull Charm never free-repairs tools!
+                                    if p.give_stack(host, stack).is_ok() {
                                         let _ = e.discard(host);
                                     }
                                 }

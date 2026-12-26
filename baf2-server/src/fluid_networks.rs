@@ -123,12 +123,17 @@ pub(crate) fn recompute_fluid_networks(
     // for stays on its line but gives nothing.
     let mut maker_rate: HashMap<[i32; 3], u32> = HashMap::new();
     for (&pos, id) in &rt.machines {
-        let mult = recipes::coupler_divisor_and_power(machine_ops::coupler_level_at(rt, pos)).0;
-        let rate = match id.as_str() {
-            "baf2:condenser" => WATER_PUMP_RATE * mult,
-            "baf2:water_pump" if has_adjacent_water(&*host, level, pos) => WATER_PUMP_RATE * 4 * mult,
-            _ => continue,
-        };
+        if !matches!(id.as_str(), "baf2:water_pump" | "baf2:condenser") {
+            continue;
+        }
+        let rate = horizon_baf2_proto::water_maker_rate(
+            id,
+            id == "baf2:water_pump" && has_adjacent_water(&*host, level, pos),
+            machine_ops::coupler_level_at(rt, pos),
+        );
+        if rate == 0 {
+            continue;
+        }
         let powered = !rt.live.makers_unpowered.contains(&pos);
         maker_rate.insert(pos, if powered { rate } else { 0 });
     }
@@ -391,6 +396,7 @@ pub(crate) fn recompute_fluid_networks(
                         let line = comp_info.get(&net).copied().unwrap_or_default();
                         rt.watered.insert(pos);
                         FluidNodeInfo {
+                            network_id: net,
                             fluid_kind: 1,
                             supply_per_sec: line.supply_per_sec.max(rate),
                             used_per_sec: used.get(&net).copied().unwrap_or(0),

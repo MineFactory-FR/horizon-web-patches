@@ -611,12 +611,13 @@ pub fn coupler_item_for_level(level: u8) -> Option<&'static str> {
 }
 
 pub fn coupler_divisor_and_power(level: u8) -> (u32, f64) {
-    match level {
-        1 => (2, 8.0),
-        2 => (4, 32.0),
-        3 => (8, 128.0),
-        _ => (1, 0.0),
-    }
+    let power = match level {
+        1 => 8.0,
+        2 => 32.0,
+        3 => 128.0,
+        _ => 0.0,
+    };
+    (horizon_baf2_proto::coupler_multiplier(level), power)
 }
 
 /// Any vanilla log, whatever its wood.
@@ -881,9 +882,6 @@ pub const PROCESS_WATER_PER_S: u32 = 2;
 
 /// Water a second one Coolant Mixer turns into as much Cryo (144 per operation).
 pub const MIXER_WATER_PER_S: u32 = 12;
-
-/// Power a Condenser draws a second while it makes water (60 per operation of 2 s).
-pub const CONDENSER_POWER_PER_S: f64 = 30.0;
 
 /// Power a Coolant Mixer draws a second while it makes Cryo (720 per operation of 12 s).
 pub const MIXER_POWER_PER_S: f64 = 60.0;

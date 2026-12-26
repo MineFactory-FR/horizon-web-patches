@@ -67,6 +67,12 @@ pub struct WorldIslandRow {
     pub power: f64,
     pub is_sandbox: bool,
     pub allow_visitors: bool,
+    #[serde(default)]
+    pub access_mode: horizon_baf2_proto::IslandAccessMode,
+    #[serde(default)]
+    pub icon_item: String,
+    #[serde(default)]
+    pub tagline: String,
     pub expanded_tier: u32,
     pub has_relevant_data: bool,
     pub last_active_at: i64,
@@ -95,6 +101,10 @@ pub struct IslandMemberRow {
 pub struct LeaderboardRow {
     pub island_id: String,
     pub name: String,
+    #[serde(default)]
+    pub icon_item: String,
+    #[serde(default)]
+    pub tagline: String,
     pub owner_uuid: String,
     pub owner_name: String,
     pub core_tier: u32,
@@ -102,8 +112,43 @@ pub struct LeaderboardRow {
     pub power: f64,
     pub member_count: u32,
     pub allow_visitors: bool,
+    #[serde(default)]
+    pub access_mode: horizon_baf2_proto::IslandAccessMode,
     pub grid_x: i32,
     pub grid_z: i32,
+}
+
+/// Persisted slot inside a per-profile player inventory (`player_island_inventories`, `ADR-0021`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedProfileSlot {
+    pub slot: u32,
+    pub item_id: String,
+    pub count: u32,
+    #[serde(default)]
+    pub damage: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileInventoryRecord {
+    pub slots: Vec<SavedProfileSlot>,
+    pub starter_kit_granted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IslandInviteRow {
+    pub code: String,
+    pub island_id: String,
+    pub uses_count: u32,
+    pub max_uses: u32,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PlayerIslandSummaryRow {
+    pub island: WorldIslandRow,
+    pub role: MemberRole,
+    pub owner_name: String,
+    pub member_count: u8,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +193,8 @@ pub struct GuestInspection {
 pub enum GuestMergeStrategy {
     PromoteInPlace,
     TransferIsland,
+    /// Adopts the Guest's island as a new independent profile slot when the target has `< 3` owned islands (`ADR-0021`).
+    AdoptAsNewSlot,
     SurplusToRecovery,
     ReplaceTarget,
     DiscardGuest,
@@ -483,6 +530,18 @@ impl WorldDb {
             );
             CREATE INDEX IF NOT EXISTS idx_player_last_locations_island
                 ON player_last_locations(island_id);
+
+            -- Schema v15 (`ADR-0021`): Per-profile isolated player inventories (slots + wear/durability)
+            CREATE TABLE IF NOT EXISTS player_island_inventories (
+                player_uuid TEXT NOT NULL,
+                island_id TEXT NOT NULL REFERENCES islands(island_id) ON DELETE CASCADE,
+                inventory_json TEXT NOT NULL DEFAULT '[]',
+                starter_kit_granted INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (player_uuid, island_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_player_island_inv_player
+                ON player_island_inventories(player_uuid);
             ",
         )
         .map_err(|e| format!("init baf2-world.sqlite schema: {e}"))?;
@@ -527,10 +586,35 @@ impl WorldDb {
             "ALTER TABLE player_prefs ADD COLUMN wilds_minimap_mode INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        // Schema v15 (`ADR-0021`): 3-mode visitor access, native item emblem, optional tagline, delete/reset cooldown
+        let added_access_mode = conn
+            .execute(
+                "ALTER TABLE islands ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'request'",
+                [],
+            )
+            .is_ok();
+        if added_access_mode {
+            let _ = conn.execute(
+                "UPDATE islands SET access_mode = 'private' WHERE allow_visitors = 0",
+                [],
+            );
+        }
+        let _ = conn.execute(
+            "ALTER TABLE islands ADD COLUMN icon_item TEXT NOT NULL DEFAULT 'baf2:homestead_core'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE islands ADD COLUMN tagline TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE player_prefs ADD COLUMN last_island_delete_or_reset_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         conn.execute(
-            "INSERT INTO world_meta (key, value) VALUES ('schema_version', '14')
-             ON CONFLICT(key) DO UPDATE SET value = '14'",
+            "INSERT INTO world_meta (key, value) VALUES ('schema_version', '15')
+             ON CONFLICT(key) DO UPDATE SET value = '15'",
             [],
         )
         .map_err(|e| format!("seed world_meta: {e}"))?;
@@ -963,6 +1047,9 @@ impl WorldDb {
                 power: 0.0,
                 is_sandbox: false,
                 allow_visitors: true,
+                access_mode: horizon_baf2_proto::IslandAccessMode::Request,
+                icon_item: horizon_baf2_proto::DEFAULT_ISLAND_ICON_ITEM.to_owned(),
+                tagline: String::new(),
                 expanded_tier: 1,
                 has_relevant_data: false,
                 last_active_at: now,
@@ -1228,7 +1315,8 @@ impl WorldDb {
             .query_row(
                 "SELECT i.island_id, i.grid_x, i.grid_z, i.owner_uuid, i.name, i.core_tier,
                         i.starwright_stage, i.starwright_done, i.star_forge_deliveries, i.power,
-                        i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at
+                        i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at,
+                        i.access_mode, i.icon_item, i.tagline
                  FROM player_prefs p
                  JOIN island_members m ON m.island_id = p.active_island_id AND m.player_uuid = p.player_uuid
                  JOIN islands i ON i.island_id = m.island_id
@@ -1245,7 +1333,8 @@ impl WorldDb {
         conn.query_row(
             "SELECT i.island_id, i.grid_x, i.grid_z, i.owner_uuid, i.name, i.core_tier,
                     i.starwright_stage, i.starwright_done, i.star_forge_deliveries, i.power,
-                    i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at
+                    i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at,
+                    i.access_mode, i.icon_item, i.tagline
              FROM islands i
              JOIN island_members m ON m.island_id = i.island_id
              WHERE m.player_uuid = ?1 AND i.is_sandbox = 0
@@ -1264,7 +1353,8 @@ impl WorldDb {
         conn.query_row(
             "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
                     starwright_stage, starwright_done, star_forge_deliveries, power,
-                    is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                    is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at,
+                    access_mode, icon_item, tagline
              FROM islands WHERE grid_x = ?1 AND grid_z = ?2",
             params![gx, gz],
             row_to_island,
@@ -1279,7 +1369,8 @@ impl WorldDb {
         conn.query_row(
             "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
                     starwright_stage, starwright_done, star_forge_deliveries, power,
-                    is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                    is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at,
+                    access_mode, icon_item, tagline
              FROM islands WHERE island_id = ?1",
             params![island_id],
             row_to_island,
@@ -1308,7 +1399,8 @@ impl WorldDb {
                 .query_row(
                     "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
                             starwright_stage, starwright_done, star_forge_deliveries, power,
-                            is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                            is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at,
+                            access_mode, icon_item, tagline
                      FROM islands WHERE island_id = ?1",
                     params![id],
                     row_to_island,
@@ -1321,7 +1413,8 @@ impl WorldDb {
         conn.query_row(
             "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
                     starwright_stage, starwright_done, star_forge_deliveries, power,
-                    is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                    is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at,
+                    access_mode, icon_item, tagline
              FROM islands WHERE owner_uuid = ?1 AND is_sandbox = 0
              ORDER BY created_at ASC LIMIT 1",
             params![player_uuid],
@@ -1339,11 +1432,18 @@ impl WorldDb {
         conn.query_row(
             "SELECT i.island_id, i.grid_x, i.grid_z, i.owner_uuid, i.name, i.core_tier,
                     i.starwright_stage, i.starwright_done, i.star_forge_deliveries, i.power,
-                    i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at
+                    i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at,
+                    i.access_mode, i.icon_item, i.tagline
              FROM islands i
              JOIN island_members m ON m.island_id = i.island_id
+             LEFT JOIN player_prefs pp ON pp.player_uuid = m.player_uuid
              WHERE LOWER(m.display_name) = LOWER(?1) AND i.is_sandbox = 0
-             ORDER BY CASE WHEN m.role = 'owner' THEN 0 ELSE 1 END
+             ORDER BY CASE
+                        WHEN pp.active_island_id = i.island_id THEN 0
+                        WHEN m.role = 'owner' THEN 1
+                        ELSE 2
+                      END,
+                      i.last_active_at DESC
              LIMIT 1",
             params![display_name.trim()],
             row_to_island,
@@ -1460,20 +1560,43 @@ impl WorldDb {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn set_island_allow_visitors(
         &self,
         island_id: &str,
         actor_uuid: &str,
         allow_visitors: bool,
     ) -> Result<bool, String> {
+        let mode = if allow_visitors {
+            horizon_baf2_proto::IslandAccessMode::Request
+        } else {
+            horizon_baf2_proto::IslandAccessMode::Private
+        };
+        self.set_island_access_mode(island_id, actor_uuid, mode)
+    }
+
+    /// Sets one of the 3 explicit visitor access modes (`private | request | open`), keeping legacy
+    /// `allow_visitors` cleanly synchronized (`ADR-0021` D3).
+    pub fn set_island_access_mode(
+        &self,
+        island_id: &str,
+        actor_uuid: &str,
+        mode: horizon_baf2_proto::IslandAccessMode,
+    ) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
         let changed = conn
             .execute(
-                "UPDATE islands SET allow_visitors = ?3, updated_at = ?4
+                "UPDATE islands SET access_mode = ?3, allow_visitors = ?4, updated_at = ?5
                  WHERE island_id = ?1 AND owner_uuid = ?2",
-                params![island_id, actor_uuid, i32::from(allow_visitors), unix_now()],
+                params![
+                    island_id,
+                    actor_uuid,
+                    mode.as_str(),
+                    i32::from(mode.allows_visitors()),
+                    unix_now(),
+                ],
             )
-            .map_err(|e| format!("set_island_allow_visitors: {e}"))?;
+            .map_err(|e| format!("set_island_access_mode: {e}"))?;
         Ok(changed > 0)
     }
 
@@ -1483,9 +1606,9 @@ impl WorldDb {
         actor_uuid: &str,
         new_name: &str,
     ) -> Result<bool, String> {
-        let clean = new_name.trim();
-        if clean.is_empty() || clean.chars().count() > 36 {
-            return Err("Nom d'île invalide (1 à 36 caractères)".to_owned());
+        let clean = horizon_baf2_proto::sanitize_island_name(new_name);
+        if clean.is_empty() {
+            return Err("Nom d'île invalide (1 à 32 caractères)".to_owned());
         }
         let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
         let changed = conn
@@ -1496,6 +1619,592 @@ impl WorldDb {
             )
             .map_err(|e| format!("rename_island: {e}"))?;
         Ok(changed > 0)
+    }
+
+    /// Updates an owned island's name, native item emblem, and optional tagline (`ADR-0021`).
+    pub fn update_island_meta(
+        &self,
+        island_id: &str,
+        actor_uuid: &str,
+        name: &str,
+        icon_item: &str,
+        tagline: &str,
+    ) -> Result<bool, String> {
+        let clean_name = horizon_baf2_proto::sanitize_island_name(name);
+        if clean_name.is_empty() {
+            return Err("Nom d'île invalide (1 à 32 caractères)".to_owned());
+        }
+        let clean_icon = horizon_baf2_proto::sanitize_island_icon(icon_item);
+        let clean_tag = horizon_baf2_proto::sanitize_island_tagline(tagline);
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let changed = conn
+            .execute(
+                "UPDATE islands SET name = ?3, icon_item = ?4, tagline = ?5, updated_at = ?6
+                 WHERE island_id = ?1 AND owner_uuid = ?2",
+                params![island_id, actor_uuid, clean_name, clean_icon, clean_tag, unix_now()],
+            )
+            .map_err(|e| format!("update_island_meta: {e}"))?;
+        Ok(changed > 0)
+    }
+
+    /// Lists every owned and joined Co-op island profile belonging to `player_uuid` (`ADR-0021`).
+    pub fn list_player_islands(&self, player_uuid: &str) -> Result<Vec<PlayerIslandSummaryRow>, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT i.island_id, i.grid_x, i.grid_z, i.owner_uuid, i.name, i.core_tier,
+                        i.starwright_stage, i.starwright_done, i.star_forge_deliveries, i.power,
+                        i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at,
+                        i.access_mode, i.icon_item, i.tagline,
+                        m.role,
+                        COALESCE((SELECT mo.display_name FROM island_members mo WHERE mo.island_id = i.island_id AND mo.role = 'owner' LIMIT 1), 'Engineer'),
+                        (SELECT COUNT(*) FROM island_members mc WHERE mc.island_id = i.island_id)
+                 FROM islands i
+                 JOIN island_members m ON m.island_id = i.island_id
+                 WHERE m.player_uuid = ?1 AND i.is_sandbox = 0
+                 ORDER BY CASE WHEN m.role = 'owner' THEN 0 ELSE 1 END, i.created_at ASC",
+            )
+            .map_err(|e| format!("prepare list_player_islands: {e}"))?;
+        let rows = stmt
+            .query_map(params![player_uuid], |r| {
+                let island = row_to_island(r)?;
+                let role_s: String = r.get(18)?;
+                let owner_name: String = r.get(19)?;
+                let member_count = r.get::<_, i64>(20)?.clamp(1, u8::MAX as i64) as u8;
+                Ok(PlayerIslandSummaryRow {
+                    island,
+                    role: MemberRole::from_db(&role_s).unwrap_or(MemberRole::Coop),
+                    owner_name,
+                    member_count,
+                })
+            })
+            .map_err(|e| format!("query list_player_islands: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// Returns `(owned_count, coop_count)` for `player_uuid` across non-sandbox islands.
+    pub fn count_player_islands(&self, player_uuid: &str) -> Result<(u8, u8), String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let owned: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM islands i
+                 JOIN island_members m ON m.island_id = i.island_id
+                 WHERE m.player_uuid = ?1 AND m.role = 'owner' AND i.is_sandbox = 0",
+                params![player_uuid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count owned islands: {e}"))?;
+        let coop: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM islands i
+                 JOIN island_members m ON m.island_id = i.island_id
+                 WHERE m.player_uuid = ?1 AND m.role = 'coop' AND i.is_sandbox = 0",
+                params![player_uuid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count coop islands: {e}"))?;
+        Ok((owned.clamp(0, u8::MAX as i64) as u8, coop.clamp(0, u8::MAX as i64) as u8))
+    }
+
+    /// Creates a brand-new owned island profile enforcing `ADR-0021` quotas (3 owned for accounts,
+    /// 1 total for unlinked Guests) and switches `active_island_id` atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_player_island(
+        &self,
+        player_uuid: &str,
+        display_name: &str,
+        is_guest: bool,
+        name: &str,
+        access_mode: horizon_baf2_proto::IslandAccessMode,
+        icon_item: &str,
+        tagline: &str,
+    ) -> Result<WorldIslandRow, String> {
+        let (owned, coop) = self.count_player_islands(player_uuid)?;
+        if is_guest {
+            if owned.saturating_add(coop) >= horizon_baf2_proto::MAX_ISLANDS_GUEST {
+                return Err(
+                    "Mode Invité limité à 1 île — créez un compte gratuit pour débloquer jusqu'à 3 îles + 3 Co-op."
+                        .to_owned(),
+                );
+            }
+        } else if owned >= horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT {
+            return Err(format!(
+                "Limite atteinte : vous possédez déjà {}/{} îles.",
+                owned,
+                horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT
+            ));
+        }
+
+        let clean_name = horizon_baf2_proto::sanitize_island_name(name);
+        let effective_name = if clean_name.is_empty() {
+            let clean_player = display_name.trim();
+            if clean_player.is_empty() {
+                format!("Usine #{}", owned + 1)
+            } else {
+                format!("Usine de {clean_player} #{}", owned + 1)
+            }
+        } else {
+            clean_name
+        };
+        let clean_icon = horizon_baf2_proto::sanitize_island_icon(icon_item);
+        let clean_tag = horizon_baf2_proto::sanitize_island_tagline(tagline);
+        let (gx, gz) = self.next_free_spiral_slot()?;
+        let now = unix_now();
+        let short_tag: String = player_uuid
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(12)
+            .collect();
+        let nonce = (os_random_u64() & 0xFFFF) as u16;
+        let island_id = format!("isl_{short_tag}_{now}_{nonce:04x}");
+
+        let mut conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin create_player_island tx: {e}"))?;
+        tx.execute(
+            "INSERT INTO islands (
+                island_id, grid_x, grid_z, owner_uuid, name, core_tier, starwright_stage,
+                starwright_done, star_forge_deliveries, power, is_sandbox, allow_visitors,
+                access_mode, icon_item, tagline,
+                expanded_tier, has_relevant_data, last_active_at, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 0, 0, 0.0, 0, ?6, ?7, ?8, ?9, 1, 0, ?10, ?10, ?10)",
+            params![
+                island_id,
+                gx,
+                gz,
+                player_uuid,
+                effective_name,
+                i32::from(access_mode.allows_visitors()),
+                access_mode.as_str(),
+                clean_icon,
+                clean_tag,
+                now,
+            ],
+        )
+        .map_err(|e| format!("insert new island: {e}"))?;
+        tx.execute(
+            "INSERT INTO island_members (island_id, player_uuid, display_name, role, joined_at)
+             VALUES (?1, ?2, ?3, 'owner', ?4)",
+            params![island_id, player_uuid, display_name, now],
+        )
+        .map_err(|e| format!("insert new island owner: {e}"))?;
+        tx.execute(
+            "INSERT INTO player_prefs (player_uuid, display_name, home_island_id, active_island_id, last_seen_at)
+             VALUES (?1, ?2, ?3, ?3, ?4)
+             ON CONFLICT(player_uuid) DO UPDATE SET
+               display_name = excluded.display_name,
+               home_island_id = COALESCE(player_prefs.home_island_id, excluded.home_island_id),
+               active_island_id = excluded.active_island_id,
+               last_seen_at = excluded.last_seen_at",
+            params![player_uuid, display_name, island_id, now],
+        )
+        .map_err(|e| format!("update active_island on create: {e}"))?;
+        tx.commit().map_err(|e| format!("commit create_player_island: {e}"))?;
+        drop(conn);
+        self.invalidate_member_role_cache();
+
+        Ok(WorldIslandRow {
+            island_id,
+            grid_x: gx,
+            grid_z: gz,
+            owner_uuid: player_uuid.to_owned(),
+            name: effective_name,
+            core_tier: 1,
+            starwright_stage: 1,
+            starwright_done: 0,
+            star_forge_deliveries: 0,
+            power: 0.0,
+            is_sandbox: false,
+            allow_visitors: access_mode.allows_visitors(),
+            access_mode,
+            icon_item: clean_icon.to_owned(),
+            tagline: clean_tag,
+            expanded_tier: 1,
+            has_relevant_data: false,
+            last_active_at: now,
+        })
+    }
+
+    /// Switches `player_prefs.active_island_id` to `island_id` after verifying membership.
+    pub fn set_active_island(
+        &self,
+        player_uuid: &str,
+        display_name: &str,
+        island_id: &str,
+    ) -> Result<WorldIslandRow, String> {
+        if self.get_member_role(island_id, player_uuid)?.is_none() {
+            return Err("Vous n'êtes pas membre de cette île.".to_owned());
+        }
+        let Some(row) = self.find_island_by_id(island_id)? else {
+            return Err("Île introuvable.".to_owned());
+        };
+        let now = unix_now();
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.execute(
+            "INSERT INTO player_prefs (player_uuid, display_name, home_island_id, active_island_id, last_seen_at)
+             VALUES (?1, ?2, ?3, ?3, ?4)
+             ON CONFLICT(player_uuid) DO UPDATE SET
+               display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE player_prefs.display_name END,
+               active_island_id = excluded.active_island_id,
+               last_seen_at = excluded.last_seen_at",
+            params![player_uuid, display_name, island_id, now],
+        )
+        .map_err(|e| format!("set_active_island: {e}"))?;
+        Ok(row)
+    }
+
+    /// Lists unexpired Co-op invite codes with remaining uses for `island_id`.
+    pub fn list_active_coop_invites(&self, island_id: &str) -> Result<Vec<IslandInviteRow>, String> {
+        let now = unix_now();
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT invite_code, island_id, uses_count, max_uses, expires_at
+                 FROM island_coop_invites
+                 WHERE island_id = ?1 AND expires_at > ?2 AND uses_count < max_uses
+                 ORDER BY expires_at DESC LIMIT 12",
+            )
+            .map_err(|e| format!("prepare list_active_coop_invites: {e}"))?;
+        let rows = stmt
+            .query_map(params![island_id, now], |r| {
+                Ok(IslandInviteRow {
+                    code: r.get(0)?,
+                    island_id: r.get(1)?,
+                    uses_count: r.get::<_, i64>(2)?.max(0) as u32,
+                    max_uses: r.get::<_, i64>(3)?.max(1) as u32,
+                    expires_at: r.get(4)?,
+                })
+            })
+            .map_err(|e| format!("query list_active_coop_invites: {e}"))?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(rows)
+    }
+
+    /// Revokes an active Co-op invite code (owner-only).
+    pub fn revoke_coop_invite(
+        &self,
+        island_id: &str,
+        owner_uuid: &str,
+        code: &str,
+    ) -> Result<bool, String> {
+        if self.get_member_role(island_id, owner_uuid)? != Some(MemberRole::Owner) {
+            return Err("Seul le propriétaire peut révoquer un code Co-op.".to_owned());
+        }
+        let clean = code.trim().to_ascii_uppercase();
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM island_coop_invites WHERE island_id = ?1 AND invite_code = ?2",
+                params![island_id, clean],
+            )
+            .map_err(|e| format!("revoke_coop_invite: {e}"))?;
+        Ok(deleted > 0)
+    }
+
+    /// Atomically transfers ownership of `island_id` from `current_owner_uuid` to an existing Co-op
+    /// member (`target_name`), demoting the previous owner to `coop` and enforcing the target's
+    /// owned-island quota (`ADR-0021`). Returns `(new_owner_uuid, new_owner_display_name)`.
+    pub fn transfer_island_ownership(
+        &self,
+        island_id: &str,
+        current_owner_uuid: &str,
+        target_name: &str,
+    ) -> Result<(String, String), String> {
+        if self.get_member_role(island_id, current_owner_uuid)? != Some(MemberRole::Owner) {
+            return Err("Seul le propriétaire peut transférer cette île.".to_owned());
+        }
+        let mut conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin transfer_island_ownership: {e}"))?;
+        let target: Option<(String, String)> = tx
+            .query_row(
+                "SELECT player_uuid, display_name FROM island_members
+                 WHERE island_id = ?1 AND role = 'coop' AND LOWER(display_name) = LOWER(?2)
+                 LIMIT 1",
+                params![island_id, target_name.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("lookup transfer target: {e}"))?;
+        let Some((target_uuid, target_display)) = target else {
+            return Err(format!("Membre Co-op '{target_name}' introuvable sur cette île."));
+        };
+        let target_owned: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM islands WHERE owner_uuid = ?1 AND is_sandbox = 0",
+                params![target_uuid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count target owned islands: {e}"))?;
+        if target_owned >= i64::from(horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT) {
+            return Err(format!(
+                "{target_display} possède déjà {}/{} îles — transfert impossible.",
+                target_owned,
+                horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT
+            ));
+        }
+        let now = unix_now();
+        tx.execute(
+            "UPDATE islands SET owner_uuid = ?2, updated_at = ?3 WHERE island_id = ?1 AND owner_uuid = ?4",
+            params![island_id, target_uuid, now, current_owner_uuid],
+        )
+        .map_err(|e| format!("update island owner_uuid: {e}"))?;
+        tx.execute(
+            "UPDATE island_members SET role = 'coop' WHERE island_id = ?1 AND player_uuid = ?2",
+            params![island_id, current_owner_uuid],
+        )
+        .map_err(|e| format!("demote previous owner: {e}"))?;
+        tx.execute(
+            "UPDATE island_members SET role = 'owner' WHERE island_id = ?1 AND player_uuid = ?2",
+            params![island_id, target_uuid],
+        )
+        .map_err(|e| format!("promote new owner: {e}"))?;
+        tx.commit().map_err(|e| format!("commit transfer_island_ownership: {e}"))?;
+        drop(conn);
+        self.invalidate_member_role_cache();
+        Ok((target_uuid, target_display))
+    }
+
+    /// Remaining seconds before `player_uuid` may delete or reset another island (`ADR-0021`, 1 h).
+    pub fn get_delete_or_reset_cooldown_remaining(&self, player_uuid: &str) -> Result<u32, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let last_ts: i64 = conn
+            .query_row(
+                "SELECT last_island_delete_or_reset_at FROM player_prefs WHERE player_uuid = ?1",
+                params![player_uuid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("read delete cooldown: {e}"))?
+            .unwrap_or(0);
+        if last_ts <= 0 {
+            return Ok(0);
+        }
+        let elapsed = unix_now().saturating_sub(last_ts);
+        let rem = horizon_baf2_proto::ISLAND_DELETE_COOLDOWN_SECS.saturating_sub(elapsed);
+        Ok(rem.clamp(0, u32::MAX as i64) as u32)
+    }
+
+    pub fn record_player_reset_cooldown(&self, player_uuid: &str) -> Result<(), String> {
+        let now = unix_now();
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.execute(
+            "UPDATE player_prefs SET last_island_delete_or_reset_at = ?2 WHERE player_uuid = ?1",
+            params![player_uuid, now],
+        )
+        .map_err(|e| format!("record_player_reset_cooldown: {e}"))?;
+        Ok(())
+    }
+
+    /// Atomically deletes a solo owned island (`ADR-0021`):
+    /// - Enforces anti-spam cooldown (`1 h`), ownership, `member_count == 1` (never destroys a shared Co-op!),
+    ///   and requires at least 1 other owned or Co-op island so the player is never stranded without an island.
+    /// - Cascades `island_members`, `island_voxel_blobs`, `island_state_blobs`, `island_coop_invites`,
+    ///   and `player_island_inventories`.
+    /// - Returns the fallback island selected as the player's new `active_island_id`.
+    pub fn delete_solo_island(
+        &self,
+        island_id: &str,
+        owner_uuid: &str,
+    ) -> Result<WorldIslandRow, String> {
+        let rem = self.get_delete_or_reset_cooldown_remaining(owner_uuid)?;
+        if rem > 0 {
+            return Err(format!(
+                "Cooldown suppression/reset actif : réessayez dans {} min.",
+                rem.div_ceil(60)
+            ));
+        }
+        let mut conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin delete_solo_island: {e}"))?;
+        let is_owner: bool = tx
+            .query_row(
+                "SELECT 1 FROM islands WHERE island_id = ?1 AND owner_uuid = ?2 AND is_sandbox = 0",
+                params![island_id, owner_uuid],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| format!("check delete owner: {e}"))?
+            .unwrap_or(false);
+        if !is_owner {
+            return Err("Seul le propriétaire peut supprimer cette île.".to_owned());
+        }
+        let other_members: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM island_members WHERE island_id = ?1 AND player_uuid != ?2",
+                params![island_id, owner_uuid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count delete coop members: {e}"))?;
+        if other_members > 0 {
+            return Err(
+                "Suppression bloquée : cette île a des membres Co-op. Transférez d'abord la propriété ou retirez les membres."
+                    .to_owned(),
+            );
+        }
+        let fallback: Option<WorldIslandRow> = tx
+            .query_row(
+                "SELECT i.island_id, i.grid_x, i.grid_z, i.owner_uuid, i.name, i.core_tier,
+                        i.starwright_stage, i.starwright_done, i.star_forge_deliveries, i.power,
+                        i.is_sandbox, i.allow_visitors, i.expanded_tier, i.has_relevant_data, i.last_active_at,
+                        i.access_mode, i.icon_item, i.tagline
+                 FROM islands i
+                 JOIN island_members m ON m.island_id = i.island_id
+                 WHERE m.player_uuid = ?1 AND i.island_id != ?2 AND i.is_sandbox = 0
+                 ORDER BY CASE WHEN m.role = 'owner' THEN 0 ELSE 1 END, i.created_at ASC
+                 LIMIT 1",
+                params![owner_uuid, island_id],
+                row_to_island,
+            )
+            .optional()
+            .map_err(|e| format!("find fallback island for delete: {e}"))?;
+        let Some(fallback_row) = fallback else {
+            return Err(
+                "Impossible de supprimer votre dernière île — utilisez « Réinitialiser T1 » à la place."
+                    .to_owned(),
+            );
+        };
+
+        let now = unix_now();
+        let _ = tx.execute(
+            "DELETE FROM player_last_locations WHERE island_id = ?1",
+            params![island_id],
+        );
+        let _ = tx.execute(
+            "DELETE FROM player_island_inventories WHERE island_id = ?1",
+            params![island_id],
+        );
+        // Mark every member whose on-disk `.dat` belonged to this island so offline members
+        // receive a clean starter inventory on next login instead of saving pre-reset `.dat` back.
+        let members: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT player_uuid FROM island_members WHERE island_id = ?1")
+                .map_err(|e| format!("list members reset_single_island: {e}"))?;
+            stmt.query_map(params![island_id], |r| r.get(0))
+                .map_err(|e| format!("map members reset_single_island: {e}"))?
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for m_uuid in members {
+            let key = format!("dat_island:{m_uuid}");
+            let cur: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM world_meta WHERE key = ?1",
+                    params![&key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            if cur.is_none() || cur.as_deref() == Some(island_id) {
+                let _ = tx.execute(
+                    "INSERT INTO world_meta (key, value) VALUES (?1, '__reset__')
+                     ON CONFLICT(key) DO UPDATE SET value = '__reset__'",
+                    params![&key],
+                );
+            }
+        }
+        tx.execute(
+            "DELETE FROM islands WHERE island_id = ?1 AND owner_uuid = ?2",
+            params![island_id, owner_uuid],
+        )
+        .map_err(|e| format!("delete solo island row: {e}"))?;
+        tx.execute(
+            "UPDATE player_prefs
+             SET active_island_id = ?2,
+                 home_island_id = CASE WHEN home_island_id = ?3 THEN ?2 ELSE home_island_id END,
+                 last_island_delete_or_reset_at = ?4
+             WHERE player_uuid = ?1",
+            params![owner_uuid, fallback_row.island_id, island_id, now],
+        )
+        .map_err(|e| format!("update prefs after delete_solo_island: {e}"))?;
+        tx.commit().map_err(|e| format!("commit delete_solo_island: {e}"))?;
+        drop(conn);
+        self.invalidate_member_role_cache();
+        Ok(fallback_row)
+    }
+
+    /// Saves a player's full per-profile inventory (slots `0..41` + wear/damage) atomically (`ADR-0021`).
+    pub fn save_profile_inventory(
+        &self,
+        player_uuid: &str,
+        island_id: &str,
+        slots: &[SavedProfileSlot],
+        starter_kit_granted: bool,
+    ) -> Result<(), String> {
+        let now = unix_now();
+        let json = serde_json::to_string(slots)
+            .map_err(|e| format!("serialize profile inventory: {e}"))?;
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.execute(
+            "INSERT INTO player_island_inventories (player_uuid, island_id, inventory_json, starter_kit_granted, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(player_uuid, island_id) DO UPDATE SET
+               inventory_json = excluded.inventory_json,
+               starter_kit_granted = MAX(player_island_inventories.starter_kit_granted, excluded.starter_kit_granted),
+               updated_at = excluded.updated_at",
+            params![player_uuid, island_id, json, i32::from(starter_kit_granted), now],
+        )
+        .map_err(|e| format!("save_profile_inventory: {e}"))?;
+        Ok(())
+    }
+
+    /// Loads a player's saved per-profile inventory for `island_id`, if any (`ADR-0021`).
+    pub fn load_profile_inventory(
+        &self,
+        player_uuid: &str,
+        island_id: &str,
+    ) -> Result<Option<ProfileInventoryRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let raw: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT inventory_json, starter_kit_granted FROM player_island_inventories
+                 WHERE player_uuid = ?1 AND island_id = ?2",
+                params![player_uuid, island_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("load_profile_inventory: {e}"))?;
+        Ok(raw.map(|(json, kit)| ProfileInventoryRecord {
+            slots: serde_json::from_str(&json).unwrap_or_default(),
+            starter_kit_granted: kit != 0,
+        }))
+    }
+
+    /// Returns the most recently saved `island_id` in `player_island_inventories` for `player_uuid`,
+    /// used on login to detect if `.dat` still belongs to a previously active island (e.g. after
+    /// being kicked from a Co-op island while offline) (`ADR-0021`).
+    pub fn latest_inventory_island_for_player(
+        &self,
+        player_uuid: &str,
+    ) -> Result<Option<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.query_row(
+            "SELECT island_id FROM player_island_inventories
+             WHERE player_uuid = ?1
+             ORDER BY updated_at DESC
+             LIMIT 1",
+            params![player_uuid],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| format!("latest_inventory_island_for_player: {e}"))
+    }
+
+    /// Clears saved profile inventories for `island_id` (used when an island is reset to T1).
+    pub fn clear_profile_inventory_for_island(&self, island_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.execute(
+            "DELETE FROM player_island_inventories WHERE island_id = ?1",
+            params![island_id],
+        )
+        .map_err(|e| format!("clear_profile_inventory_for_island: {e}"))?;
+        Ok(())
     }
 
     /// Loads all canonical modded achievement IDs unlocked by `player_uuid` (`ADR-0012`).
@@ -1568,11 +2277,22 @@ impl WorldDb {
         Err("create_coop_invite: failed to allocate unique invite code".into())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn join_coop_by_code(
         &self,
         raw_code: &str,
         player_uuid: &str,
         display_name: &str,
+    ) -> Result<WorldIslandRow, String> {
+        self.join_coop_by_code_with_quota(raw_code, player_uuid, display_name, false)
+    }
+
+    pub fn join_coop_by_code_with_quota(
+        &self,
+        raw_code: &str,
+        player_uuid: &str,
+        display_name: &str,
+        is_guest: bool,
     ) -> Result<WorldIslandRow, String> {
         let code = raw_code.trim().to_ascii_uppercase();
         let now = unix_now();
@@ -1592,7 +2312,7 @@ impl WorldDb {
         let Some(island_id) = island_id else {
             return Err(format!("Code Co-op invalide ou expiré : {code}"));
         };
-        // P0-23: Verify membership & member cap BEFORE consuming a use on the invite code!
+        // P0-23: Verify membership, player Co-op quota & member cap BEFORE consuming a use on the invite code!
         let existing_role: Option<String> = tx
             .query_row(
                 "SELECT role FROM island_members WHERE island_id = ?1 AND player_uuid = ?2",
@@ -1603,6 +2323,30 @@ impl WorldDb {
             .map_err(|e| format!("check existing coop member: {e}"))?;
         if existing_role.is_some() {
             return Err("Vous êtes déjà membre de cette île.".into());
+        }
+        let player_coop_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM island_members m
+                 JOIN islands i ON i.island_id = m.island_id
+                 WHERE m.player_uuid = ?1 AND m.role = 'coop' AND i.is_sandbox = 0",
+                params![player_uuid],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("count player coop memberships: {e}"))?;
+        let max_coop = if is_guest {
+            i64::from(horizon_baf2_proto::MAX_ISLANDS_GUEST)
+        } else {
+            i64::from(horizon_baf2_proto::MAX_COOP_ISLANDS_ACCOUNT)
+        };
+        if player_coop_count >= max_coop {
+            return Err(if is_guest {
+                "Mode Invité limité à 1 Co-op — créez un compte gratuit pour rejoindre jusqu'à 3 îles Co-op."
+                    .into()
+            } else {
+                format!(
+                    "Limite atteinte : vous êtes déjà membre de {player_coop_count}/{max_coop} îles Co-op."
+                )
+            });
         }
         let current_members: i64 = tx
             .query_row(
@@ -1647,7 +2391,8 @@ impl WorldDb {
             .query_row(
                 "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
                         starwright_stage, starwright_done, star_forge_deliveries, power,
-                        is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                        is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at,
+                        access_mode, icon_item, tagline
                  FROM islands WHERE island_id = ?1",
                 params![island_id],
                 row_to_island,
@@ -1760,35 +2505,57 @@ impl WorldDb {
         Ok(deleted > 0)
     }
 
+    /// Top industrial islands deduplicated to at most 1 best owned island per owner (`ADR-0021`).
     pub fn leaderboard(&self, limit: usize) -> Result<Vec<LeaderboardRow>, String> {
         let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
         let mut stmt = conn
             .prepare(
-                "SELECT i.island_id, i.name, i.owner_uuid,
-                        COALESCE((SELECT m.display_name FROM island_members m WHERE m.island_id = i.island_id AND m.role = 'owner' LIMIT 1), 'Engineer'),
-                        i.core_tier, i.star_forge_deliveries, i.power,
-                        (SELECT COUNT(*) FROM island_members m WHERE m.island_id = i.island_id),
-                        i.allow_visitors, i.grid_x, i.grid_z
-                 FROM islands i
-                 WHERE i.is_sandbox = 0
-                 ORDER BY i.core_tier DESC, i.star_forge_deliveries DESC, i.power DESC, i.created_at ASC
+                "WITH ranked AS (
+                    SELECT i.island_id, i.name, i.icon_item, i.tagline, i.owner_uuid,
+                           COALESCE((SELECT m.display_name FROM island_members m WHERE m.island_id = i.island_id AND m.role = 'owner' LIMIT 1), 'Engineer') AS owner_name,
+                           i.core_tier, i.star_forge_deliveries, i.power,
+                           (SELECT COUNT(*) FROM island_members m WHERE m.island_id = i.island_id) AS member_count,
+                           i.allow_visitors, i.access_mode, i.grid_x, i.grid_z, i.created_at,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY i.owner_uuid
+                               ORDER BY i.core_tier DESC, i.star_forge_deliveries DESC, i.power DESC, i.created_at ASC
+                           ) AS owner_rank
+                    FROM islands i
+                    WHERE i.is_sandbox = 0
+                 )
+                 SELECT island_id, name, icon_item, tagline, owner_uuid, owner_name,
+                        core_tier, star_forge_deliveries, power, member_count,
+                        allow_visitors, access_mode, grid_x, grid_z
+                 FROM ranked
+                 WHERE owner_rank = 1
+                 ORDER BY core_tier DESC, star_forge_deliveries DESC, power DESC, created_at ASC
                  LIMIT ?1",
             )
             .map_err(|e| format!("prepare leaderboard: {e}"))?;
         let rows = stmt
             .query_map(params![limit.clamp(1, 100) as i64], |r| {
+                let allow_visitors = r.get::<_, i64>(10)? != 0;
+                let access_raw: Option<String> = r.get(11)?;
+                let access_mode = horizon_baf2_proto::IslandAccessMode::from_db(
+                    access_raw.as_deref(),
+                    allow_visitors,
+                );
+                let icon_raw: String = r.get(2)?;
                 Ok(LeaderboardRow {
                     island_id: r.get(0)?,
                     name: r.get(1)?,
-                    owner_uuid: r.get(2)?,
-                    owner_name: r.get(3)?,
-                    core_tier: r.get::<_, i64>(4)?.max(1) as u32,
-                    star_forge_deliveries: r.get::<_, i64>(5)?.max(0) as u32,
-                    power: r.get(6)?,
-                    member_count: r.get::<_, i64>(7)?.max(1) as u32,
-                    allow_visitors: r.get::<_, i64>(8)? != 0,
-                    grid_x: r.get(9)?,
-                    grid_z: r.get(10)?,
+                    icon_item: horizon_baf2_proto::sanitize_island_icon(&icon_raw).to_owned(),
+                    tagline: r.get(3)?,
+                    owner_uuid: r.get(4)?,
+                    owner_name: r.get(5)?,
+                    core_tier: r.get::<_, i64>(6)?.max(1) as u32,
+                    star_forge_deliveries: r.get::<_, i64>(7)?.max(0) as u32,
+                    power: r.get(8)?,
+                    member_count: r.get::<_, i64>(9)?.max(1) as u32,
+                    allow_visitors,
+                    access_mode,
+                    grid_x: r.get(12)?,
+                    grid_z: r.get(13)?,
                 })
             })
             .map_err(|e| format!("query leaderboard: {e}"))?
@@ -1808,7 +2575,8 @@ impl WorldDb {
             .query_row(
                 "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
                         starwright_stage, starwright_done, star_forge_deliveries, power,
-                        is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                        is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at,
+                        access_mode, icon_item, tagline
                  FROM islands
                  WHERE owner_uuid = ?1 AND is_sandbox = 0
                  LIMIT 1",
@@ -1955,6 +2723,13 @@ impl WorldDb {
                     params![c_isl, target_uuid, target_name, now],
                 )
                 .map_err(|e| format!("transfer coop membership: {e}"))?;
+                // Preserve the guest's isolated profile inventory on shared Co-op islands too (`P0-dupe`).
+                let _ = tx.execute(
+                    "UPDATE OR IGNORE player_island_inventories
+                     SET player_uuid = ?2
+                     WHERE player_uuid = ?1 AND island_id = ?3",
+                    params![guest_uuid, target_uuid, c_isl],
+                );
             }
         }
 
@@ -2014,17 +2789,146 @@ impl WorldDb {
                         params![g_isl, target_uuid, target_name, now],
                     )
                     .map_err(|e| format!("insert target owner: {e}"))?;
+                    let _ = tx.execute(
+                        "UPDATE OR REPLACE player_island_inventories SET player_uuid = ?2 WHERE player_uuid = ?1 AND island_id = ?3",
+                        params![guest_uuid, target_uuid, g_isl],
+                    );
                     active_island_id = Some(g_isl.to_owned());
                     should_migrate_playerdata = true;
                 } else if let Some(g_isl) = guest_island_id.as_deref() {
-                    // Target already has an island -> delete solo guest island OR promote oldest co-op (`P0-04`)
-                    promote_oldest_coop_or_delete_guest_island(
-                        &tx,
-                        g_isl,
-                        guest_uuid,
-                        guest_island_other_members,
-                        now,
-                    )?;
+                    // ADR-0021: If target already owns an island but still has a free owned slot (< 3),
+                    // automatically adopt the Guest's island into a new profile slot instead of destroying it!
+                    let target_owned_cnt: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM islands WHERE owner_uuid = ?1 AND is_sandbox = 0",
+                            params![target_uuid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    let g_relevant: bool = tx
+                        .query_row(
+                            "SELECT has_relevant_data OR core_tier > 1 OR star_forge_deliveries > 0 OR power > 10.0 FROM islands WHERE island_id = ?1",
+                            params![g_isl],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .unwrap_or(0)
+                        != 0;
+                    if g_relevant
+                        && target_owned_cnt < i64::from(horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT)
+                    {
+                        tx.execute(
+                            "UPDATE islands SET owner_uuid = ?2, name = ?3, updated_at = ?4
+                             WHERE island_id = ?1 AND owner_uuid = ?5",
+                            params![
+                                g_isl,
+                                target_uuid,
+                                format!("Usine de {target_name} #{}", target_owned_cnt + 1),
+                                now,
+                                guest_uuid,
+                            ],
+                        )
+                        .map_err(|e| format!("adopt guest island owner: {e}"))?;
+                        tx.execute(
+                            "DELETE FROM island_members WHERE island_id = ?1 AND player_uuid = ?2",
+                            params![g_isl, guest_uuid],
+                        )
+                        .map_err(|e| format!("delete adopted guest member: {e}"))?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO island_members (island_id, player_uuid, display_name, role, joined_at)
+                             VALUES (?1, ?2, ?3, 'owner', ?4)",
+                            params![g_isl, target_uuid, target_name, now],
+                        )
+                        .map_err(|e| format!("insert adopted target owner: {e}"))?;
+                        let _ = tx.execute(
+                            "UPDATE OR REPLACE player_island_inventories SET player_uuid = ?2 WHERE player_uuid = ?1 AND island_id = ?3",
+                            params![guest_uuid, target_uuid, g_isl],
+                        );
+                        active_island_id = Some(g_isl.to_owned());
+                    } else {
+                        promote_oldest_coop_or_delete_guest_island(
+                            &tx,
+                            g_isl,
+                            guest_uuid,
+                            guest_island_other_members,
+                            now,
+                        )?;
+                    }
+                }
+            }
+            GuestMergeStrategy::AdoptAsNewSlot => {
+                if let Some(g_isl) = guest_island_id.as_deref() {
+                    let target_owned_cnt: i64 = tx
+                        .query_row(
+                            "SELECT COUNT(*) FROM islands WHERE owner_uuid = ?1 AND is_sandbox = 0",
+                            params![target_uuid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(0);
+                    if target_owned_cnt < i64::from(horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT) {
+                        let new_name = if target_owned_cnt == 0 {
+                            format!("Usine de {target_name}")
+                        } else {
+                            format!("Usine de {target_name} #{}", target_owned_cnt + 1)
+                        };
+                        tx.execute(
+                            "UPDATE islands SET owner_uuid = ?2, name = ?3, updated_at = ?4
+                             WHERE island_id = ?1 AND owner_uuid = ?5",
+                            params![g_isl, target_uuid, new_name, now, guest_uuid],
+                        )
+                        .map_err(|e| format!("adopt_as_new_slot owner: {e}"))?;
+                        tx.execute(
+                            "DELETE FROM island_members WHERE island_id = ?1 AND player_uuid = ?2",
+                            params![g_isl, guest_uuid],
+                        )
+                        .map_err(|e| format!("adopt_as_new_slot clean guest member: {e}"))?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO island_members (island_id, player_uuid, display_name, role, joined_at)
+                             VALUES (?1, ?2, ?3, 'owner', ?4)",
+                            params![g_isl, target_uuid, target_name, now],
+                        )
+                        .map_err(|e| format!("adopt_as_new_slot bind owner: {e}"))?;
+                        let _ = tx.execute(
+                            "UPDATE OR REPLACE player_island_inventories SET player_uuid = ?2 WHERE player_uuid = ?1 AND island_id = ?3",
+                            params![guest_uuid, target_uuid, g_isl],
+                        );
+                        active_island_id = Some(g_isl.to_owned());
+                        if target_owned_cnt == 0 {
+                            should_migrate_playerdata = true;
+                        }
+                    } else {
+                        // Slots full (3/3): gracefully preserve non-starter items in Recovery Chest!
+                        let mut combined_items: Vec<RecoveryItem> = surplus_items.to_vec();
+                        if guest_island_other_members == 0
+                            && let Ok(Some(state_json)) = tx
+                                .query_row(
+                                    "SELECT state_json FROM island_state_blobs WHERE island_id = ?1",
+                                    params![g_isl],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()
+                        {
+                            combined_items.extend(extract_recovery_items_from_state_json(&state_json));
+                        }
+                        let final_items = crate::multiplayer::filter_non_starter_items(&combined_items);
+                        if !final_items.is_empty() {
+                            let items_json = serde_json::to_string(&final_items)
+                                .map_err(|e| format!("serialize recovery items: {e}"))?;
+                            tx.execute(
+                                "INSERT INTO recovery_chests (target_player_uuid, target_island_id, source_guest_uuid, items_json, created_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                                params![target_uuid, target_island_id, guest_uuid, items_json, now],
+                            )
+                            .map_err(|e| format!("insert recovery chest: {e}"))?;
+                            recovered_items_count = final_items.len();
+                        }
+                        promote_oldest_coop_or_delete_guest_island(
+                            &tx,
+                            g_isl,
+                            guest_uuid,
+                            guest_island_other_members,
+                            now,
+                        )?;
+                    }
                 }
             }
             GuestMergeStrategy::SurplusToRecovery => {
@@ -2096,6 +3000,10 @@ impl WorldDb {
                         params![g_isl, target_uuid, target_name, now],
                     )
                     .map_err(|e| format!("bind target owner: {e}"))?;
+                    let _ = tx.execute(
+                        "UPDATE OR REPLACE player_island_inventories SET player_uuid = ?2 WHERE player_uuid = ?1 AND island_id = ?3",
+                        params![guest_uuid, target_uuid, g_isl],
+                    );
                     active_island_id = Some(g_isl.to_owned());
                     should_migrate_playerdata = true;
                 }
@@ -2249,6 +3157,32 @@ impl WorldDb {
                 "DELETE FROM player_achievements WHERE player_uuid = ?1",
                 params![guest_uuid],
             );
+            let _ = tx.execute(
+                "DELETE FROM player_island_inventories WHERE player_uuid = ?1",
+                params![guest_uuid],
+            );
+            let _ = tx.execute(
+                "DELETE FROM world_meta WHERE key = ?1",
+                params![format!("dat_island:{guest_uuid}")],
+            );
+            // Track which island `target_uuid`'s on-disk `.dat` file actually belongs to so an
+            // adopted Guest island (`should_migrate_playerdata == false`) NEVER gets overwritten
+            // by `target`'s prior island `.dat` on next login!
+            let target_dat_key = format!("dat_island:{target_uuid}");
+            if should_migrate_playerdata {
+                if let Some(ref act_id) = active_island_id {
+                    let _ = tx.execute(
+                        "INSERT INTO world_meta (key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![&target_dat_key, act_id],
+                    );
+                }
+            } else if let Some(ref prev_target_isl) = target_island_id {
+                let _ = tx.execute(
+                    "INSERT OR IGNORE INTO world_meta (key, value) VALUES (?1, ?2)",
+                    params![&target_dat_key, prev_target_isl],
+                );
+            }
             let m_del = tx
                 .execute(
                     "DELETE FROM island_members WHERE player_uuid = ?1",
@@ -2401,6 +3335,90 @@ impl WorldDb {
             }
         }
         Ok(purged)
+    }
+
+    /// GDPR Art. 17 complete world-side erasure for a permanent or guest player:
+    /// - Promotes oldest Co-op member on every shared owned island, or deletes solo islands cleanly.
+    /// - Purges `island_members`, `player_prefs`, `player_island_inventories`, `player_last_locations`,
+    ///   `player_achievements`, `player_ignores`, `pending_death_restores`, `combat_log_penalties`,
+    ///   `recovery_chests`, `staff_saved_state`, `world_meta` (`dat_island:<uuid>`), and `players/data/<uuid>.dat*`.
+    pub fn erase_player_gdpr(
+        &self,
+        player_uuid: &str,
+        world_dir: Option<&Path>,
+    ) -> Result<serde_json::Value, String> {
+        let now = unix_now();
+        let mut conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin erase_player_gdpr: {e}"))?;
+
+        let owned_islands: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT island_id FROM islands WHERE owner_uuid = ?1")
+                .map_err(|e| format!("list owned islands for erasure: {e}"))?;
+            stmt.query_map(params![player_uuid], |r| r.get(0))
+                .map_err(|e| format!("map owned islands for erasure: {e}"))?
+                .filter_map(Result::ok)
+                .collect()
+        };
+
+        let mut deleted_islands = 0usize;
+        let mut promoted_islands = 0usize;
+        for isl_id in &owned_islands {
+            let other_members: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM island_members WHERE island_id = ?1 AND player_uuid != ?2",
+                    params![isl_id, player_uuid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            promote_oldest_coop_or_delete_guest_island(&tx, isl_id, player_uuid, other_members, now)?;
+            if other_members > 0 {
+                promoted_islands += 1;
+            } else {
+                let _ = tx.execute("DELETE FROM island_state_blobs WHERE island_id = ?1", params![isl_id]);
+                let _ = tx.execute("DELETE FROM island_voxel_blobs WHERE island_id = ?1", params![isl_id]);
+                let _ = tx.execute("DELETE FROM island_coop_invites WHERE island_id = ?1", params![isl_id]);
+                let _ = tx.execute("DELETE FROM player_island_inventories WHERE island_id = ?1", params![isl_id]);
+                let _ = tx.execute("DELETE FROM player_last_locations WHERE island_id = ?1", params![isl_id]);
+                deleted_islands += 1;
+            }
+        }
+
+        let _ = tx.execute("DELETE FROM island_members WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute("DELETE FROM player_island_inventories WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute("DELETE FROM player_last_locations WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute("DELETE FROM player_achievements WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute(
+            "DELETE FROM player_ignores WHERE player_uuid = ?1 OR ignored_uuid = ?1",
+            params![player_uuid],
+        );
+        let _ = tx.execute("DELETE FROM pending_death_restores WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute("DELETE FROM combat_log_penalties WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute("DELETE FROM recovery_chests WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute("DELETE FROM staff_saved_state WHERE player_uuid = ?1", params![player_uuid]);
+        let _ = tx.execute(
+            "DELETE FROM world_meta WHERE key = ?1",
+            params![format!("dat_island:{player_uuid}")],
+        );
+        let prefs_deleted = tx
+            .execute("DELETE FROM player_prefs WHERE player_uuid = ?1", params![player_uuid])
+            .unwrap_or(0);
+
+        tx.commit().map_err(|e| format!("commit erase_player_gdpr: {e}"))?;
+        drop(conn);
+        self.invalidate_member_role_cache();
+        let dat_removed = remove_horizon_playerdata(world_dir, player_uuid);
+
+        Ok(serde_json::json!({
+            "erased": true,
+            "player_uuid": player_uuid,
+            "deleted_islands": deleted_islands,
+            "promoted_islands": promoted_islands,
+            "prefs_deleted": prefs_deleted,
+            "dat_removed": dat_removed,
+        }))
     }
 
     /// Atomically claims all unclaimed Recovery Chest batches for `player_uuid` (impossible to double-claim).
@@ -2906,6 +3924,16 @@ impl WorldDb {
 }
 
 fn row_to_island(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorldIslandRow> {
+    let allow_visitors = r.get::<_, i64>(11)? != 0;
+    let access_raw: Option<String> = r.get(15).ok();
+    let access_mode = horizon_baf2_proto::IslandAccessMode::from_db(
+        access_raw.as_deref(),
+        allow_visitors,
+    );
+    let icon_raw: String = r
+        .get::<_, String>(16)
+        .unwrap_or_else(|_| horizon_baf2_proto::DEFAULT_ISLAND_ICON_ITEM.to_owned());
+    let tagline: String = r.get::<_, String>(17).unwrap_or_default();
     Ok(WorldIslandRow {
         island_id: r.get(0)?,
         grid_x: r.get(1)?,
@@ -2918,7 +3946,10 @@ fn row_to_island(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorldIslandRow> {
         star_forge_deliveries: r.get::<_, i64>(8)?.max(0) as u32,
         power: r.get(9)?,
         is_sandbox: r.get::<_, i64>(10)? != 0,
-        allow_visitors: r.get::<_, i64>(11)? != 0,
+        allow_visitors,
+        access_mode,
+        icon_item: horizon_baf2_proto::sanitize_island_icon(&icon_raw).to_owned(),
+        tagline,
         expanded_tier: r.get::<_, i64>(12)?.max(1) as u32,
         has_relevant_data: r.get::<_, i64>(13)? != 0,
         last_active_at: r.get(14)?,
@@ -3740,6 +4771,8 @@ pub struct SavedStaffSlot {
     pub slot: u32,
     pub item_id: String,
     pub count: u32,
+    #[serde(default)]
+    pub damage: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3763,6 +4796,16 @@ pub struct AdminIslandRow {
     pub last_active_at: i64,
     pub quarantined: bool,
     pub quarantine_reason: Option<String>,
+    #[serde(default)]
+    pub access_mode: horizon_baf2_proto::IslandAccessMode,
+    #[serde(default)]
+    pub icon_item: String,
+    #[serde(default)]
+    pub tagline: String,
+    #[serde(default)]
+    pub member_count: u8,
+    #[serde(default)]
+    pub star_forge_deliveries: u32,
 }
 
 impl WorldDb {
@@ -4111,7 +5154,10 @@ impl WorldDb {
                 "SELECT i.island_id, i.name, i.owner_uuid,
                         (SELECT m.display_name FROM island_members m WHERE m.island_id = i.island_id AND m.role = 'owner' LIMIT 1),
                         i.core_tier, i.power, i.last_active_at,
-                        q.reason
+                        q.reason,
+                        i.allow_visitors, i.access_mode, i.icon_item, i.tagline,
+                        (SELECT COUNT(*) FROM island_members mc WHERE mc.island_id = i.island_id),
+                        i.star_forge_deliveries
                  FROM islands i
                  LEFT JOIN island_quarantine q ON q.island_id = i.island_id
                  WHERE (?1 IS NULL
@@ -4131,6 +5177,9 @@ impl WorldDb {
         let rows = stmt
             .query_map(params![q_like, limit.clamp(1, 200) as i64], |r| {
                 let q_reason: Option<String> = r.get(7)?;
+                let allow_visitors = r.get::<_, i64>(8)? != 0;
+                let access_raw: Option<String> = r.get(9)?;
+                let icon_raw: String = r.get(10)?;
                 Ok(AdminIslandRow {
                     island_id: r.get(0)?,
                     name: r.get(1)?,
@@ -4141,6 +5190,14 @@ impl WorldDb {
                     last_active_at: r.get(6)?,
                     quarantined: q_reason.is_some(),
                     quarantine_reason: q_reason,
+                    access_mode: horizon_baf2_proto::IslandAccessMode::from_db(
+                        access_raw.as_deref(),
+                        allow_visitors,
+                    ),
+                    icon_item: horizon_baf2_proto::sanitize_island_icon(&icon_raw).to_owned(),
+                    tagline: r.get(11)?,
+                    member_count: r.get::<_, i64>(12)?.clamp(1, u8::MAX as i64) as u8,
+                    star_forge_deliveries: r.get::<_, i64>(13)?.max(0) as u32,
                 })
             })
             .map_err(|e| format!("query list_islands_for_admin: {e}"))?
@@ -4480,32 +5537,48 @@ impl WorldDb {
             "DELETE FROM player_last_locations WHERE island_id = ?1",
             params![island_id],
         );
+        let _ = tx.execute(
+            "DELETE FROM player_island_inventories WHERE island_id = ?1",
+            params![island_id],
+        );
+        // Mark every member whose on-disk `.dat` belonged to this island so offline members
+        // receive a clean starter inventory on next login instead of saving pre-reset `.dat` back.
+        let members: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT player_uuid FROM island_members WHERE island_id = ?1")
+                .map_err(|e| format!("list members reset_single_island: {e}"))?;
+            stmt.query_map(params![island_id], |r| r.get(0))
+                .map_err(|e| format!("map members reset_single_island: {e}"))?
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for m_uuid in members {
+            let key = format!("dat_island:{m_uuid}");
+            let cur: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM world_meta WHERE key = ?1",
+                    params![&key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            if cur.is_none() || cur.as_deref() == Some(island_id) {
+                let _ = tx.execute(
+                    "INSERT INTO world_meta (key, value) VALUES (?1, '__reset__')
+                     ON CONFLICT(key) DO UPDATE SET value = '__reset__'",
+                    params![&key],
+                );
+            }
+        }
         let row = tx
             .query_row(
                 "SELECT island_id, grid_x, grid_z, owner_uuid, name, core_tier,
                         starwright_stage, starwright_done, star_forge_deliveries, power,
-                        is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at
+                        is_sandbox, allow_visitors, expanded_tier, has_relevant_data, last_active_at,
+                        access_mode, icon_item, tagline
                  FROM islands WHERE island_id = ?1",
                 params![island_id],
-                |r| {
-                    Ok(WorldIslandRow {
-                        island_id: r.get(0)?,
-                        grid_x: r.get(1)?,
-                        grid_z: r.get(2)?,
-                        owner_uuid: r.get(3)?,
-                        name: r.get(4)?,
-                        core_tier: r.get::<_, i64>(5)? as u32,
-                        starwright_stage: r.get::<_, i64>(6)? as u32,
-                        starwright_done: r.get::<_, i64>(7)? as u32,
-                        star_forge_deliveries: r.get::<_, i64>(8)? as u32,
-                        power: r.get(9)?,
-                        is_sandbox: r.get::<_, i64>(10)? != 0,
-                        allow_visitors: r.get::<_, i64>(11)? != 0,
-                        expanded_tier: r.get::<_, i64>(12)? as u32,
-                        has_relevant_data: r.get::<_, i64>(13)? != 0,
-                        last_active_at: r.get(14)?,
-                    })
-                },
+                row_to_island,
             )
             .map_err(|e| format!("reload island after reset: {e}"))?;
         tx.commit()
@@ -5330,6 +6403,7 @@ mod admin_query_tests {
             slot: 0,
             item_id: "baf2:wrench".into(),
             count: 1,
+            damage: 0,
         }];
         db.save_staff_state(&SavedStaffState {
             player_uuid: admin_uuid.into(),
@@ -5349,11 +6423,13 @@ mod admin_query_tests {
                 slot: 0,
                 item_id: "baf2:wrench".into(),
                 count: 1,
+                damage: 0,
             },
             SavedStaffSlot {
                 slot: 1,
                 item_id: "baf2:solar_panel".into(),
                 count: 32,
+                damage: 0,
             },
         ];
         assert!(db.update_staff_state_slots(admin_uuid, &restored_slots).unwrap());

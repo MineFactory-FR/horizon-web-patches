@@ -162,12 +162,11 @@ pub fn render_admin_panel_modal(
         st.admin.sync_vault_toggles_once(vault);
     }
 
-    // Adaptive full-frame window sizing (never overflows small viewports)
-    let w = (sw - 14.0).clamp(320.0, 476.0).min(sw - 6.0).floor();
-    let h = (sh - 12.0).clamp(212.0, 286.0).min(sh - 6.0).floor();
-    let x = ((sw - w) * 0.5).floor();
-    let y = ((sh - h) * 0.5).floor();
-    let rect = [x, y, w, h];
+    // Adaptive full-frame window sizing respecting Smart TV 5% overscan & narrow viewports (`clamp_modal_rect`)
+    let req_w = (sw - 14.0).clamp(320.0, 476.0);
+    let req_h = (sh - 12.0).clamp(212.0, 286.0);
+    let rect = crate::i18n::clamp_modal_rect(sw, sh, req_w, req_h);
+    let [x, y, w, h] = rect;
 
     let role_lbl = if staff.role.is_admin() { "ADMIN" } else { "MODÉRATEUR" };
     let key_badge = crate::keybinds::key_badge(crate::keybinds::KEY_ADMIN_PANEL);

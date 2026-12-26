@@ -311,6 +311,8 @@ impl IslandHistoryDb {
         let bucket = match pin_kind.trim() {
             "pin_pre_edit" => "pin_pre_edit",
             "pin_pre_rollback" => "pin_pre_rollback",
+            "pin_pre_delete" => "pin_pre_delete",
+            "pin_pre_reset" => "pin_pre_reset",
             _ => "pin_manual",
         };
         let mut conn = self.conn.lock().unwrap();

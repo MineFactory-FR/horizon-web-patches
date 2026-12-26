@@ -167,6 +167,11 @@ pub(crate) fn fit_coupler(
     let Some((new_level, speed, watts)) = recipes::coupler_spec_for_item(coupler_id) else {
         return;
     };
+    let watts = match block_id {
+        "baf2:condenser" | "baf2:water_pump" => f64::from(horizon_baf2_proto::WATER_MAKER_POWER * speed),
+        "baf2:coolant_mixer" => recipes::MIXER_POWER_PER_S * f64::from(speed),
+        _ => watts,
+    };
     if let Some(previous) = recipes::coupler_item_for_level(machine_ops::coupler_level_at(rt, pos)) {
         give_item(host, player, previous, 1);
     }
@@ -482,8 +487,10 @@ pub(crate) fn build_block_snapshot(
     let mut reactor_coolant = slots.map(|s| s.reactor_coolant).unwrap_or(0);
     let mut reactor_dims_label: Option<String> = None;
     let isl_slot = SlotCoord::from_world_xz(pos[0], pos[2]);
-    let isl_power_cap = power_capacity_for_slot(rt, isl_slot);
-    let isl_power_full = slot_power_get(rt, isl_slot) >= isl_power_cap * 0.99;
+    use horizon_baf2_proto::MachineActivity as Activity;
+    let mut activity = rt.live.visuals.get(&pos).copied();
+    let isl_power_full = reactor::is_nuclear_block(&block_id)
+        && slot_power_get(rt, isl_slot) >= power_capacity_for_slot(rt, isl_slot) * 0.99;
 
     if reactor::is_nuclear_block(&block_id)
         && let Some(snap) = reactor::build_snapshot(
@@ -495,6 +502,9 @@ pub(crate) fn build_block_snapshot(
             |det| reactor_coolant_info(host, level, rt, det).0,
             isl_power_full,
         ) {
+            if snap.overheating {
+                activity = Some(Activity::Danger);
+            }
             reactor_valid = snap.valid;
             reactor_temp = snap.temp_c;
             reactor_mw = snap.power_mw;
@@ -630,14 +640,20 @@ pub(crate) fn build_block_snapshot(
         "baf2:sky_tap" => -6,
         "baf2:synthesizer" => -20,
         "baf2:condenser" | "baf2:water_pump" => {
-            if rt.live.makers_busy.contains(&pos) {
-                -30 * recipes::coupler_divisor_and_power(coupler_level).0 as i32
+            if rt.live.makers_busy.contains(&pos) && !rt.live.makers_unpowered.contains(&pos) {
+                -(horizon_baf2_proto::WATER_MAKER_POWER as i32) * recipes::coupler_divisor_and_power(coupler_level).0 as i32
             } else {
                 0
             }
         }
         "baf2:centrifuge" => -50,
-        "baf2:coolant_mixer" => -60 * recipes::coupler_divisor_and_power(coupler_level).0 as i32,
+        "baf2:coolant_mixer" => {
+            if rt.live.mixers_running.contains(&pos) {
+                -(recipes::MIXER_POWER_PER_S as i32) * recipes::coupler_divisor_and_power(coupler_level).0 as i32
+            } else {
+                0
+            }
+        }
         "baf2:crystal_vat" => -100,
         "baf2:collider" => -5_000,
         _ if (category == BlockCategory::Processor || category == BlockCategory::Assembler)
@@ -706,7 +722,7 @@ pub(crate) fn build_block_snapshot(
             }
         }
         "baf2:reactor_port" => format!(
-            "Mode: {} · Wrench: Cycle Fuel/Water/Waste · Right-click: Reactor",
+            "Mode: {} · Wrench: Fuel/Waste/Water or Cryo/Power · Right-click: Reactor",
             reactor_port_mode_label(reactor_port_mode)
         ),
         "baf2:reactor_frame" | "baf2:reactor_glass" | "baf2:reactor_blueprint" => {
@@ -751,7 +767,9 @@ pub(crate) fn build_block_snapshot(
     } else {
         None
     };
-    let stalled_reason = if matches!(block_id.as_str(), "baf2:centrifuge" | "baf2:synthesizer" | "baf2:coolant_mixer") && !water_connected {
+    let stalled_reason = if block_id == "baf2:water_pump" && !water_connected {
+        Some("Needs adjacent water".into())
+    } else if matches!(block_id.as_str(), "baf2:centrifuge" | "baf2:synthesizer" | "baf2:coolant_mixer") && !water_connected {
         Some("Needs Water pipe".into())
     } else if rt.live.water_short.contains(&pos) {
         Some("Not enough Water".into())
@@ -812,6 +830,16 @@ pub(crate) fn build_block_snapshot(
     } else {
         None
     };
+    let stalled_reason = match activity {
+        Some(Activity::NoPower) => Some("No Island Power".into()),
+        Some(Activity::OutputFull) => Some("Output full".into()),
+        Some(Activity::NoInput) => stalled_reason.or_else(|| Some("Missing input".into())),
+        Some(Activity::Paused) => Some("Paused".into()),
+        Some(Activity::Danger) => Some("Reactor overheating".into()),
+        Some(Activity::Running) => None,
+        _ if recipes::is_belt_block(&block_id) && rt.belts.held_at_exit(pos) => Some("Belt exit blocked".into()),
+        _ => stalled_reason,
+    };
     let sc = silo_cap_for_id(&block_id);
 
     let mut slot_occupied_mask = 0u16;
@@ -830,6 +858,7 @@ pub(crate) fn build_block_snapshot(
         .map(|(item, count, _, _)| (item.to_owned(), count));
 
     Some(BlockSnapshot {
+        activity,
         pos,
         display_name: short_name(&block_id),
         block_id,
@@ -887,7 +916,7 @@ pub(crate) fn build_block_snapshot(
 pub(crate) fn build_hud_sync(
     host: &dyn Host,
     level: LevelRef,
-    rt: &FactoryRuntime,
+    rt: &mut FactoryRuntime,
     uuid: u128,
 ) -> HudSync {
     let player_opt = host.player(uuid);
@@ -899,7 +928,11 @@ pub(crate) fn build_hud_sync(
     let active_island: u8 = 0;
     let is_sandbox_island = false;
     let tier = prog.core_tier.clamp(1, MAX_CORE_TIER);
-    let effective_tier = tier;
+    let effective_tier = if dim_id == horizon_baf2_proto::DIM_ADMIN_LAB {
+        MAX_CORE_TIER
+    } else {
+        tier
+    };
     let cur_spec = current_tier_spec(tier);
     let next_spec = next_tier_spec(tier);
     let core_reqs = next_spec
@@ -919,9 +952,49 @@ pub(crate) fn build_hud_sync(
     let forge_order = forge::current_order(&prog).title();
     let (forge_parts_in, forge_parts) = forge::parts_in(&prog);
     let (machine_count, belt_count) = count_machines_and_belts_for_slot(rt, home_slot);
+    let active_island_id = rt.player_home_island.get(&uuid).cloned().unwrap_or_default();
+    let tick_now = rt.tick;
+    let active_island_name = if active_island_id.is_empty() {
+        String::new()
+    } else if let Some((cached, at)) = rt.island_name_cache.get(&active_island_id)
+        && tick_now.saturating_sub(*at) < 200
+    {
+        cached.clone()
+    } else {
+        let fetched = shared_world_db()
+            .and_then(|db| db.find_island_by_id(&active_island_id).ok().flatten())
+            .map(|r| r.name)
+            .unwrap_or_default();
+        if !fetched.is_empty() {
+            rt.island_name_cache
+                .insert(active_island_id.clone(), (fetched.clone(), tick_now));
+        }
+        fetched
+    };
+    let unclaimed_recovery_batches = if let Some(&(cnt, at)) = rt.recovery_count_cache.get(&uuid)
+        && tick_now.saturating_sub(at) < 200
+    {
+        cnt
+    } else {
+        let fetched = shared_world_db()
+            .and_then(|db| db.count_unclaimed_recovery_batches(&format_uuid_dashed(uuid)).ok())
+            .unwrap_or(0);
+        rt.recovery_count_cache.insert(uuid, (fetched, tick_now));
+        fetched
+    };
+    let display_island_name = if active_island_name.is_empty() {
+        format!("Mon Île ({},{})", home_slot.x, home_slot.z)
+    } else {
+        active_island_name.clone()
+    };
+    let pending_social_requests = rt.social.count_pending_requests_for(
+        uuid,
+        (!active_island_id.is_empty()).then_some(active_island_id.as_str()),
+        rt.tick,
+    );
     let islands: Vec<IslandSummary> = vec![IslandSummary {
         index: 0,
-        name: format!("Mon Île ({},{})", home_slot.x, home_slot.z),
+        name: display_island_name,
         core_tier: tier,
         machines: machine_count,
         belts: belt_count,
@@ -929,48 +1002,89 @@ pub(crate) fn build_hud_sync(
         is_sandbox: false,
     }];
 
-    // Build chronological Main + Side Quests status (isolated per island_id)
-    let mut quests: Vec<QuestProgress> = Vec::with_capacity(MAIN_QUESTS.len() + SIDE_QUESTS.len());
-    let mut main_quests_done = 0u32;
-    let mut side_quests_done = 0u32;
-    let mut next_main_focus: Option<String> = None;
-
-    for def in MAIN_QUESTS.iter().chain(SIDE_QUESTS.iter()) {
-        let completed = prog.quest_completed.contains(def.id);
-        let cur = if completed {
-            def.target
-        } else {
-            prog.quest_counts.get(def.id).copied().unwrap_or(0).min(def.target)
-        };
-        if completed {
-            if def.is_side {
-                side_quests_done += 1;
-            } else {
-                main_quests_done += 1;
-            }
-        } else if !def.is_side && next_main_focus.is_none() {
-            next_main_focus = Some(format!(
-                "Q: {} ({}/{})",
-                def.title, cur, def.target
-            ));
+    // Build chronological Main + Side Quests status (dirty-hashed per island_id so steady ticks skip 89 allocs!)
+    let mut q_hash: u64 = u64::from(tier)
+        ^ ((prog.quest_completed.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ ((prog.quest_counts.len() as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    for id in &prog.quest_completed {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in id.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
         }
-        let (title_fr, objective_fr) = crate::recipes::quest_fr(def.id)
-            .map(|(t, o)| (t.to_owned(), o.to_owned()))
-            .unwrap_or_default();
-        quests.push(QuestProgress {
-            id: def.id.to_owned(),
-            is_side: def.is_side,
-            phase: def.phase,
-            title: def.title.to_owned(),
-            objective: def.objective.to_owned(),
-            title_fr,
-            objective_fr,
-            current: cur,
-            target: def.target,
-            completed,
-            reward_label: format!("+{}x {}", def.reward_count, short_name(def.reward_item)),
-        });
+        q_hash ^= h;
     }
+    for (k, v) in &prog.quest_counts {
+        let mut h = u64::from(*v).wrapping_mul(0x94d0_49bb_1331_11eb);
+        for b in k.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        q_hash = q_hash.wrapping_add(h);
+    }
+
+    let (quests, main_quests_done, side_quests_done, next_main_focus) = if !active_island_id.is_empty()
+        && let Some((cached_hash, cached_q, m_done, s_done, focus)) =
+            rt.quest_hud_cache.get(&active_island_id)
+        && *cached_hash == q_hash
+    {
+        (cached_q.clone(), *m_done, *s_done, focus.clone())
+    } else {
+        let mut quests: Vec<QuestProgress> = Vec::with_capacity(MAIN_QUESTS.len() + SIDE_QUESTS.len());
+        let mut main_quests_done = 0u32;
+        let mut side_quests_done = 0u32;
+        let mut next_main_focus: Option<String> = None;
+
+        for def in MAIN_QUESTS.iter().chain(SIDE_QUESTS.iter()) {
+            let completed = prog.quest_completed.contains(def.id);
+            let cur = if completed {
+                def.target
+            } else {
+                prog.quest_counts.get(def.id).copied().unwrap_or(0).min(def.target)
+            };
+            if completed {
+                if def.is_side {
+                    side_quests_done += 1;
+                } else {
+                    main_quests_done += 1;
+                }
+            } else if !def.is_side && next_main_focus.is_none() {
+                next_main_focus = Some(format!(
+                    "Q: {} ({}/{})",
+                    def.title, cur, def.target
+                ));
+            }
+            let (title_fr, objective_fr) = crate::recipes::quest_fr(def.id)
+                .map(|(t, o)| (t.to_owned(), o.to_owned()))
+                .unwrap_or_default();
+            quests.push(QuestProgress {
+                id: def.id.to_owned(),
+                is_side: def.is_side,
+                phase: def.phase,
+                title: def.title.to_owned(),
+                objective: def.objective.to_owned(),
+                title_fr,
+                objective_fr,
+                current: cur,
+                target: def.target,
+                completed,
+                reward_label: format!("+{}x {}", def.reward_count, short_name(def.reward_item)),
+            });
+        }
+        if !active_island_id.is_empty() {
+            rt.quest_hud_cache.insert(
+                active_island_id.clone(),
+                (
+                    q_hash,
+                    quests.clone(),
+                    main_quests_done,
+                    side_quests_done,
+                    next_main_focus.clone(),
+                ),
+            );
+        }
+        (quests, main_quests_done, side_quests_done, next_main_focus)
+    };
 
     let active_quest = if let Some(q) = next_main_focus {
         q
@@ -990,6 +1104,7 @@ pub(crate) fn build_hud_sync(
         .and_then(|opt| *opt)
         .and_then(|pos| build_block_snapshot(host, player_level, rt, pos))
         .map(|mut snap| {
+            let wilds_uid = islands_hub::wilds_profile_uid(rt, uuid);
             // In the Wild a block that gives something says what it still holds for this player,
             // instead of what a drill would do with it on an island.
             if is_wilds_dimension(&level_dim_id(host, player_level))
@@ -997,7 +1112,7 @@ pub(crate) fn build_hud_sync(
             {
                 // `progress` out of `max_progress` is what the client reads to tell an emptied
                 // block from one it only shows wrongly.
-                let left = rt.wilds_harvest.left(uuid, snap.pos, charges);
+                let left = rt.wilds_harvest.left(wilds_uid, snap.pos, charges);
                 snap.deposit_yield = None;
                 snap.progress = u32::from(left);
                 snap.max_progress = u32::from(charges);
@@ -1015,10 +1130,10 @@ pub(crate) fn build_hud_sync(
                 && let Some(rank) = horizon_baf2_proto::wilds_chest_rank(&snap.block_id)
             {
                 let seed = rt.wilds_seed();
-                let state = rt.wilds_chests.state(uuid, snap.pos);
+                let state = rt.wilds_chests.state(wilds_uid, snap.pos);
                 let biome = wilds_world::wilds_biome_at(snap.pos[0], snap.pos[2], seed);
                 let emptied = state.is_some_and(|st| {
-                    st.emptied(wilds_places::chest_lines(seed, snap.pos, uuid, rank, biome, st.streak).len())
+                    st.emptied(wilds_places::chest_lines(seed, snap.pos, wilds_uid, rank, biome, st.streak).len())
                 });
                 snap.display_name = wilds_expedition::chest_name(rank).to_owned();
                 snap.progress = u32::from(!emptied);
@@ -1031,6 +1146,31 @@ pub(crate) fn build_hud_sync(
             }
             snap
         });
+
+    let waila_mob = if waila.is_none() {
+        let ppos = player_opt
+            .and_then(|p| EntityRef::from(p).position(host))
+            .unwrap_or([0.0; 3]);
+        rt.hover_entity
+            .get(&uuid)
+            .and_then(|opt| *opt)
+            .and_then(|eid| build_mob_waila_snapshot(host, player_level, rt, eid, ppos))
+    } else {
+        None
+    };
+
+    let reactor_overheat_temp = rt
+        .persisted
+        .reactors
+        .iter()
+        .filter(|&(pos, st)| {
+            SlotCoord::from_world_xz(pos[0], pos[2]) == home_slot
+                && st.running
+                && (st.heat_pct >= reactor::HEAT_HOT_PCT || st.temp_c > reactor::MAX_SAFE_TEMP_C)
+        })
+        .map(|(_, st)| st.temp_c.min(u32::from(u16::MAX)) as u16)
+        .max()
+        .unwrap_or(0);
 
     let modal_sess = rt.open_modals.get(&uuid);
     let open_modal = modal_sess.map(|s| s.kind).unwrap_or(ModalKind::None);
@@ -1314,7 +1454,8 @@ pub(crate) fn build_hud_sync(
         rt.wilds.as_ref().map(|w| {
             let seed = w.active_seed;
             let mut snap = w.build_hud_snapshot(uuid, bpos, now_unix);
-            snap.streak = rt.wilds_expedition.streak(uuid);
+            let wilds_uid = islands_hub::wilds_profile_uid(rt, uuid);
+            snap.streak = rt.wilds_expedition.streak(wilds_uid);
             snap.minimap_mode = rt
                 .player_wilds_minimap_mode
                 .get(&uuid)
@@ -1506,10 +1647,11 @@ pub(crate) fn build_hud_sync(
                         if let wilds_kit::MarkKind::Chest { .. } = mark.kind {
                             let md = ((mark.pos[0] - bpos[0]) as f32)
                                 .hypot((mark.pos[2] - bpos[2]) as f32);
+                            let wilds_uid = islands_hub::wilds_profile_uid(rt, uuid);
                             if md <= 96.0
                                 && rt
                                     .wilds_chests
-                                    .state(uuid, mark.pos)
+                                    .state(wilds_uid, mark.pos)
                                     .is_none_or(|st| !st.emptied(3))
                             {
                                 markers.push(WildsMinimapMarker {
@@ -1544,7 +1686,8 @@ pub(crate) fn build_hud_sync(
 
             // 7. Nearby non-emptied harvestable ore outcrops (local <= 96 blocks, sorted by rarity)
             let mut ores = wilds_compose::nearby_ore_outcrops(&plan, [bpos[0], bpos[2]], 96);
-            ores.retain(|(pos, _, _)| rt.wilds_harvest.emptied_look(uuid, *pos).is_none());
+            let wilds_uid = islands_hub::wilds_profile_uid(rt, uuid);
+            ores.retain(|(pos, _, _)| rt.wilds_harvest.emptied_look(wilds_uid, *pos).is_none());
             ores.sort_by(|a, b| {
                 let da = (a.0[0] - bpos[0]).pow(2) + (a.0[2] - bpos[2]).pow(2);
                 let db = (b.0[0] - bpos[0]).pow(2) + (b.0[2] - bpos[2]).pow(2);
@@ -1706,7 +1849,203 @@ pub(crate) fn build_hud_sync(
         alert_banner: shared_staff().effective_alert_banner_for(uuid, world_db::unix_now()),
         edit_permission: Some(build_edit_permission_hint(host, rt, uuid, &dim_id, player_pos)),
         is_guest: shared_staff().is_guest(uuid),
+        active_island_id,
+        active_island_name,
+        pending_social_requests,
+        unclaimed_recovery_batches: unclaimed_recovery_batches.min(u32::from(u16::MAX)) as u16,
+        island_hub: None,
+        waila_mob,
+        reactor_overheat_temp,
     }
+}
+
+/// Builds a sober, name-free WAILA snapshot for a living non-player mob under the crosshair.
+/// Excludes other players, armor stands, non-living entities, dead mobs, cross-dimension entities,
+/// and targets farther than `48` blocks.
+pub(crate) fn build_mob_waila_snapshot(
+    host: &dyn Host,
+    player_level: LevelRef,
+    rt: &FactoryRuntime,
+    entity_id: u32,
+    player_pos: [f64; 3],
+) -> Option<horizon_baf2_proto::MobWailaSnapshot> {
+    let ent = host.entity(entity_id)?;
+    let kind = ent.kind(host)?.id(host);
+    if matches!(
+        kind.as_str(),
+        "minecraft:player" | "minecraft:armor_stand" | "minecraft:mannequin"
+    ) {
+        return None;
+    }
+    if let Some(ent_level) = ent.level(host)
+        && level_dim_id(host, ent_level) != level_dim_id(host, player_level)
+    {
+        return None;
+    }
+    if let Some(epos) = ent.position(host) {
+        let dx = epos[0] - player_pos[0];
+        let dy = epos[1] - player_pos[1];
+        let dz = epos[2] - player_pos[2];
+        if dx * dx + dy * dy + dz * dz > 48.0 * 48.0 {
+            return None;
+        }
+    }
+    let living = host.living(ent)?;
+    let raw_hp = living.health(host).unwrap_or(0.0);
+    if raw_hp <= 0.0 || !raw_hp.is_finite() {
+        return None;
+    }
+    let raw_max = living.max_health(host).unwrap_or(raw_hp).max(1.0);
+    let max_health = raw_max.round().max(1.0) as u32;
+    let health = raw_hp.ceil().clamp(1.0, raw_max).round() as u32;
+
+    let (rank, has_boss_bar, loot_items) = if let Some((biome, role, has_bar)) =
+        rt.wilds_mobs.inspect(entity_id)
+    {
+        mob_waila_for_wilds(biome, role, has_bar)
+    } else {
+        mob_waila_for_standard_kind(&kind)
+    };
+
+    Some(horizon_baf2_proto::MobWailaSnapshot {
+        health,
+        max_health,
+        rank,
+        has_boss_bar,
+        loot_items,
+    })
+}
+
+/// Resolves `(rank, has_boss_bar, up to 3 iconic loot item IDs)` for a tracked Wilds creature.
+pub(crate) fn mob_waila_for_wilds(
+    biome: u8,
+    role: wilds_mobs::Role,
+    has_bar: bool,
+) -> (horizon_baf2_proto::MobWailaRank, bool, Vec<String>) {
+    use horizon_baf2_proto::MobWailaRank;
+    let mut items: Vec<String> = Vec::with_capacity(3);
+    let mut push_unique = |id: &str| {
+        if items.len() < 3 && !id.is_empty() && !items.iter().any(|x| x == id) {
+            items.push(id.to_owned());
+        }
+    };
+    match role {
+        wilds_mobs::Role::Animal { kind } => {
+            if let Some(y) = wilds_expedition::ANIMAL_YIELDS.get(usize::from(kind)) {
+                for &(id, _) in y.drops {
+                    push_unique(id);
+                }
+            }
+            (MobWailaRank::Passive, false, items)
+        }
+        wilds_mobs::Role::Boss { wonder } => {
+            for drop in wilds_expedition::boss_loot(biome, wonder, 0) {
+                push_unique(drop.item);
+            }
+            (MobWailaRank::Boss, has_bar, items)
+        }
+        wilds_mobs::Role::Elite => {
+            for drop in wilds_expedition::creature_loot(biome, true, 0) {
+                push_unique(drop.item);
+            }
+            for drop in wilds_expedition::creature_loot(biome, true, 1) {
+                push_unique(drop.item);
+            }
+            (MobWailaRank::Elite, false, items)
+        }
+        wilds_mobs::Role::Guard | wilds_mobs::Role::Roamer | wilds_mobs::Role::Ambush => {
+            for drop in wilds_expedition::creature_loot(biome, true, 0) {
+                push_unique(drop.item);
+            }
+            for drop in wilds_expedition::creature_loot(biome, true, 1) {
+                push_unique(drop.item);
+            }
+            (MobWailaRank::Hostile, false, items)
+        }
+    }
+}
+
+/// Resolves `(rank, has_boss_bar, up to 3 iconic loot item IDs)` for any standard entity kind.
+pub(crate) fn mob_waila_for_standard_kind(
+    kind: &str,
+) -> (horizon_baf2_proto::MobWailaRank, bool, Vec<String>) {
+    use horizon_baf2_proto::MobWailaRank;
+    let (rank, drops): (MobWailaRank, &[&str]) = match kind {
+        "minecraft:cow" | "minecraft:mooshroom" => {
+            (MobWailaRank::Passive, &["minecraft:beef", "minecraft:leather"])
+        }
+        "minecraft:pig" => (MobWailaRank::Passive, &["minecraft:porkchop"]),
+        "minecraft:sheep" => (MobWailaRank::Passive, &["minecraft:mutton", "minecraft:white_wool"]),
+        "minecraft:chicken" => (MobWailaRank::Passive, &["minecraft:chicken", "minecraft:feather"]),
+        "minecraft:rabbit" => (MobWailaRank::Passive, &["minecraft:rabbit", "minecraft:rabbit_hide"]),
+        "minecraft:horse" | "minecraft:donkey" | "minecraft:mule" | "minecraft:llama" => {
+            (MobWailaRank::Passive, &["minecraft:leather"])
+        }
+        "minecraft:squid" | "minecraft:glow_squid" => (
+            MobWailaRank::Passive,
+            if kind == "minecraft:glow_squid" {
+                &["minecraft:glow_ink_sac"]
+            } else {
+                &["minecraft:ink_sac"]
+            },
+        ),
+        "minecraft:villager"
+        | "minecraft:wandering_trader"
+        | "minecraft:cat"
+        | "minecraft:wolf"
+        | "minecraft:fox"
+        | "minecraft:bee"
+        | "minecraft:allay"
+        | "minecraft:axolotl"
+        | "minecraft:frog"
+        | "minecraft:turtle"
+        | "minecraft:goat"
+        | "minecraft:camel"
+        | "minecraft:sniffer"
+        | "minecraft:armadillo" => (MobWailaRank::Passive, &[]),
+        "minecraft:iron_golem" => (MobWailaRank::Passive, &["minecraft:iron_ingot"]),
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:zombie_villager" => {
+            (MobWailaRank::Hostile, &["minecraft:rotten_flesh", "minecraft:iron_ingot"])
+        }
+        "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged" => {
+            (MobWailaRank::Hostile, &["minecraft:bone", "minecraft:arrow"])
+        }
+        "minecraft:wither_skeleton" => {
+            (MobWailaRank::Hostile, &["minecraft:coal", "minecraft:bone"])
+        }
+        "minecraft:creeper" => (MobWailaRank::Hostile, &["minecraft:gunpowder"]),
+        "minecraft:spider" | "minecraft:cave_spider" => {
+            (MobWailaRank::Hostile, &["minecraft:string", "minecraft:spider_eye"])
+        }
+        "minecraft:enderman" => (MobWailaRank::Hostile, &["minecraft:ender_pearl"]),
+        "minecraft:blaze" => (MobWailaRank::Hostile, &["minecraft:blaze_rod"]),
+        "minecraft:slime" => (MobWailaRank::Hostile, &["minecraft:slime_ball"]),
+        "minecraft:magma_cube" => (MobWailaRank::Hostile, &["minecraft:magma_cream"]),
+        "minecraft:witch" => (
+            MobWailaRank::Hostile,
+            &["minecraft:redstone", "minecraft:glowstone_dust"],
+        ),
+        "minecraft:ghast" => (
+            MobWailaRank::Hostile,
+            &["minecraft:ghast_tear", "minecraft:gunpowder"],
+        ),
+        "minecraft:vindicator" | "minecraft:pillager" | "minecraft:evoker" | "minecraft:ravager" => {
+            (MobWailaRank::Hostile, &["minecraft:emerald"])
+        }
+        "minecraft:phantom" => (MobWailaRank::Hostile, &["minecraft:phantom_membrane"]),
+        "minecraft:guardian" | "minecraft:elder_guardian" => (
+            MobWailaRank::Hostile,
+            &["minecraft:prismarine_shard", "minecraft:prismarine_crystals"],
+        ),
+        "minecraft:shulker" => (MobWailaRank::Hostile, &["minecraft:shulker_shell"]),
+        "minecraft:breeze" => (MobWailaRank::Hostile, &["minecraft:breeze_rod"]),
+        _ => (MobWailaRank::Hostile, &[]),
+    };
+    (
+        rank,
+        false,
+        drops.iter().take(3).map(|s| (*s).to_owned()).collect(),
+    )
 }
 
 /// Builds the authoritative `PlayerProfileSnapshot` for the native Horizon `ModalKind::PlayerProfile`
@@ -2331,7 +2670,7 @@ pub(crate) fn open_modal_for_player(
 pub(crate) fn send_patch_notes_once(
     host: &mut dyn ServerHost,
     level: LevelRef,
-    rt: &FactoryRuntime,
+    rt: &mut FactoryRuntime,
     player: PlayerRef,
 ) {
     let uuid = player.uuid();
@@ -2442,16 +2781,22 @@ pub(crate) fn build_machine_holograms(
                     );
                 }
             }
-            "baf2:condenser" => {
-                let mult = recipes::coupler_divisor_and_power(machine_ops::coupler_level_at(rt, pos)).0;
+            "baf2:condenser" | "baf2:water_pump" => {
+                let pump = block_id == "baf2:water_pump";
+                let label = if pump { "Pump" } else { "Condenser" };
+                let rate = horizon_baf2_proto::water_maker_rate(
+                    block_id, rt.watered.contains(&pos), machine_ops::coupler_level_at(rt, pos),
+                );
                 out.insert(
                     pos,
                     HologramSpec {
                         item_id: Some("minecraft:water_bucket".into()),
-                        text: if rt.live.makers_unpowered.contains(&pos) {
-                            "Condenser · No Power".into()
+                        text: if rate == 0 {
+                            "Pump · Needs adjacent water".into()
+                        } else if rt.live.makers_unpowered.contains(&pos) {
+                            format!("{label} · No Power")
                         } else {
-                            format!("Condenser · +{}/s Water", WATER_PUMP_RATE * mult)
+                            format!("{label} · Max {rate}/s Water")
                         },
                         y_offset: 13,
                     },
@@ -2698,5 +3043,47 @@ pub(crate) fn build_machine_holograms(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod waila_mob_tests {
+    use super::*;
+    use horizon_baf2_proto::MobWailaRank;
+
+    #[test]
+    fn wilds_mob_waila_covers_animals_elites_and_bosses() {
+        let (rank, has_bar, drops) = mob_waila_for_wilds(0, wilds_mobs::Role::Animal { kind: 0 }, false);
+        assert_eq!(rank, MobWailaRank::Passive);
+        assert!(!has_bar);
+        assert_eq!(drops, vec!["minecraft:leather", "minecraft:beef"]);
+
+        let (erank, ebar, edrops) = mob_waila_for_wilds(1, wilds_mobs::Role::Elite, false);
+        assert_eq!(erank, MobWailaRank::Elite);
+        assert!(!ebar);
+        assert!(!edrops.is_empty() && edrops.len() <= 3);
+        assert!(edrops.iter().any(|i| i == "baf2:machine_parts"));
+
+        let (brank, bbar, bdrops) = mob_waila_for_wilds(2, wilds_mobs::Role::Boss { wonder: true }, true);
+        assert_eq!(brank, MobWailaRank::Boss);
+        assert!(bbar);
+        assert_eq!(bdrops.len(), 3);
+        assert!(bdrops.iter().any(|i| i == "baf2:machine_parts"));
+    }
+
+    #[test]
+    fn standard_mob_waila_distinguishes_passive_and_hostile_drops() {
+        let (crank, cbar, cdrops) = mob_waila_for_standard_kind("minecraft:cow");
+        assert_eq!(crank, MobWailaRank::Passive);
+        assert!(!cbar);
+        assert_eq!(cdrops, vec!["minecraft:beef", "minecraft:leather"]);
+
+        let (zrank, _, zdrops) = mob_waila_for_standard_kind("minecraft:zombie");
+        assert_eq!(zrank, MobWailaRank::Hostile);
+        assert_eq!(zdrops, vec!["minecraft:rotten_flesh", "minecraft:iron_ingot"]);
+
+        let (vrank, _, vdrops) = mob_waila_for_standard_kind("minecraft:villager");
+        assert_eq!(vrank, MobWailaRank::Passive);
+        assert!(vdrops.is_empty());
+    }
 }
 

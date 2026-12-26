@@ -106,6 +106,7 @@ pub fn clamp_modal_rect(sw: f32, sh: f32, req_w: f32, req_h: f32) -> [f32; 4] {
 /// Computes `(x, w)` for the top-center WAILA pill while strictly respecting the top-left
 /// Power Strip (`4..=142`, safe `146`) and top-right Quest Card (`CARD_W=158 + 8 = 166`)
 /// so WAILA NEVER overlaps either HUD panel even at `1280×720` (`sw = 427`) (`P0-27`).
+#[allow(dead_code)]
 pub fn waila_layout(sw: f32, text_w: f32) -> (f32, f32) {
     const LEFT_SAFE: f32 = 146.0;
     const RIGHT_SAFE: f32 = 166.0;
@@ -119,9 +120,85 @@ pub fn waila_layout(sw: f32, text_w: f32) -> (f32, f32) {
     (x, w)
 }
 
+/// Computes `(x, y, w)` for the top WAILA pill while respecting an arbitrary right-side reserve
+/// (`166` for the standard Quest Card, or `sidebar_w + 6` when the full-height Quests Sidebar is
+/// pinned). When the top corridor between Power Strip and Sidebar is narrower than `96 px`
+/// (e.g. `1280×720` with pinned sidebar), drops cleanly below `fallback_y` left of the sidebar.
+#[allow(dead_code)]
+pub fn waila_layout_hud(
+    sw: f32,
+    text_w: f32,
+    right_safe: f32,
+    base_y: f32,
+    fallback_y: f32,
+) -> (f32, f32, f32) {
+    waila_layout_hud_corridor(sw, text_w + 30.0, 146.0, right_safe, base_y, fallback_y)
+}
+
+/// Computes `(x, y, w)` for any top-center WAILA pill (1-line block, 2-line machine, or visual
+/// mob pill) while strictly respecting dynamic `left_safe` and `right_safe` corridors.
+/// Drops cleanly below `fallback_y` left of `right_safe` whenever the top lane is narrower than
+/// the pill's comfortable width (`desired_w.min(96.0)`).
+pub fn waila_layout_hud_corridor(
+    sw: f32,
+    desired_w: f32,
+    left_safe: f32,
+    right_safe: f32,
+    base_y: f32,
+    fallback_y: f32,
+) -> (f32, f32, f32) {
+    let top_lane_w = sw - left_safe - right_safe;
+    let min_lane = desired_w.clamp(52.0, 96.0);
+    if top_lane_w >= min_lane {
+        let max_w = top_lane_w.min(204.0);
+        let min_w = min_lane.min(max_w);
+        let w = desired_w.clamp(min_w, max_w).floor();
+        let centered = ((sw - w) * 0.5).floor();
+        let right_limit = (sw - right_safe - w).max(left_safe);
+        let x = centered.clamp(left_safe, right_limit).floor();
+        return (x, base_y, w);
+    }
+    let free_w = (sw - right_safe - 8.0).max(52.0);
+    let max_w = free_w.min(184.0);
+    let min_w = min_lane.min(max_w);
+    let w = desired_w.clamp(min_w, max_w).floor();
+    let x = ((sw - right_safe - w) * 0.5)
+        .clamp(4.0, (sw - right_safe - w - 4.0).max(4.0))
+        .floor();
+    (x, fallback_y.max(base_y), w)
+}
+
 /// Whole sentences emitted in English by the server, mapped cleanly into French while preserving
 /// every numeric figure in order.
 const SENTENCES: &[(&str, &str)] = &[
+    (
+        "The heart of your island. Bring it what it needs to grow your island.",
+        "Cœur de votre île · Livrez pour l'agrandir.",
+    ),
+    (
+        "Crafts automated drills, belts, processors and endgame machines.",
+        "Fabrique foreuses, convoyeurs et machines.",
+    ),
+    (
+        "Crafts mechanical and electronic components for advanced machines.",
+        "Fabrique engrenages, moteurs et composants.",
+    ),
+    (
+        "Crafts factory tools, beacons, jetpacks, weapons and armor.",
+        "Fabrique outils, balises, jetpacks et armures.",
+    ),
+    (
+        "Crafts nuclear reactor parts, Battery Cells and atomic explosives.",
+        "Fabrique réacteurs, batteries et pièces atomiques.",
+    ),
+    (
+        "Mines the deposit beneath it. Burns Coal, Charcoal or Logs: 1 Coal digs 8 ores.",
+        "Fore le gisement dessous · 1 charbon = 8 minerais.",
+    ),
+    (
+        "Drops you into the Wild, at a new spot each time. In the Wild, a Return Relay takes you home.",
+        "Plonge dans le Wild · Relais pour revenir.",
+    ),
     (
         "Out of Fuel: insert Uranium Pellets via Fuel Port or Fuel card.",
         "Plus de combustible : ajoute des Pastilles d'Uranium par un Port ou le bouton Combustible.",
@@ -214,6 +291,21 @@ pub fn said(line: &str, fr: bool) -> String {
         ("Centrifuge / Synthesizer / Reactor", "Centrifugeuse, Synthétiseur, Réacteur"),
         ("Water/s", "eau/s"),
         ("water/s", "eau/s"),
+        ("Water Pump", "Pompe à eau"),
+        ("Coolant Mixer", "Mélangeur cryogénique"),
+        ("Condenser", "Condenseur"),
+        ("Belt exit blocked", "Sortie du convoyeur bloquée"),
+        ("Missing input", "Entrée manquante"),
+        ("Place on an Ore Deposit", "Posez sur un gisement"),
+        ("Reactor overheating", "Surchauffe du réacteur"),
+        ("Paused", "En pause"),
+        ("No Island Power", "Manque de courant"),
+        ("Needs adjacent water", "Eau requise contre une face"),
+        ("Needs Water pipe", "Raccordez un tuyau d’eau"),
+        ("Not enough Water", "Débit d’eau insuffisant"),
+        ("Needs Voltite Cell", "Cellule de Voltite requise"),
+        ("Needs Coal or Charcoal", "Charbon requis"),
+        ("Insert a Caged creature", "Insérez une créature en cage"),
         ("Needs Island power", "Manque de courant d'île"),
         ("Needs fuel", "Manque de combustible"),
         ("Needs water", "Manque d'eau"),
@@ -248,6 +340,17 @@ mod tests {
         let (wx, ww) = waila_layout(427.0, 180.0);
         assert!(wx >= 146.0, "waila left {wx} overlaps power strip");
         assert!(wx + ww <= 427.0 - 166.0 + 0.5, "waila right {} overlaps quest card", wx + ww);
+
+        // At 1280x720 with pinned right Quests sidebar (w=188 -> right_safe=194), WAILA drops below
+        // Power Strip and NEVER overlaps either Power Strip or the pinned sidebar!
+        let (sx, sy, sw_p) = waila_layout_hud(427.0, 160.0, 194.0, 4.0, 45.0);
+        assert!(sy >= 45.0, "narrow pinned WAILA must drop below power strip");
+        assert!(sx >= 4.0 && sx + sw_p <= 427.0 - 194.0 + 0.5, "WAILA overlaps pinned sidebar");
+
+        // At 1920x1080 with pinned right Quests sidebar (w=224 -> right_safe=230), WAILA fits top-center!
+        let (hx, hy, hw_p) = waila_layout_hud(640.0, 160.0, 230.0, 4.0, 45.0);
+        assert_eq!(hy, 4.0);
+        assert!(hx >= 146.0 && hx + hw_p <= 640.0 - 230.0 + 0.5);
 
         // Smart TV 5% overscan safe margin (`ADR-0019`)
         horizon_os::set_tv_mode(true, 5);

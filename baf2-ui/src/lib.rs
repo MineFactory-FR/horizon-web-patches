@@ -19,6 +19,7 @@ mod admin_debug;
 mod admin_panel;
 mod chat_style;
 mod i18n;
+mod islands_panel;
 mod keybinds;
 mod machines;
 mod modals;
@@ -26,6 +27,7 @@ mod patch_notes;
 mod player_profile;
 mod quest_guide;
 mod quest_hud;
+mod quest_sidebar;
 mod wilds_minimap;
 mod world_overlay;
 mod zoom;
@@ -353,6 +355,14 @@ pub enum ButtonAction {
     TerminalToggleSort,
     SelectTerminalItem(usize),
     SelectQuestTier(u32),
+    /// Pins/unpins the full-height Quests Sidebar so it stays visible while playing.
+    ToggleQuestSidebarPin,
+    /// Closes the Quests Sidebar completely (unpins & closes interactive screen).
+    QuestSidebarClose,
+    /// Toggles accordion expansion for a specific quest card inside the Quests Sidebar.
+    ToggleQuestExpanded(String),
+    /// Expands or collapses the completed quests section at the bottom of an open tier.
+    ToggleQuestCompletedSection,
     SelectAchievementTab(u8),
     /// Switches the open `ModScreen` to the patch notes journal.
     OpenPatchNotes,
@@ -364,6 +374,8 @@ pub enum ButtonAction {
     SelectAdminTab(u8),
     /// Internal interactive action inside `ModalKind::AdminPanel` V2.
     Admin(admin_panel::AdminAction),
+    /// Internal interactive action inside the revamped native `(B)` Multi-Island Console (`ADR-0021`).
+    IslandPanel(islands_panel::IslandPanelAction),
     /// Switches between Social (0) and Staff/Admin (1) tabs inside `ModalKind::PlayerProfile`.
     SelectProfileTab(u8),
     /// Closes the native modal and opens Horizon's `ChatScreen` prefilled with `String`.
@@ -491,6 +503,7 @@ pub struct ClientUiState {
     pub open_mod_screen_now: bool,
     pub open_mod_guard_ticks: u8,
     pub last_hover_pos: Option<[i32; 3]>,
+    pub last_hover_entity: Option<u32>,
     pub tick_counter: u32,
     pub last_wilds_transition_seq: u32,
     pub wilds_banner_ticks: u16,
@@ -521,10 +534,14 @@ pub struct ClientUiState {
     pub last_synced_quest_sounds: Option<bool>,
     /// What changed on the quest HUD lately: a new mission, a new step, a gain, a banner.
     pub quest_anim: quest_hud::QuestHudAnim,
+    /// Full-height right-docked Quests Sidebar animation, pin & accordion state.
+    pub quest_sidebar: quest_sidebar::QuestSidebarState,
     /// Active section index in `ModalKind::AdminPanel` (Staff only, `0..=6`, default `0 = Moi`).
     pub admin_tab: u8,
     /// Full-frame In-Game Admin Console V2 state (inputs, selection, inline 5s confirm).
     pub admin: admin_panel::AdminConsoleState,
+    /// Revamped native `(B)` Multi-Island & Travel Console V2 state (`ADR-0021`).
+    pub islands_ui: islands_panel::IslandPanelState,
     /// Active tab in `ModalKind::PlayerProfile` (`0 = Social`, `1 = Staff/Admin` for Mod/Admin).
     pub profile_tab: u8,
     /// Whether the 1-click quick-report drawer is expanded in `ModalKind::PlayerProfile`.
@@ -598,6 +615,7 @@ impl Default for ClientUiState {
             open_mod_screen_now: false,
             open_mod_guard_ticks: 0,
             last_hover_pos: None,
+            last_hover_entity: None,
             tick_counter: 0,
             last_wilds_transition_seq: 0,
             wilds_banner_ticks: 0,
@@ -620,8 +638,10 @@ impl Default for ClientUiState {
             last_synced_quest_guide_3d: None,
             last_synced_quest_sounds: None,
             quest_anim: quest_hud::QuestHudAnim::default(),
+            quest_sidebar: quest_sidebar::QuestSidebarState::default(),
             admin_tab: 0,
             admin: admin_panel::AdminConsoleState::default(),
+            islands_ui: islands_panel::IslandPanelState::default(),
             profile_tab: 0,
             profile_report_open: false,
             profile_confirm_sanction: None,
@@ -682,9 +702,15 @@ impl IPayloadHandler for ClientSyncHandler {
                     st.active_bench_id = sync.open_bench_id.clone();
                 }
                 if sync.open_modal == ModalKind::Quests {
-                    st.quest_tier_tab = sync.core_tier.clamp(1, 15);
+                    let mut tab = st.quest_tier_tab;
+                    let mut scroll = st.modal_scroll;
+                    st.quest_sidebar
+                        .on_open_interactive(sync.core_tier, &mut tab, &mut scroll);
+                    st.quest_tier_tab = tab;
+                    st.modal_scroll = scroll;
+                } else {
+                    st.modal_scroll = 0.0;
                 }
-                st.modal_scroll = 0.0;
                 st.search_query.clear();
                 st.search_focused = false;
                 horizon_os::set_mod_text_input_active(false);
@@ -692,10 +718,17 @@ impl IPayloadHandler for ClientSyncHandler {
                 st.bench_times = 1;
                 st.terminal_selected = 0;
                 st.flash_rect = None;
+                st.focused_button_idx = None;
                 if sync.open_modal == ModalKind::PlayerProfile {
                     st.profile_tab = 0;
                     st.profile_report_open = false;
                     st.profile_confirm_sanction = None;
+                }
+                if sync.open_modal == ModalKind::Islands {
+                    st.islands_ui.reset_transient_on_close();
+                    if sync.island_hub.is_none() {
+                        st.pending_actions.push(UiAction::RequestIslandHub);
+                    }
                 }
                 st.open_mod_screen_now = true;
                 st.open_mod_guard_ticks = 4;
@@ -751,7 +784,19 @@ impl IPayloadHandler for ClientSyncHandler {
                 st.achievement_toast_ticks = world_overlay::ACHIEVEMENT_TOAST_DURATION_TICKS;
             }
             st.quest_anim.observe(&sync);
+            {
+                let mut tab = st.quest_tier_tab;
+                let mut scroll = st.modal_scroll;
+                st.quest_sidebar.observe_sync(&sync, &mut tab, &mut scroll);
+                st.quest_tier_tab = tab;
+                st.modal_scroll = scroll;
+            }
             horizon_os::set_staff_ui_visible(sync.staff.is_some());
+            // `island_hub` is pushed on demand (`UiAction::RequestIslandHub`): preserve the latest
+            // rich snapshot across periodic 2 Hz `HudSync` ticks where `island_hub` is `None`.
+            if sync.island_hub.is_none() {
+                sync.island_hub = st.hud.island_hub.take();
+            }
             st.hud = sync;
             st.has_sync = true;
             if st.wilds_hint_ticks > 0 && st.hud.status_toast.is_none() {
@@ -1392,11 +1437,12 @@ pub fn draw_bx_close_btn(
     buttons.push(HitButton { rect, kind: action });
 }
 
-fn draw_screen_toast(draw: &mut dyn DrawContext, hud: &HudSync, sw: f32, sh: f32) {
+fn draw_screen_toast(draw: &mut dyn DrawContext, hud: &HudSync, sw: f32, sh: f32, right_reserve: f32) {
     if let Some(ref msg) = hud.status_toast {
+        let lane_w = (sw - right_reserve).max(120.0);
         let clipped = truncate_str(msg, 60);
-        let tw = (draw.text_width(&clipped) * 0.82 + 18.0).min(sw - 12.0);
-        let tx = ((sw - tw) * 0.5).floor();
+        let tw = (draw.text_width(&clipped) * 0.82 + 18.0).min(lane_w - 12.0);
+        let tx = ((lane_w - tw) * 0.5).max(4.0).floor();
         let ty = (sh - 19.0).max(4.0);
         draw.fill([tx, ty, tw, 15.0], 0xCC121218);
         draw_rect_outline(draw, [tx, ty, tw, 15.0], 1.0, 0xAA6A6A78);
@@ -1674,6 +1720,7 @@ impl Hooks for Baf2UiMod {
             let st = lock_sync(&self.state);
             if st.search_focused
                 || (st.active_modal == ModalKind::AdminPanel && st.admin.is_typing())
+                || (st.active_modal == ModalKind::Islands && st.islands_ui.is_typing())
             {
                 return;
             }
@@ -1686,6 +1733,7 @@ impl Hooks for Baf2UiMod {
             keybinds::KEY_ISLANDS => {
                 let same = in_mod && lock_sync(&self.state).active_modal == ModalKind::Islands;
                 if same {
+                    lock_sync(&self.state).islands_ui.reset_transient_on_close();
                     host.mod_screen_close(BAF2_UI_MOD_ID);
                     send_now(host, &UiAction::CloseMenu);
                 } else {
@@ -1695,11 +1743,13 @@ impl Hooks for Baf2UiMod {
                         st.search_focused = false;
                         st.modal_scroll = 0.0;
                         st.flash_rect = None;
+                        st.islands_ui.reset_transient_on_close();
                     }
                     if !in_mod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
                     }
                     send_now(host, &UiAction::RequestSync);
+                    send_now(host, &UiAction::RequestIslandHub);
                     send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
                 }
             }
@@ -1712,10 +1762,16 @@ impl Hooks for Baf2UiMod {
                     {
                         let mut st = lock_sync(&self.state);
                         st.active_modal = ModalKind::Quests;
-                        st.quest_tier_tab = st.hud.core_tier.clamp(1, 15);
+                        let core_tier = st.hud.core_tier;
+                        let mut tab = st.quest_tier_tab;
+                        let mut scroll = st.modal_scroll;
+                        st.quest_sidebar
+                            .on_open_interactive(core_tier, &mut tab, &mut scroll);
+                        st.quest_tier_tab = tab;
+                        st.modal_scroll = scroll;
                         st.search_focused = false;
-                        st.modal_scroll = 0.0;
                         st.flash_rect = None;
+                        st.focused_button_idx = None;
                     }
                     if !in_mod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
@@ -1866,6 +1922,7 @@ impl Hooks for Baf2UiMod {
                 DIM_ISLANDS | DIM_HUB | DIM_WILDS_TRANSIT
             ) && matches!(st.skyfall_phase, SkyfallPhase::WildsHold { .. });
             st.last_hover_pos = None;
+            st.last_hover_entity = None;
             st.dragging_reactor_slider = false;
             st.reactor_slider_rect = None;
             st.search_focused = false;
@@ -1883,7 +1940,7 @@ impl Hooks for Baf2UiMod {
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _: &mut ClientTickPreEvent) {
         let is_playing = host.playing();
-        let (want_close_mod, want_close_cont, want_open_mod, need_sync, actions, hover_upd) = {
+        let (want_close_mod, want_close_cont, want_open_mod, need_sync, actions, hover_upd, hover_ent_upd) = {
             let mut st = lock_sync(&self.state);
             st.tick_counter = st.tick_counter.wrapping_add(1);
             st.quest_anim.tick();
@@ -1891,6 +1948,7 @@ impl Hooks for Baf2UiMod {
             st.wilds_minimap_mode_lock_ticks = st.wilds_minimap_mode_lock_ticks.saturating_sub(1);
             st.achievement_toast_ticks = st.achievement_toast_ticks.saturating_sub(1);
             st.admin.tick();
+            st.islands_ui.tick();
             if st.wilds_hint_ticks > 0 {
                 st.wilds_hint_ticks -= 1;
                 if st.wilds_hint_ticks == 0
@@ -2022,6 +2080,7 @@ impl Hooks for Baf2UiMod {
                 st.modal_scrollbar_rect = None;
                 st.search_focused = false;
                 st.admin.unfocus();
+                st.islands_ui.unfocus();
             }
             // Clear hitboxes/protected rects ONLY when playing (no screen open), NEVER at 20 Hz
             // while a native machine container or survival inventory screen is open (`P1` dead-click fix)!
@@ -2035,7 +2094,11 @@ impl Hooks for Baf2UiMod {
             }
             let admin_typing =
                 mod_open && st.active_modal == ModalKind::AdminPanel && st.admin.is_typing();
-            horizon_os::set_mod_text_input_active((mod_open && st.search_focused) || admin_typing);
+            let islands_typing =
+                mod_open && st.active_modal == ModalKind::Islands && st.islands_ui.is_typing();
+            horizon_os::set_mod_text_input_active(
+                (mod_open && st.search_focused) || admin_typing || islands_typing,
+            );
             if !st.has_sync || !is_playing {
                 st.last_synced_dynamic_rd = None;
                 st.last_synced_auto_step = None;
@@ -2090,21 +2153,29 @@ impl Hooks for Baf2UiMod {
             st.open_mod_guard_ticks = st.open_mod_guard_ticks.saturating_sub(1);
             let ns = !st.has_sync && st.tick_counter % 20 == 1;
             let acts = std::mem::take(&mut st.pending_actions);
-            let hu = if is_playing {
-                let cur = match host.crosshair_target() {
-                    Some(CrosshairTarget::Block { pos, .. }) => Some([pos.x, pos.y, pos.z]),
-                    _ => None,
+            let (hu, he) = if is_playing {
+                let (cur_pos, cur_ent) = match host.crosshair_target() {
+                    Some(CrosshairTarget::Block { pos, .. }) => (Some([pos.x, pos.y, pos.z]), None),
+                    Some(CrosshairTarget::Entity { entity, .. }) => (None, Some(entity.id())),
+                    _ => (None, None),
                 };
-                if cur != st.last_hover_pos {
-                    st.last_hover_pos = cur;
-                    Some(cur)
+                let pos_upd = if cur_pos != st.last_hover_pos {
+                    st.last_hover_pos = cur_pos;
+                    Some(cur_pos)
                 } else {
                     None
-                }
+                };
+                let ent_upd = if cur_ent != st.last_hover_entity {
+                    st.last_hover_entity = cur_ent;
+                    Some(cur_ent)
+                } else {
+                    None
+                };
+                (pos_upd, ent_upd)
             } else {
-                None
+                (None, None)
             };
-            (cm, cc, om, ns, acts, hu)
+            (cm, cc, om, ns, acts, hu, he)
         };
 
         for act in actions {
@@ -2125,6 +2196,9 @@ impl Hooks for Baf2UiMod {
         if let Some(pos_opt) = hover_upd {
             send_now(host, &UiAction::HoverPos { pos: pos_opt });
         }
+        if let Some(ent_opt) = hover_ent_upd {
+            send_now(host, &UiAction::HoverEntity { entity_id: ent_opt });
+        }
         if need_sync && is_playing {
             send_now(host, &UiAction::RequestSync);
         }
@@ -2138,27 +2212,45 @@ impl Hooks for Baf2UiMod {
         if !st.has_sync {
             return;
         }
+        let [sw, sh] = event.draw.size();
         let mode = st.wilds_minimap_mode;
         let hud_clone = st.hud.clone();
-        let quest_anim = st.quest_anim.clone();
         let wilds_banner_ticks = st.wilds_banner_ticks;
         let achievement_toast_ticks = st.achievement_toast_ticks;
         let skyfall_abyss = st.skyfall_abyss;
         let skyfall_veil = st.skyfall_veil;
         let tick_counter = st.tick_counter;
+        let wilds_banner_active =
+            wilds_banner_ticks > 0 && hud_clone.wilds_hud.as_ref().is_some_and(|wh| wh.in_wilds);
+        let show_pinned_sidebar =
+            st.quest_sidebar.is_hud_visible() && !wilds_banner_active && skyfall_veil < 0.96;
+        let sidebar_right_w = if show_pinned_sidebar {
+            quest_sidebar::sidebar_rect(sw, sh)[2]
+        } else {
+            0.0
+        };
+        let ClientUiState {
+            ref mut quest_anim,
+            ref mut wilds_minimap_cache,
+            ..
+        } = *st;
         world_overlay::render_hud_overlays(
             host,
             &mut *event.draw,
             &hud_clone,
-            &quest_anim,
+            quest_anim,
             wilds_banner_ticks,
             achievement_toast_ticks,
             skyfall_abyss,
             skyfall_veil,
             tick_counter,
             mode,
-            &mut st.wilds_minimap_cache,
+            wilds_minimap_cache,
+            sidebar_right_w,
         );
+        if show_pinned_sidebar {
+            quest_sidebar::render_quests_sidebar_hud(host, &mut *event.draw, &mut st, sw, sh);
+        }
         // Subtle zoom readout ONLY when the player tuned zoom magnification via scroll wheel.
         if let Some(badge) = st.zoom.hud_badge() {
             let [sw, sh] = event.draw.size();
@@ -2168,7 +2260,8 @@ impl Hooks for Baf2UiMod {
             let bh = 13.0;
             let bx = ((sw - bw) * 0.5).floor();
             let by = (sh * 0.5 + 16.0).floor();
-            event.draw.fill([bx, by, bw, bh], 0x9910_1624);
+            event.draw.fill([bx, by, bw, bh], world_overlay::HUD_MON_BG);
+            draw_rect_outline(&mut *event.draw, [bx, by, bw, bh], 1.0, world_overlay::HUD_MON_BORDER);
             draw_scaled_text(&mut *event.draw, &badge, [bx + 6.0, by + 3.0], scale, 0xFFE8_F0FF, true, true);
         }
     }
@@ -2286,7 +2379,7 @@ impl Hooks for Baf2UiMod {
             if let Some((frect, _)) = st.flash_rect {
                 event.draw.fill(frect, 0x38FFFFFF);
             }
-            draw_screen_toast(&mut *event.draw, &st.hud, sw, sh);
+            draw_screen_toast(&mut *event.draw, &st.hud, sw, sh, 0.0);
             if let Some((lines, at)) = st.pending_tooltip.take()
                 && !(touch_mode && st.flash_rect.is_some())
             {
@@ -2324,7 +2417,12 @@ impl Hooks for Baf2UiMod {
                 st.focused_button_idx = None;
             }
         }
-        draw_screen_toast(&mut *event.draw, &st.hud, sw, sh);
+        let toast_right_reserve = if st.active_modal == ModalKind::Quests {
+            quest_sidebar::sidebar_rect(sw, sh)[2]
+        } else {
+            0.0
+        };
+        draw_screen_toast(&mut *event.draw, &st.hud, sw, sh, toast_right_reserve);
         if let Some(lines) = tip
             && !(touch_mode && st.flash_rect.is_some())
         {
@@ -2406,6 +2504,16 @@ impl Hooks for Baf2UiMod {
         let Some((btn_rect, action)) = hit else {
             if inside_protected {
                 let mut st = lock_sync(&self.state);
+                // Clicking on the live 3D world to the left of the Quests Sidebar immediately
+                // exits cursor focus (returning to live play if pinned, or closing if unpinned).
+                if is_mod
+                    && st.active_modal == ModalKind::Quests
+                    && st.quest_sidebar.last_rect.is_some_and(|r| !point_in(mouse, r))
+                {
+                    st.close_mod_screen = true;
+                    st.swallowed_press = true;
+                    return Flow::Cancel;
+                }
                 st.swallowed_press = true;
                 st.search_focused = false;
                 st.admin.unfocus();
@@ -2612,6 +2720,13 @@ impl Hooks for Baf2UiMod {
                 return Flow::Cancel;
             }
         }
+        if st.active_modal == ModalKind::Islands {
+            let mut scroll = st.modal_scroll;
+            if st.islands_ui.handle_char(event.c, &mut scroll) {
+                st.modal_scroll = scroll;
+                return Flow::Cancel;
+            }
+        }
         if st.search_focused
             && matches!(st.active_modal, ModalKind::Bench | ModalKind::WirelessTerminal)
         {
@@ -2643,6 +2758,16 @@ impl Hooks for Baf2UiMod {
                 st.modal_scroll = scroll;
                 st.pending_actions.extend(extra);
                 horizon_os::set_mod_text_input_active(st.admin.is_typing());
+                return Flow::Cancel;
+            }
+        }
+        if st.active_modal == ModalKind::Islands {
+            let mut scroll = st.modal_scroll;
+            let mut extra = Vec::new();
+            if st.islands_ui.handle_key(event.key, &mut scroll, &mut extra) {
+                st.modal_scroll = scroll;
+                st.pending_actions.extend(extra);
+                horizon_os::set_mod_text_input_active(st.islands_ui.is_typing());
                 return Flow::Cancel;
             }
         }
@@ -2684,11 +2809,25 @@ impl Hooks for Baf2UiMod {
                 st.terminal_selected = 0;
                 Flow::Cancel
             }
-            "key.keyboard.up" if st.active_modal == ModalKind::PatchNotes => {
+            // Keyboard arrow shortcuts for PatchNotes/Reactor/Quests; Gamepad & TV-Remote D-pad
+            // fall through to `step_spatial_focus` so every button inside those modals stays reachable!
+            "key.keyboard.up"
+                if st.active_modal == ModalKind::PatchNotes
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
                 st.modal_scroll = (st.modal_scroll - 24.0).clamp(0.0, st.modal_max_scroll);
                 Flow::Cancel
             }
-            "key.keyboard.down" if st.active_modal == ModalKind::PatchNotes => {
+            "key.keyboard.down"
+                if st.active_modal == ModalKind::PatchNotes
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
                 st.modal_scroll = (st.modal_scroll + 24.0).clamp(0.0, st.modal_max_scroll);
                 Flow::Cancel
             }
@@ -2708,7 +2847,13 @@ impl Hooks for Baf2UiMod {
                 st.modal_scroll = st.modal_max_scroll;
                 Flow::Cancel
             }
-            "key.keyboard.left" if st.active_modal == ModalKind::PatchNotes => {
+            "key.keyboard.left"
+                if st.active_modal == ModalKind::PatchNotes
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
                 st.patch_notes_tab = if st.patch_notes_tab == 0 {
                     patch_notes::PATCH_NOTES_TAB_COUNT - 1
                 } else {
@@ -2717,27 +2862,97 @@ impl Hooks for Baf2UiMod {
                 st.modal_scroll = 0.0;
                 Flow::Cancel
             }
-            "key.keyboard.right" if st.active_modal == ModalKind::PatchNotes => {
+            "key.keyboard.right"
+                if st.active_modal == ModalKind::PatchNotes
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
                 st.patch_notes_tab = (st.patch_notes_tab + 1) % patch_notes::PATCH_NOTES_TAB_COUNT;
                 st.modal_scroll = 0.0;
                 Flow::Cancel
             }
-            "key.keyboard.up" if st.active_modal == ModalKind::Reactor => {
+            "key.keyboard.up"
+                if st.active_modal == ModalKind::Reactor
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
                 st.reactor_layer = st.reactor_layer.saturating_add(1).min(st.reactor_max_layer);
                 Flow::Cancel
             }
-            "key.keyboard.down" if st.active_modal == ModalKind::Reactor => {
+            "key.keyboard.down"
+                if st.active_modal == ModalKind::Reactor
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
                 st.reactor_layer = st.reactor_layer.saturating_sub(1);
                 Flow::Cancel
             }
-            "key.keyboard.left" if st.active_modal == ModalKind::Quests => {
+            "key.keyboard.left"
+                if st.active_modal == ModalKind::Quests
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
                 st.quest_tier_tab = st.quest_tier_tab.saturating_sub(1).max(1);
+                st.modal_scroll = 0.0;
+                st.quest_sidebar.scroll_display = 0.0;
+                st.quest_sidebar.expanded_quest_id = None;
+                Flow::Cancel
+            }
+            "key.keyboard.right"
+                if st.active_modal == ModalKind::Quests
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
+                st.quest_tier_tab = (st.quest_tier_tab + 1).min(15);
+                st.modal_scroll = 0.0;
+                st.quest_sidebar.scroll_display = 0.0;
+                st.quest_sidebar.expanded_quest_id = None;
+                Flow::Cancel
+            }
+            "key.keyboard.up"
+                if st.active_modal == ModalKind::Quests
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
+                st.modal_scroll = (st.modal_scroll - 26.0).clamp(0.0, st.modal_max_scroll);
+                Flow::Cancel
+            }
+            "key.keyboard.down"
+                if st.active_modal == ModalKind::Quests
+                    && !matches!(
+                        horizon_os::active_input_mode(),
+                        horizon_os::INPUT_MODE_GAMEPAD | horizon_os::INPUT_MODE_TV_REMOTE
+                    ) =>
+            {
+                st.modal_scroll = (st.modal_scroll + 26.0).clamp(0.0, st.modal_max_scroll);
+                Flow::Cancel
+            }
+            "key.keyboard.page.up" if st.active_modal == ModalKind::Quests => {
+                st.modal_scroll = (st.modal_scroll - 110.0).clamp(0.0, st.modal_max_scroll);
+                Flow::Cancel
+            }
+            "key.keyboard.page.down" if st.active_modal == ModalKind::Quests => {
+                st.modal_scroll = (st.modal_scroll + 110.0).clamp(0.0, st.modal_max_scroll);
+                Flow::Cancel
+            }
+            "key.keyboard.home" if st.active_modal == ModalKind::Quests => {
                 st.modal_scroll = 0.0;
                 Flow::Cancel
             }
-            "key.keyboard.right" if st.active_modal == ModalKind::Quests => {
-                st.quest_tier_tab = (st.quest_tier_tab + 1).min(15);
-                st.modal_scroll = 0.0;
+            "key.keyboard.end" if st.active_modal == ModalKind::Quests => {
+                st.modal_scroll = st.modal_max_scroll;
                 Flow::Cancel
             }
             "key.keyboard.up" | "key.keyboard.down" | "key.keyboard.left" | "key.keyboard.right"
@@ -2970,6 +3185,32 @@ fn apply_button_action(st: &mut ClientUiState, action: ButtonAction) {
         ButtonAction::SelectQuestTier(t) => {
             st.quest_tier_tab = t.clamp(1, 15);
             st.modal_scroll = 0.0;
+            st.quest_sidebar.scroll_display = 0.0;
+            st.quest_sidebar.expanded_quest_id = None;
+            st.focused_button_idx = None;
+        }
+        ButtonAction::ToggleQuestSidebarPin => {
+            if horizon_os::active_input_mode() != horizon_os::INPUT_MODE_TOUCH {
+                st.quest_sidebar.pinned = !st.quest_sidebar.pinned;
+            }
+            st.focused_button_idx = None;
+        }
+        ButtonAction::QuestSidebarClose => {
+            st.quest_sidebar.pinned = false;
+            st.focused_button_idx = None;
+            st.close_mod_screen = true;
+        }
+        ButtonAction::ToggleQuestExpanded(id) => {
+            if st.quest_sidebar.expanded_quest_id.as_deref() == Some(id.as_str()) {
+                st.quest_sidebar.expanded_quest_id = None;
+            } else {
+                st.quest_sidebar.expanded_quest_id = Some(id);
+            }
+            st.focused_button_idx = None;
+        }
+        ButtonAction::ToggleQuestCompletedSection => {
+            st.quest_sidebar.completed_expanded = !st.quest_sidebar.completed_expanded;
+            st.focused_button_idx = None;
         }
         ButtonAction::SelectAchievementTab(tab) => {
             st.achievement_category_tab = tab.min(5);
@@ -3012,6 +3253,14 @@ fn apply_button_action(st: &mut ClientUiState, action: ButtonAction) {
             st.modal_scroll = scroll;
             st.pending_actions.extend(extra);
             horizon_os::set_mod_text_input_active(st.admin.is_typing());
+        }
+        ButtonAction::IslandPanel(isl_act) => {
+            let mut scroll = st.modal_scroll;
+            let mut extra = Vec::new();
+            st.islands_ui.handle_action(isl_act, &mut scroll, &mut extra);
+            st.modal_scroll = scroll;
+            st.pending_actions.extend(extra);
+            horizon_os::set_mod_text_input_active(st.islands_ui.is_typing());
         }
         ButtonAction::SelectProfileTab(tab) => {
             if tab == 0 || st.hud.staff.is_some() {
@@ -3066,6 +3315,7 @@ fn apply_button_action(st: &mut ClientUiState, action: ButtonAction) {
                 st.active_modal = ModalKind::AdminPanel;
                 st.admin_tab = 5; // Îles
                 st.admin.selected_island_id = Some(island_id.clone());
+                st.admin.island_detail_open = true;
                 st.modal_scroll = 0.0;
                 st.profile_confirm_sanction = None;
                 st.pending_actions.push(UiAction::Admin(

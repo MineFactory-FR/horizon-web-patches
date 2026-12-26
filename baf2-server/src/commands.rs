@@ -47,6 +47,8 @@ impl Baf2Engine {
             Command::new("is members"),
             Command::new("is name <arg:text>"),
             Command::new("is privacy public"),
+            Command::new("is privacy request"),
+            Command::new("is privacy open"),
             Command::new("is privacy private"),
             Command::new("is kick <arg:player_name>"),
             Command::new("is <sub:word>"),
@@ -57,6 +59,8 @@ impl Baf2Engine {
             Command::new("island members"),
             Command::new("island name <arg:text>"),
             Command::new("island privacy public"),
+            Command::new("island privacy request"),
+            Command::new("island privacy open"),
             Command::new("island privacy private"),
             Command::new("island kick <arg:player_name>"),
             Command::new("island <sub:word>"),
@@ -106,6 +110,8 @@ impl Baf2Engine {
             Command::new("joueur <player:player_name>"),
             Command::new("me <action:text>"),
             Command::new("privacy public"),
+            Command::new("privacy request"),
+            Command::new("privacy open"),
             Command::new("privacy private"),
             Command::new("privacy <mode:word>"),
             Command::new("leaderboard"),
@@ -138,6 +144,19 @@ impl Baf2Engine {
             Command::new("help"),
             Command::new("help <page:integer>"),
             Command::new("discord"),
+            Command::new("support"),
+            Command::new("soutenir"),
+            Command::new("donate"),
+            Command::new("badge"),
+            Command::new("badge on"),
+            Command::new("badge off"),
+            Command::new("badge <mode:word>"),
+            Command::new("fondateur"),
+            Command::new("fondateur on"),
+            Command::new("fondateur off"),
+            Command::new("founder"),
+            Command::new("founder on"),
+            Command::new("founder off"),
             Command::new("report <target:player_name> <reason:text>"),
             // --- Staff Commands (Role 2+ / Role 4 via Velocity RBAC SSOT, filtered in player_commands_sent) ---
             Command::new("staff"),
@@ -493,6 +512,74 @@ impl Baf2Engine {
                 );
                 Flow::Cancel
             }
+            "support" | "soutenir" | "donate" => {
+                let is_fr = self
+                    .runtime
+                    .lock()
+                    .ok()
+                    .and_then(|rt| rt.player_is_french.get(&uuid).copied())
+                    .unwrap_or(true);
+                let _ = player.tell(host, chat_text::support_card(is_fr));
+                Flow::Cancel
+            }
+            "badge" | "fondateur" | "founder" => {
+                let is_fr = self
+                    .runtime
+                    .lock()
+                    .ok()
+                    .and_then(|rt| rt.player_is_french.get(&uuid).copied())
+                    .unwrap_or(true);
+                if !self.staff.is_founder_entitled(uuid) {
+                    let _ = player.tell(
+                        host,
+                        Text::literal(if is_fr {
+                            "[Fondateur] Ce badge cosmétique est réservé aux soutiens Minefactory (/support)."
+                        } else {
+                            "[Founder] This cosmetic badge is reserved for Minefactory supporters (/support)."
+                        }),
+                    );
+                    return Flow::Cancel;
+                }
+                let raw_arg = event
+                    .command
+                    .literals
+                    .get(1)
+                    .cloned()
+                    .or_else(|| match event.command.argument("mode") {
+                        Some(CommandArgumentValue::String(w)) => Some(w.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase();
+                let cur = self.staff.has_founder_badge_visible(uuid);
+                let next = match raw_arg.as_str() {
+                    "on" | "1" | "true" | "oui" | "show" => true,
+                    "off" | "0" | "false" | "non" | "hide" => false,
+                    _ => !cur,
+                };
+                self.staff.set_founder_badge_visible(uuid, next);
+                if let Some(uname) = player.name(&*host) {
+                    chat_text::set_founder_badge_for_name(&uname, next);
+                }
+                let _ = crate::gateway_bridge::shared_gateway_bridge()
+                    .enqueue_billing_badge_toggle(uuid, next);
+                let _ = player.tell(
+                    host,
+                    Text::literal(if next {
+                        if is_fr {
+                            "[Fondateur] Badge chat [Fondateur] activé."
+                        } else {
+                            "[Founder] Chat badge [Fondateur] enabled."
+                        }
+                    } else if is_fr {
+                        "[Fondateur] Badge chat [Fondateur] masqué (tapez /badge on pour le réafficher)."
+                    } else {
+                        "[Founder] Chat badge [Fondateur] hidden (type /badge on to show it again)."
+                    }),
+                );
+                Flow::Cancel
+            }
             "achievements" | "succes" => {
                 let mut rt = self.runtime.lock().unwrap();
                 let count = rt
@@ -603,21 +690,6 @@ impl Baf2Engine {
             }
             "msg" | "w" | "tell" => {
                 let role = self.staff.effective_role(uuid, host_perm);
-                if !role.is_staff() {
-                    let now = world_db::unix_now();
-                    let is_muted = self.staff.inner.lock().ok().is_some_and(|g| {
-                        g.muted_until
-                            .get(&uuid)
-                            .is_some_and(|opt| opt.is_none_or(|until| until > now))
-                    });
-                    if is_muted {
-                        let _ = player.tell(
-                            host,
-                            Text::literal("[Modération] Vous êtes actuellement muet (MP désactivés)."),
-                        );
-                        return Flow::Cancel;
-                    }
-                }
                 let target_name = match event.command.argument("player") {
                     Some(CommandArgumentValue::String(w)) => w.trim().to_owned(),
                     _ => String::new(),
@@ -628,6 +700,27 @@ impl Baf2Engine {
                 };
                 if target_name.is_empty() || body.is_empty() {
                     let _ = player.tell(host, Text::literal("Usage : /msg <joueur> <message>"));
+                    return Flow::Cancel;
+                }
+                let fname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
+                let clean_body = chat_text::strip_codes(&body);
+                if clean_body.trim().is_empty() {
+                    return Flow::Cancel;
+                }
+                let decision = self.staff.inner.lock().ok().map(|mut g| {
+                    let muted = g.muted_until.get(&uuid).copied();
+                    g.chat_mod.evaluate_message(
+                        uuid,
+                        &fname,
+                        role,
+                        muted,
+                        0,
+                        &clean_body,
+                        world_db::unix_now(),
+                    )
+                });
+                if let Some(crate::chat_mod::ChatDecision::Block { reason, .. }) = decision {
+                    let _ = player.tell(host, Text::literal(reason));
                     return Flow::Cancel;
                 }
                 let target_opt = host.players().server_players().into_iter().find(|&p| {
@@ -646,7 +739,6 @@ impl Baf2Engine {
                     return Flow::Cancel;
                 }
                 let tname = target_p.name(&*host).unwrap_or(target_name);
-                let fname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
                 let clipped: String = body.chars().take(220).collect();
                 let mut rt = self.runtime.lock().unwrap();
                 if rt.social.is_ignoring(target_p.uuid(), uuid) {
@@ -672,27 +764,33 @@ impl Baf2Engine {
             }
             "r" => {
                 let role = self.staff.effective_role(uuid, host_perm);
-                if !role.is_staff() {
-                    let now = world_db::unix_now();
-                    let is_muted = self.staff.inner.lock().ok().is_some_and(|g| {
-                        g.muted_until
-                            .get(&uuid)
-                            .is_some_and(|opt| opt.is_none_or(|until| until > now))
-                    });
-                    if is_muted {
-                        let _ = player.tell(
-                            host,
-                            Text::literal("[Modération] Vous êtes actuellement muet (MP désactivés)."),
-                        );
-                        return Flow::Cancel;
-                    }
-                }
                 let body = match event.command.argument("message") {
                     Some(CommandArgumentValue::String(s)) => s.trim().to_owned(),
                     _ => String::new(),
                 };
                 if body.is_empty() {
                     let _ = player.tell(host, Text::literal("Usage : /r <message>"));
+                    return Flow::Cancel;
+                }
+                let fname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
+                let clean_body = chat_text::strip_codes(&body);
+                if clean_body.trim().is_empty() {
+                    return Flow::Cancel;
+                }
+                let decision = self.staff.inner.lock().ok().map(|mut g| {
+                    let muted = g.muted_until.get(&uuid).copied();
+                    g.chat_mod.evaluate_message(
+                        uuid,
+                        &fname,
+                        role,
+                        muted,
+                        0,
+                        &clean_body,
+                        world_db::unix_now(),
+                    )
+                });
+                if let Some(crate::chat_mod::ChatDecision::Block { reason, .. }) = decision {
+                    let _ = player.tell(host, Text::literal(reason));
                     return Flow::Cancel;
                 }
                 let peer_opt = self.runtime.lock().unwrap().social.last_whisper_target(uuid);
@@ -705,7 +803,6 @@ impl Baf2Engine {
                     return Flow::Cancel;
                 };
                 let tname = target_p.name(&*host).unwrap_or_else(|| "Engineer".into());
-                let fname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
                 let clipped: String = body.chars().take(220).collect();
                 let mut rt = self.runtime.lock().unwrap();
                 if rt.social.is_ignoring(peer_uuid, uuid) {
@@ -866,107 +963,12 @@ impl Baf2Engine {
                 } else {
                     (sender_p, player)
                 };
-                let dest_dim = player_dim_id(&*host, anchor);
-                let dest_pos = EntityRef::from(anchor).position(&*host).unwrap_or(HOME_POS);
-                let dest_bpos = [dest_pos[0].floor() as i32, dest_pos[1].floor() as i32, dest_pos[2].floor() as i32];
-                let trav_dim = player_dim_id(&*host, traveler);
-                let trav_pos = EntityRef::from(traveler).position(&*host).unwrap_or(HOME_POS);
-                let trav_bpos = [trav_pos[0].floor() as i32, trav_pos[1].floor() as i32, trav_pos[2].floor() as i32];
-                if multiplayer::is_pvp_allowed_in(&dest_dim, dest_bpos, rt.wilds_seed())
-                    || multiplayer::is_pvp_allowed_in(&trav_dim, trav_bpos, rt.wilds_seed())
-                    || dest_dim == DIM_WILDS_TRANSIT
-                    || trav_dim == DIM_WILDS_TRANSIT
-                {
-                    let _ = player.tell(
-                        host,
-                        Text::literal("[TPA] Annulé : /tpa est interdit en zone PvP Wilds ou Transit."),
-                    );
-                    let _ = sender_p.tell(
-                        host,
-                        Text::literal("[TPA] Annulé : /tpa est interdit en zone PvP Wilds ou Transit."),
-                    );
+                if let Err(reason) = self.execute_safe_tpa_teleport(host, level, &mut rt, traveler, anchor) {
+                    let msg = format!("[TPA] Annulé : {reason}");
+                    let _ = player.tell(host, Text::literal(msg.clone()));
+                    let _ = sender_p.tell(host, Text::literal(msg));
                     return Flow::Cancel;
                 }
-                // P0-25: On `DIM_ISLANDS`, verify target slot is strictly active, respects `/privacy private`
-                // for non-members, and has safe solid footing (anti-void-trap)!
-                if dest_dim == DIM_ISLANDS {
-                    let dest_slot = SlotCoord::from_world_xz(dest_bpos[0], dest_bpos[2]);
-                    if !rt.slots.is_slot_strictly_active(dest_slot) {
-                        let _ = player.tell(
-                            host,
-                            Text::literal("[TPA] Annulé : la destination est hors d'une île active."),
-                        );
-                        return Flow::Cancel;
-                    }
-                    if let (Some(dest_isl_id), Some(db)) =
-                        (rt.slots.island_at_slot(dest_slot), shared_world_db())
-                    {
-                        let trav_uuid_str = format_uuid_dashed(traveler.uuid());
-                        let is_member = db
-                            .get_member_role(dest_isl_id, &trav_uuid_str)
-                            .ok()
-                            .flatten()
-                            .is_some();
-                        let allows_vis = db
-                            .find_island_by_id(dest_isl_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|isl| isl.allow_visitors);
-                        if !is_member && !allows_vis {
-                            let _ = player.tell(
-                                host,
-                                Text::literal("[TPA] Annulé : l'île de destination est en mode Privé."),
-                            );
-                            let _ = sender_p.tell(
-                                host,
-                                Text::literal("[TPA] Annulé : l'île de destination est en mode Privé."),
-                            );
-                            return Flow::Cancel;
-                        }
-                    }
-                    if dest_pos[1] < f64::from(horizon_baf2_proto::ISLAND_BUILD_MIN_Y) {
-                        let _ = player.tell(
-                            host,
-                            Text::literal("[TPA] Annulé : position de destination dangereuse (vide)."),
-                        );
-                        return Flow::Cancel;
-                    }
-                }
-                let has_safe_floor = host.level(&dest_dim).is_some_and(|dlvl| {
-                    (1..=3).any(|dy| {
-                        dlvl.block(&*host, [dest_bpos[0], dest_bpos[1] - dy, dest_bpos[2]])
-                            .is_some_and(|k| player_location::is_safe_floor_block(&k.id(&*host)))
-                    })
-                });
-                if !has_safe_floor {
-                    let _ = player.tell(
-                        host,
-                        Text::literal("[TPA] Annulé : le joueur cible n'est pas sur un sol sûr."),
-                    );
-                    let _ = sender_p.tell(
-                        host,
-                        Text::literal("[TPA] Annulé : le point de téléportation n'a pas de sol sûr."),
-                    );
-                    return Flow::Cancel;
-                }
-                if is_wilds_dimension(&dest_dim)
-                    && check_wilds_entry_cooldown(host, level, &mut rt, traveler)
-                {
-                    return Flow::Cancel;
-                }
-                self.record_back_location(&*host, &mut rt, traveler, false);
-                host.close_menu(traveler.uuid());
-                rt.open_modals.remove(&traveler.uuid());
-                rt.open_machine_pos.remove(&traveler.uuid());
-                rt.extraction_channels.remove(&traveler.uuid());
-                if let Some(w) = rt.wilds.as_mut() {
-                    w.remove_transit_player(traveler.uuid());
-                    w.grant_sky_drop_immunity(traveler.uuid(), tick);
-                }
-                let _ = EntityRef::from(traveler).teleport_to_level(host, &dest_dim, dest_pos, None);
-                let _ = traveler.set_velocity(host, [0.0, 0.0, 0.0]);
-                apply_dynamic_view_distance(host, &rt, traveler, &dest_dim);
-                play_oneshot(host, level, &mut rt, traveler, "baf2:teleport_whoosh", 0.75, 1.1);
                 grant_modded_achievement(host, level, &mut rt, player, "baf2:first_tpa");
                 grant_modded_achievement(host, level, &mut rt, sender_p, "baf2:first_tpa");
                 let _ = player.tell(host, Text::literal(format!("[TPA] Téléportation acceptée ({}).", req.sender_name)));
@@ -1096,52 +1098,15 @@ impl Baf2Engine {
                         }
                     }
                     "privacy" => {
-                        let allow = matches!(arg.to_ascii_lowercase().as_str(), "public" | "open" | "on");
-                        let uuid_str = format_uuid_dashed(uuid);
-                        if let Some(db) = shared_world_db()
-                            && let Ok(Some(isl)) = db.find_primary_island_for_player(&uuid_str)
-                        {
-                            match db.set_island_allow_visitors(&isl.island_id, &uuid_str, allow) {
-                                Ok(true) => {
-                                    if !allow {
-                                        let cancelled = self
-                                            .runtime
-                                            .lock()
-                                            .unwrap()
-                                            .social
-                                            .cancel_visits_for_island(&isl.island_id);
-                                        for req in cancelled {
-                                            if let Some(rp) = host.player(req.requester) {
-                                                let _ = rp.tell(
-                                                    host,
-                                                    Text::literal(format!(
-                                                        "[Visite] {} est passée en mode Privé : demande annulée.",
-                                                        req.island_name
-                                                    )),
-                                                );
-                                            }
-                                        }
-                                    }
-                                    let _ = player.tell(
-                                        host,
-                                        Text::literal(if allow {
-                                            "[Île] Demandes de visite activées (/visit accept requis)."
-                                        } else {
-                                            "[Île] Île passée en mode Privé (demandes de visite bloquées)."
-                                        }),
-                                    );
-                                }
-                                Ok(false) => {
-                                    let _ = player.tell(
-                                        host,
-                                        Text::literal("[Île] Seul le propriétaire peut modifier la confidentialité de l'île."),
-                                    );
-                                }
-                                Err(e) => {
-                                    let _ = player.tell(host, Text::literal(format!("[Île] {e}")));
-                                }
-                            }
-                        }
+                        let Some(mode) = horizon_baf2_proto::IslandAccessMode::parse_str(&arg) else {
+                            let _ = player.tell(
+                                host,
+                                Text::literal("[Île] Usage : /is privacy <private | request | open>"),
+                            );
+                            return Flow::Cancel;
+                        };
+                        let mut rt = self.runtime.lock().unwrap();
+                        self.social_set_island_access_mode(host, level, &mut rt, player, mode);
                     }
                     "kick" => {
                         self.kick_visitor_from_island(host, level, player, &arg);
@@ -1149,7 +1114,7 @@ impl Baf2Engine {
                     _ => {
                         let _ = player.tell(
                             host,
-                            Text::literal("[Île] Usage : /is [home | info | members | name <nom> | kick <joueur> | privacy <public|private>]"),
+                            Text::literal("[Île] Usage : /is [home | info | members | name <nom> | kick <joueur> | privacy <private|request|open>]"),
                         );
                     }
                 }
@@ -1245,88 +1210,42 @@ impl Baf2Engine {
                     Some(CommandArgumentValue::String(w)) => w.clone(),
                     _ => String::new(),
                 };
-                {
-                    let mut rt = self.runtime.lock().unwrap();
-                    if check_pvp_combat_locked(host, level, &mut rt, player) {
-                        return Flow::Cancel;
-                    }
-                    let tick = rt.tick;
-                    if let Some(retry_secs) = rt.social.coop_join_retry_after_secs(uuid, tick) {
-                        let _ = player.tell(
-                            host,
-                            Text::literal(format!(
-                                "[Co-op] Trop de tentatives invalides — réessayez dans {retry_secs}s."
-                            )),
-                        );
-                        return Flow::Cancel;
-                    }
+                let mut rt = self.runtime.lock().unwrap();
+                if let Err(msg) = self.check_profile_switch_allowed(host, level, &mut rt, player) {
+                    let _ = player.tell(host, Text::literal(format!("[Co-op] {msg}")));
+                    return Flow::Cancel;
+                }
+                let tick = rt.tick;
+                if let Some(retry_secs) = rt.social.coop_join_retry_after_secs(uuid, tick) {
+                    let _ = player.tell(
+                        host,
+                        Text::literal(format!(
+                            "[Co-op] Trop de tentatives invalides — réessayez dans {retry_secs}s."
+                        )),
+                    );
+                    return Flow::Cancel;
                 }
                 let uuid_str = format_uuid_dashed(uuid);
                 let pname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
                 if let Some(db) = shared_world_db() {
-                    match db.join_coop_by_code(&code, &uuid_str, &pname) {
+                    host.close_menu(uuid);
+                    if let Err(e) = self.checkpoint_player_profile_inventory(&*host, &rt, player) {
+                        let _ = player.tell(host, Text::literal(format!("[Co-op] Erreur sauvegarde inventaire : {e}")));
+                        return Flow::Cancel;
+                    }
+                    match db.join_coop_by_code_with_quota(&code, &uuid_str, &pname, self.staff.is_guest(uuid)) {
                         Ok(isl) => {
-                            let mut rt = self.runtime.lock().unwrap();
-                            let prev_isl = rt.player_home_island.get(&uuid).cloned();
-                            if prev_isl.as_deref() != Some(isl.island_id.as_str()) {
-                                let _ = Self::detach_member_from_slots(host, &mut rt, &uuid_str);
-                            }
-                            rt.player_home_island.insert(uuid, isl.island_id.clone());
-                            host.close_menu(uuid);
-                            rt.open_modals.remove(&uuid);
-                            rt.open_machine_pos.remove(&uuid);
-                            rt.extraction_channels.remove(&uuid);
-                            let tick_now = rt.tick;
-                            if let Some(w) = rt.wilds.as_mut() {
-                                w.remove_transit_player(uuid);
-                                w.grant_sky_drop_immunity(uuid, tick_now);
-                            }
-                            let (slot, ready) = match rt.slots.acquire_for_member(
-                                &isl.island_id,
-                                &uuid_str,
-                                Some(uuid),
-                            ) {
-                                slot_manager::AcquireOutcome::AlreadyLoaded { slot, ready } => {
-                                    (slot, ready)
-                                }
-                                slot_manager::AcquireOutcome::NeedsLoad { slot } => {
-                                    self.enqueue_island_load(
-                                        host,
-                                        &mut rt,
-                                        &isl.island_id,
-                                        slot,
-                                        db,
-                                        Some(&isl),
-                                    );
-                                    (slot, false)
-                                }
-                                slot_manager::AcquireOutcome::WaitForUnload { slot } => (slot, false),
-                            };
-                            let spawn = slot.spawn_pos();
-                            let target = if ready {
-                                spawn
-                            } else {
-                                [spawn[0], spawn[1] + 2.0, spawn[2]]
-                            };
-                            let _ = EntityRef::from(player).teleport_to_level(
-                                host,
-                                DIM_ISLANDS,
-                                target,
-                                Some([180.0, 10.0]),
-                            );
-                            let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
-                            apply_dynamic_view_distance(host, &rt, player, DIM_ISLANDS);
-                            if let Ok(mut map) = self.online_players.lock() {
-                                map.insert(uuid, (pname, isl.island_id.clone()));
-                            }
-                            self.refresh_online_counters();
                             grant_modded_achievement(host, level, &mut rt, player, "baf2:first_coop");
-                            set_toast(&mut rt, uuid, format!("Co-op rejoint : {}", isl.name));
-                            push_hud_sync(host, level, &mut rt, player);
+                            self.switch_player_active_island(
+                                host,
+                                level,
+                                &mut rt,
+                                player,
+                                &isl.island_id,
+                                true,
+                            );
                         }
                         Err(e) => {
-                            let mut rt = self.runtime.lock().unwrap();
-                            let tick = rt.tick;
                             rt.social.record_coop_join_failure(uuid, tick);
                             let _ = player.tell(host, Text::literal(format!("[Co-op] {e}")));
                         }
@@ -1344,44 +1263,37 @@ impl Baf2Engine {
                 Flow::Cancel
             }
             "coop_leave" => {
+                let mut rt = self.runtime.lock().unwrap();
+                if let Err(msg) = self.check_profile_switch_allowed(host, level, &mut rt, player) {
+                    let _ = player.tell(host, Text::literal(format!("[Co-op] {msg}")));
+                    return Flow::Cancel;
+                }
                 let uuid_str = format_uuid_dashed(uuid);
                 let pname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
                 if let Some(db) = shared_world_db()
                     && let Ok(Some(isl)) = db.find_primary_island_for_player(&uuid_str)
                 {
+                    host.close_menu(uuid);
+                    if let Err(e) = self.checkpoint_player_profile_inventory(&*host, &rt, player) {
+                        let _ = player.tell(host, Text::literal(format!("[Co-op] Erreur sauvegarde inventaire : {e}")));
+                        return Flow::Cancel;
+                    }
                     match db.leave_coop_island(&isl.island_id, &uuid_str) {
                         Ok(true) => {
                             let fallback_isl = db.ensure_player_island(&uuid_str, &pname).ok().map(|(r, _)| r);
-                            let mut rt = self.runtime.lock().unwrap();
-                            let old_slot = rt.slots.slot_for_island(&isl.island_id);
-                            let _ = Self::detach_member_from_slots(host, &mut rt, &uuid_str);
-                            host.close_menu(uuid);
-                            rt.open_modals.remove(&uuid);
-                            rt.open_machine_pos.remove(&uuid);
-                            if let Some(ref fb) = fallback_isl {
-                                rt.player_home_island.insert(uuid, fb.island_id.clone());
-                                if let Ok(mut map) = self.online_players.lock() {
-                                    map.insert(uuid, (pname, fb.island_id.clone()));
-                                }
-                            } else {
-                                rt.player_home_island.remove(&uuid);
-                            }
-                            let on_old_island = player_dim_id(&*host, player) == DIM_ISLANDS
-                                && old_slot.is_some_and(|s| {
-                                    EntityRef::from(player).position(&*host).is_some_and(|p| {
-                                        s.contains_xz([
-                                            p[0].floor() as i32,
-                                            p[1].floor() as i32,
-                                            p[2].floor() as i32,
-                                        ])
-                                    })
-                                });
                             let _ = player.tell(
                                 host,
                                 Text::literal(format!("[Co-op] Vous avez quitté {}.", isl.name)),
                             );
-                            if on_old_island {
-                                self.execute_teleport_home_now(host, level, &mut rt, player);
+                            if let Some(fb) = fallback_isl {
+                                self.switch_player_active_island(
+                                    host,
+                                    level,
+                                    &mut rt,
+                                    player,
+                                    &fb.island_id,
+                                    true,
+                                );
                             } else {
                                 push_hud_sync(host, level, &mut rt, player);
                             }
@@ -1389,7 +1301,7 @@ impl Baf2Engine {
                         Ok(false) => {
                             let _ = player.tell(
                                 host,
-                                Text::literal("[Co-op] Vous êtes propriétaire de votre île"),
+                                Text::literal("[Co-op] Vous êtes propriétaire de cette île — transférez-la ou utilisez (B) → Mes Îles."),
                             );
                         }
                         Err(e) => {
@@ -1584,7 +1496,7 @@ impl Baf2Engine {
                 Flow::Cancel
             }
             "privacy" => {
-                let mode = event
+                let mode_str = event
                     .command
                     .literals
                     .get(1)
@@ -1594,9 +1506,15 @@ impl Baf2Engine {
                         _ => None,
                     })
                     .unwrap_or_default();
-                let allow = matches!(mode.as_str(), "public" | "open" | "on");
+                let Some(mode) = horizon_baf2_proto::IslandAccessMode::parse_str(&mode_str) else {
+                    let _ = player.tell(
+                        host,
+                        Text::literal("[Île] Usage : /privacy <private | request | open>"),
+                    );
+                    return Flow::Cancel;
+                };
                 let mut rt = self.runtime.lock().unwrap();
-                self.social_set_island_privacy(host, level, &mut rt, player, allow);
+                self.social_set_island_access_mode(host, level, &mut rt, player, mode);
                 Flow::Cancel
             }
             "leaderboard" => {
@@ -1706,6 +1624,10 @@ impl Baf2Engine {
                 Flow::Cancel
             }
             "trade_accept" => {
+                if let Err(msg) = self.check_trade_participant_allowed(uuid) {
+                    let _ = player.tell(host, Text::literal(msg));
+                    return Flow::Cancel;
+                }
                 {
                     let mut rt = self.runtime.lock().unwrap();
                     if check_pvp_combat_locked(host, level, &mut rt, player) {
@@ -1725,6 +1647,13 @@ impl Baf2Engine {
                 let res = self.trades.lock().unwrap().accept_trade(uuid).cloned();
                 match res {
                     Ok(sess) => {
+                        if let Err(msg) = self.check_trade_participant_allowed(sess.player_a)
+                            .and_then(|()| self.check_trade_participant_allowed(sess.player_b))
+                        {
+                            let _ = self.trades.lock().unwrap().cancel_for_player(uuid);
+                            let _ = player.tell(host, Text::literal(msg));
+                            return Flow::Cancel;
+                        }
                         let msg = chat_text::trade_active_line(&sess.player_a_name, &sess.player_b_name);
                         if let Some(pa) = host.player(sess.player_a) {
                             let _ = pa.tell(host, msg.clone());
@@ -1740,6 +1669,10 @@ impl Baf2Engine {
                 Flow::Cancel
             }
             "trade_add" => {
+                if let Err(msg) = self.check_trade_participant_allowed(uuid) {
+                    let _ = player.tell(host, Text::literal(msg));
+                    return Flow::Cancel;
+                }
                 {
                     let mut rt = self.runtime.lock().unwrap();
                     if check_pvp_combat_locked(host, level, &mut rt, player) {
@@ -1805,6 +1738,10 @@ impl Baf2Engine {
                 Flow::Cancel
             }
             "trade_confirm" => {
+                if let Err(msg) = self.check_trade_participant_allowed(uuid) {
+                    let _ = player.tell(host, Text::literal(msg));
+                    return Flow::Cancel;
+                }
                 {
                     let mut rt = self.runtime.lock().unwrap();
                     if check_pvp_combat_locked(host, level, &mut rt, player) {
@@ -1834,6 +1771,14 @@ impl Baf2Engine {
                             );
                             return Flow::Cancel;
                         };
+                        if let Err(msg) = self
+                            .check_trade_participant_allowed(sess.player_a)
+                            .and_then(|()| self.check_trade_participant_allowed(sess.player_b))
+                        {
+                            let _ = pa.tell(host, Text::literal(msg));
+                            let _ = pb.tell(host, Text::literal(msg));
+                            return Flow::Cancel;
+                        }
                         {
                             let rt = self.runtime.lock().unwrap();
                             let a_dim = player_dim_id(&*host, pa);
@@ -2581,96 +2526,8 @@ impl Baf2Engine {
             return;
         };
         match db.find_island_by_owner_name(target_name.trim()) {
-            Ok(Some(isl)) if isl.allow_visitors => {
-                let Some(isl_slot) = rt.slots.slot_for_island(&isl.island_id) else {
-                    let msg = format!(
-                        "[Visite] {} est actuellement hors ligne — visite disponible dès que son propriétaire se connecte.",
-                        isl.name
-                    );
-                    let _ = player.tell(host, Text::literal(msg));
-                    set_toast(rt, uuid, "Île hors ligne.");
-                    return;
-                };
-                if !rt.slots.is_slot_strictly_active(isl_slot) {
-                    let _ = player.tell(
-                        host,
-                        Text::literal(format!(
-                            "[Visite] {} est en cours de chargement/fermeture — réessayez dans un instant.",
-                            isl.name
-                        )),
-                    );
-                    return;
-                }
-                let members = db.list_island_members(&isl.island_id).unwrap_or_default();
-                let online_players = host.players().server_players();
-                let host_p = online_players
-                    .iter()
-                    .copied()
-                    .find(|p| {
-                        let u_str = format_uuid_dashed(p.uuid());
-                        p.name(&*host)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(target_name.trim()))
-                            && members.iter().any(|m| m.player_uuid == u_str)
-                    })
-                    .or_else(|| {
-                        online_players
-                            .iter()
-                            .copied()
-                            .find(|p| format_uuid_dashed(p.uuid()) == isl.owner_uuid)
-                    })
-                    .or_else(|| {
-                        online_players.into_iter().find(|p| {
-                            let u_str = format_uuid_dashed(p.uuid());
-                            members.iter().any(|m| m.player_uuid == u_str)
-                        })
-                    });
-                let Some(host_p) = host_p else {
-                    let _ = player.tell(
-                        host,
-                        Text::literal(format!(
-                            "[Visite] Aucun membre de {} n'est en ligne pour accepter votre demande.",
-                            isl.name
-                        )),
-                    );
-                    set_toast(rt, uuid, "Aucun membre en ligne pour accepter.");
-                    return;
-                };
-                let fname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
-                let hname = host_p.name(&*host).unwrap_or_else(|| target_name.to_owned());
-                let tick = rt.tick;
-                match rt.social.create_visit_request(
-                    uuid,
-                    fname.clone(),
-                    host_p.uuid(),
-                    hname.clone(),
-                    isl.island_id.clone(),
-                    isl.name.clone(),
-                    tick,
-                ) {
-                    Ok(_) => {
-                        let _ = player.tell(host, chat_text::visit_sent_line(&hname, &isl.name));
-                        let _ = host_p.tell(host, chat_text::visit_received_line(&fname, &isl.name));
-                        let _ = host_p.play_sound(
-                            host,
-                            "minecraft:block.note_block.pling",
-                            SoundSource::Players,
-                            0.65,
-                            1.2,
-                        );
-                        set_toast(rt, uuid, format!("Demande de visite envoyée à {hname}."));
-                    }
-                    Err(e) => {
-                        let _ = player.tell(host, Text::literal(format!("[Visite] {e}")));
-                        set_toast(rt, uuid, e);
-                    }
-                }
-            }
-            Ok(Some(_)) => {
-                let _ = player.tell(
-                    host,
-                    Text::literal(format!("[Visite] L'île de {target_name} est privée.")),
-                );
-                set_toast(rt, uuid, "Cette île est en mode Privé.");
+            Ok(Some(isl)) => {
+                self.visit_island_by_id(host, level, rt, player, &isl.island_id);
             }
             _ => {
                 let _ = player.tell(
@@ -2682,6 +2539,110 @@ impl Baf2Engine {
         }
     }
 
+    pub(crate) fn check_trade_participant_allowed(&self, player_uuid: u128) -> Result<(), &'static str> {
+        if self.staff.is_quarantined_staff(player_uuid) {
+            return Err("[Trade] Désactivé en mode /staff ou Admin Lab.");
+        }
+        if self.staff.is_eco_frozen(player_uuid) {
+            return Err("[Trade] Les échanges économiques d'un participant sont suspendus.");
+        }
+        if !self.staff.inner.lock().unwrap().runtime_config.eco_trade_enabled {
+            return Err("[Trade] Les échanges sont temporairement suspendus par l'administration.");
+        }
+        Ok(())
+    }
+
+    /// Unified TPA teleport safety gate shared by `/tpaccept` AND the `(B)` Islands UI panel.
+    pub(crate) fn execute_safe_tpa_teleport(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        rt: &mut FactoryRuntime,
+        traveler: PlayerRef,
+        anchor: PlayerRef,
+    ) -> Result<(), &'static str> {
+        let tick = rt.tick;
+        if self.staff.is_quarantined_staff(traveler.uuid())
+            || self.staff.is_quarantined_staff(anchor.uuid())
+        {
+            return Err("un participant est en mode /staff ou Admin Lab.");
+        }
+        if check_pvp_combat_locked(host, level, rt, traveler) {
+            return Err("le joueur téléporté est en combat PvP.");
+        }
+        let dest_dim = player_dim_id(&*host, anchor);
+        let dest_pos = EntityRef::from(anchor).position(&*host).unwrap_or(HOME_POS);
+        let dest_bpos = [dest_pos[0].floor() as i32, dest_pos[1].floor() as i32, dest_pos[2].floor() as i32];
+        let trav_dim = player_dim_id(&*host, traveler);
+        let trav_pos = EntityRef::from(traveler).position(&*host).unwrap_or(HOME_POS);
+        let trav_bpos = [trav_pos[0].floor() as i32, trav_pos[1].floor() as i32, trav_pos[2].floor() as i32];
+        if dest_dim == horizon_baf2_proto::DIM_ADMIN_LAB
+            || trav_dim == horizon_baf2_proto::DIM_ADMIN_LAB
+            || dest_dim == DIM_WILDS_TRANSIT
+            || trav_dim == DIM_WILDS_TRANSIT
+            || multiplayer::is_pvp_allowed_in(&dest_dim, dest_bpos, rt.wilds_seed())
+            || multiplayer::is_pvp_allowed_in(&trav_dim, trav_bpos, rt.wilds_seed())
+        {
+            return Err("/tpa est interdit en Admin Lab, zone PvP Wilds ou Transit.");
+        }
+        if dest_dim == DIM_ISLANDS {
+            let dest_slot = SlotCoord::from_world_xz(dest_bpos[0], dest_bpos[2]);
+            if !rt.slots.is_slot_strictly_active(dest_slot) {
+                return Err("la destination est hors d'une île active.");
+            }
+            if let (Some(dest_isl_id), Some(db)) =
+                (rt.slots.island_at_slot(dest_slot), shared_world_db())
+            {
+                let trav_uuid_str = format_uuid_dashed(traveler.uuid());
+                let is_member = db
+                    .get_member_role(dest_isl_id, &trav_uuid_str)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let allows_vis = db
+                    .find_island_by_id(dest_isl_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|isl| isl.allow_visitors);
+                if !is_member && !allows_vis {
+                    return Err("l'île de destination est en mode Privé.");
+                }
+            }
+            if dest_pos[1] < f64::from(horizon_baf2_proto::ISLAND_BUILD_MIN_Y) {
+                return Err("position de destination dangereuse (vide).");
+            }
+        }
+        let has_safe_floor = host.level(&dest_dim).is_some_and(|dlvl| {
+            (1..=3).any(|dy| {
+                dlvl.block(&*host, [dest_bpos[0], dest_bpos[1] - dy, dest_bpos[2]])
+                    .is_some_and(|k| player_location::is_safe_floor_block(&k.id(&*host)))
+            })
+        });
+        if !has_safe_floor {
+            return Err("le point de téléportation n'a pas de sol sûr.");
+        }
+        if is_wilds_dimension(&dest_dim)
+            && check_wilds_entry_cooldown(host, level, rt, traveler)
+        {
+            return Err("cooldown d'entrée dans The Wilds actif.");
+        }
+        self.record_back_location(&*host, rt, traveler, false);
+        host.close_menu(traveler.uuid());
+        rt.open_modals.remove(&traveler.uuid());
+        rt.open_machine_pos.remove(&traveler.uuid());
+        rt.extraction_channels.remove(&traveler.uuid());
+        if let Some(w) = rt.wilds.as_mut() {
+            w.remove_transit_player(traveler.uuid());
+            w.grant_sky_drop_immunity(traveler.uuid(), tick);
+        }
+        let _ = EntityRef::from(traveler).teleport_to_level(host, &dest_dim, dest_pos, None);
+        let _ = traveler.set_velocity(host, [0.0, 0.0, 0.0]);
+        rt.player_dims.insert(traveler.uuid(), dest_dim.clone());
+        apply_dynamic_view_distance(host, rt, traveler, &dest_dim);
+        play_oneshot(host, level, rt, traveler, "baf2:teleport_whoosh", 0.75, 1.1);
+        Ok(())
+    }
+
     pub(crate) fn social_request_trade(
         &self,
         host: &mut dyn ServerHost,
@@ -2691,19 +2652,8 @@ impl Baf2Engine {
         target_name: &str,
     ) {
         let uuid = player.uuid();
-        if self.staff.is_quarantined_staff(uuid) {
-            let _ = player.tell(host, Text::literal("[Trade] Désactivé en mode /staff ou Admin Lab."));
-            return;
-        }
-        if self.staff.is_eco_frozen(uuid) {
-            let _ = player.tell(host, Text::literal("[Trade] Vos échanges économiques sont suspendus."));
-            return;
-        }
-        if !self.staff.inner.lock().unwrap().runtime_config.eco_trade_enabled {
-            let _ = player.tell(
-                host,
-                Text::literal("[Trade] Les échanges sont temporairement suspendus par l'administration."),
-            );
+        if let Err(msg) = self.check_trade_participant_allowed(uuid) {
+            let _ = player.tell(host, Text::literal(msg));
             return;
         }
         let from_name = player.name(&*host).unwrap_or_else(|| "Engineer".into());
@@ -2724,6 +2674,11 @@ impl Baf2Engine {
             set_toast(rt, uuid, format!("{target_name} est hors ligne."));
             return;
         };
+        if let Err(msg) = self.check_trade_participant_allowed(target_p.uuid()) {
+            let _ = player.tell(host, Text::literal(msg));
+            set_toast(rt, uuid, msg);
+            return;
+        }
         let t_name = target_p.name(&*host).unwrap_or_else(|| target_name.to_owned());
         if check_pvp_combat_locked(host, level, rt, player) {
             return;
@@ -2834,27 +2789,59 @@ impl Baf2Engine {
                 Ok(Some(kicked_uuid_str)) => {
                     if let Some(kicked_u128) = parse_uuid_dashed(&kicked_uuid_str) {
                         let kicked_player = host.player(kicked_u128);
-                        let kicked_pname = kicked_player
-                            .and_then(|p| p.name(&*host))
-                            .unwrap_or_else(|| target_name.to_owned());
-                        let fallback_isl = db
-                            .ensure_player_island(&kicked_uuid_str, &kicked_pname)
-                            .ok()
-                            .map(|(r, _)| r);
+                        let was_active_on_kicked = rt
+                            .player_home_island
+                            .get(&kicked_u128)
+                            .map(String::as_str)
+                            == Some(isl.island_id.as_str());
                         let old_slot = rt.slots.slot_for_island(&isl.island_id);
-                        let _ = Self::detach_member_from_slots(host, rt, &kicked_uuid_str);
-                        host.close_menu(kicked_u128);
-                        rt.open_modals.remove(&kicked_u128);
-                        rt.open_machine_pos.remove(&kicked_u128);
-                        if let Some(ref fb) = fallback_isl {
-                            rt.player_home_island.insert(kicked_u128, fb.island_id.clone());
-                            if let Ok(mut map) = self.online_players.lock()
-                                && let Some(entry) = map.get_mut(&kicked_u128)
-                            {
-                                entry.1 = fb.island_id.clone();
+                        if was_active_on_kicked {
+                            host.close_menu(kicked_u128);
+                            rt.open_modals.remove(&kicked_u128);
+                            rt.open_machine_pos.remove(&kicked_u128);
+                            if let Some(kp) = kicked_player {
+                                let _ = self.checkpoint_player_profile_inventory(&*host, rt, kp);
                             }
-                        } else {
-                            rt.player_home_island.remove(&kicked_u128);
+                            let kicked_pname = kicked_player
+                                .and_then(|p| p.name(&*host))
+                                .unwrap_or_else(|| target_name.to_owned());
+                            let fallback_isl = db
+                                .ensure_player_island(&kicked_uuid_str, &kicked_pname)
+                                .ok()
+                                .map(|(r, _)| r);
+                            let _ = Self::detach_member_from_slots(host, rt, &kicked_uuid_str);
+                            if let Some(ref fb) = fallback_isl {
+                                rt.player_home_island.insert(kicked_u128, fb.island_id.clone());
+                                if let Ok(mut map) = self.online_players.lock()
+                                    && let Some(entry) = map.get_mut(&kicked_u128)
+                                {
+                                    entry.1 = fb.island_id.clone();
+                                }
+                            } else {
+                                rt.player_home_island.remove(&kicked_u128);
+                            }
+                            if let Some(kp) = kicked_player
+                                && let Some(ref fb) = fallback_isl
+                                && !self.staff.is_quarantined_staff(kicked_u128)
+                                && player_dim_id(&*host, kp) != horizon_baf2_proto::DIM_ADMIN_LAB
+                            {
+                                match db.load_profile_inventory(&kicked_uuid_str, &fb.island_id) {
+                                    Ok(Some(saved)) => {
+                                        islands_hub::restore_player_profile_inventory(host, kp, &saved.slots);
+                                        if !saved.starter_kit_granted {
+                                            islands_hub::grant_profile_starter_kit(host, kp);
+                                        }
+                                    }
+                                    Ok(None) => {
+                                        islands_hub::restore_player_profile_inventory(host, kp, &[]);
+                                        islands_hub::grant_profile_starter_kit(host, kp);
+                                    }
+                                    Err(_) => {}
+                                }
+                                let live = islands_hub::capture_player_profile_inventory(&*host, kp);
+                                let _ = db.save_profile_inventory(&kicked_uuid_str, &fb.island_id, &live, true);
+                                let _ = db.set_meta(&format!("dat_island:{kicked_uuid_str}"), &fb.island_id);
+                            }
                         }
                         if let Some(kp) = kicked_player {
                             let on_old_island = player_dim_id(&*host, kp) == DIM_ISLANDS
@@ -2875,6 +2862,7 @@ impl Baf2Engine {
                                 )),
                             );
                             if on_old_island {
+                                host.close_menu(kicked_u128);
                                 self.execute_teleport_home_now(host, level, rt, kp);
                             } else {
                                 push_hud_sync(host, level, rt, kp);
@@ -2962,19 +2950,35 @@ impl Baf2Engine {
     pub(crate) fn social_set_island_privacy(
         &self,
         host: &mut dyn ServerHost,
-        _level: LevelRef,
+        level: LevelRef,
         rt: &mut FactoryRuntime,
         player: PlayerRef,
         allow: bool,
+    ) {
+        let mode = if allow {
+            horizon_baf2_proto::IslandAccessMode::Request
+        } else {
+            horizon_baf2_proto::IslandAccessMode::Private
+        };
+        self.social_set_island_access_mode(host, level, rt, player, mode);
+    }
+
+    pub(crate) fn social_set_island_access_mode(
+        &self,
+        host: &mut dyn ServerHost,
+        _level: LevelRef,
+        rt: &mut FactoryRuntime,
+        player: PlayerRef,
+        mode: horizon_baf2_proto::IslandAccessMode,
     ) {
         let uuid = player.uuid();
         let uuid_str = format_uuid_dashed(uuid);
         if let Some(db) = shared_world_db()
             && let Ok(Some(isl)) = db.find_primary_island_for_player(&uuid_str)
         {
-            match db.set_island_allow_visitors(&isl.island_id, &uuid_str, allow) {
+            match db.set_island_access_mode(&isl.island_id, &uuid_str, mode) {
                 Ok(true) => {
-                    if !allow {
+                    if mode == horizon_baf2_proto::IslandAccessMode::Private {
                         let cancelled = rt.social.cancel_visits_for_island(&isl.island_id);
                         for req in cancelled {
                             if let Some(rp) = host.player(req.requester) {
@@ -2988,17 +2992,19 @@ impl Baf2Engine {
                             }
                         }
                     }
-                    let msg = if allow {
-                        "[Île] Visites publiques activées (lecture seule anti-grief)"
-                    } else {
-                        "[Île] Île passée en mode Privé (visiteurs bloqués)"
+                    let msg = match mode {
+                        horizon_baf2_proto::IslandAccessMode::Private => {
+                            "[Île] Mode Privé activé (visiteurs bloqués)."
+                        }
+                        horizon_baf2_proto::IslandAccessMode::Request => {
+                            "[Île] Mode Sur demande activé (/visit accept requis, lecture seule)."
+                        }
+                        horizon_baf2_proto::IslandAccessMode::Open => {
+                            "[Île] Mode Portes ouvertes activé (visite libre lecture seule tant que l'île est active)."
+                        }
                     };
                     let _ = player.tell(host, Text::literal(msg));
-                    set_toast(
-                        rt,
-                        uuid,
-                        if allow { "Île ouverte aux demandes de visite." } else { "Île passée en mode Privé." },
-                    );
+                    set_toast(rt, uuid, format!("Accès île : {}", mode.label(true)));
                 }
                 Ok(false) => {
                     let _ = player.tell(

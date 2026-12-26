@@ -588,7 +588,8 @@ pub fn render_horizontal_machine(
             },
             BX_SURPLUS_GREEN,
         )
-    } else if snap.progress > 0 || snap.burn_ticks > 0 {
+    } else if snap.activity.map_or(snap.progress > 0 || snap.burn_ticks > 0,
+        |status| status == horizon_baf2_proto::MachineActivity::Running) {
         (crate::i18n::tr(fr, "En marche", "Running").to_owned(), BX_SURPLUS_GREEN)
     } else {
         (crate::i18n::tr(fr, "À l'arrêt — prêt", "Idle — ready").to_owned(), BX_TEXT_MUTED)

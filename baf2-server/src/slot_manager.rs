@@ -31,6 +31,9 @@ pub enum SlotLifecycle {
     Loading,
     /// Fully loaded and actively simulated.
     Active,
+    /// Loaded on-demand strictly for Admin offline inspection (`ADR-0021`):
+    /// simulation & 8h offline catchup are PAUSED; read-only unless Admin Edit Override is active.
+    StaffInspection,
     /// Last online member disconnected; waiting `ISLAND_UNLOAD_GRACE_TICKS` before snapshotting & wiping.
     GracePeriod {
         expires_at_tick: u64,
@@ -47,6 +50,11 @@ pub struct ActiveSlotEntry {
     pub lifecycle: SlotLifecycle,
     pub spawn_ready: bool,
     pub online_members: HashSet<String>,
+    /// Staff UUIDs currently inspecting this island (`StaffInspection` or inspecting an active slot).
+    pub inspection_staff: HashSet<u128>,
+    /// Set to `true` if an Admin modified blocks via `Edit Override` while in `StaffInspection`
+    /// (ensures changes persist on unload while untouched inspections wipe without touching SQLite).
+    pub dirty_via_override: bool,
     /// Players waiting to be teleported onto this slot as soon as spawn chunks are ready.
     pub pending_spawn_players: Vec<u128>,
 }
@@ -108,9 +116,33 @@ impl SlotManager {
         self.entries.get(island_id).is_some_and(|e| {
             matches!(
                 e.lifecycle,
-                SlotLifecycle::Active | SlotLifecycle::GracePeriod { .. }
+                SlotLifecycle::Active
+                    | SlotLifecycle::StaffInspection
+                    | SlotLifecycle::GracePeriod { .. }
             )
         })
+    }
+
+    /// Returns `true` when `island_id` currently occupies any slot in `minecraft:overworld`.
+    pub fn is_slot_loaded_any(&self, island_id: &str) -> bool {
+        self.entries.contains_key(island_id)
+    }
+
+    /// Returns `true` when `island_id` is loaded strictly in paused `StaffInspection` mode.
+    pub fn is_slot_inspecting(&self, island_id: &str) -> bool {
+        self.entries.get(island_id).is_some_and(|e| {
+            e.lifecycle == SlotLifecycle::StaffInspection
+                || (e.lifecycle == SlotLifecycle::Loading
+                    && e.online_members.is_empty()
+                    && !e.inspection_staff.is_empty())
+        })
+    }
+
+    /// Marks an inspected island dirty when an Admin intentionally mutates blocks via `Edit Override`.
+    pub fn mark_inspection_dirty(&mut self, island_id: &str) {
+        if let Some(entry) = self.entries.get_mut(island_id) {
+            entry.dirty_via_override = true;
+        }
     }
 
     /// Returns `true` ONLY when `slot` is fully loaded AND actively inhabited (`SlotLifecycle::Active`).
@@ -212,10 +244,16 @@ impl SlotManager {
         if let Some(entry) = self.entries.get_mut(island_id) {
             entry.online_members.insert(member_uuid.to_owned());
             match entry.lifecycle {
-                SlotLifecycle::GracePeriod { .. } => {
+                SlotLifecycle::GracePeriod { .. } | SlotLifecycle::StaffInspection => {
+                    let was_inspection = entry.lifecycle == SlotLifecycle::StaffInspection;
                     entry.lifecycle = SlotLifecycle::Active;
                     log::info!(
-                        "baf2 slot_manager: cancelled 30s grace unload for island {} on slot ({}, {})",
+                        "baf2 slot_manager: {} -> Active for island {} on slot ({}, {})",
+                        if was_inspection {
+                            "promoted StaffInspection"
+                        } else {
+                            "cancelled 30s grace unload"
+                        },
                         island_id,
                         entry.slot.x,
                         entry.slot.z
@@ -266,6 +304,8 @@ impl SlotManager {
                     lifecycle: SlotLifecycle::Loading,
                     spawn_ready: false,
                     online_members,
+                    inspection_staff: HashSet::new(),
+                    dirty_via_override: false,
                     pending_spawn_players,
                 },
             );
@@ -280,13 +320,156 @@ impl SlotManager {
         }
     }
 
+    /// Acquires `island_id` for an Admin teleport inspection (`ADR-0021`):
+    /// - If the island is already `Active` or `GracePeriod`, leaves its live lifecycle intact and
+    ///   registers `staff_uuid` as an inspector so it will not wipe under the Admin's feet.
+    /// - If offline, allocates a cluster slot in `Loading` (transitioning to paused `StaffInspection`
+    ///   once load completes — zero simulation, zero 8h offline catchup!).
+    pub fn acquire_for_staff_inspection(
+        &mut self,
+        island_id: &str,
+        staff_uuid: u128,
+    ) -> AcquireOutcome {
+        if let Some(entry) = self.entries.get_mut(island_id) {
+            entry.inspection_staff.insert(staff_uuid);
+            match entry.lifecycle {
+                SlotLifecycle::Active
+                | SlotLifecycle::StaffInspection
+                | SlotLifecycle::GracePeriod { .. } => AcquireOutcome::AlreadyLoaded {
+                    slot: entry.slot,
+                    ready: true,
+                },
+                SlotLifecycle::Loading => {
+                    if !entry.pending_spawn_players.contains(&staff_uuid) {
+                        entry.pending_spawn_players.push(staff_uuid);
+                    }
+                    AcquireOutcome::AlreadyLoaded {
+                        slot: entry.slot,
+                        ready: false,
+                    }
+                }
+                SlotLifecycle::Unloading => AcquireOutcome::WaitForUnload { slot: entry.slot },
+            }
+        } else {
+            let slot = self.allocate_best_cluster_slot();
+            let mut inspection_staff = HashSet::new();
+            inspection_staff.insert(staff_uuid);
+            self.coord_to_island.insert(slot, island_id.to_owned());
+            self.entries.insert(
+                island_id.to_owned(),
+                ActiveSlotEntry {
+                    island_id: island_id.to_owned(),
+                    slot,
+                    lifecycle: SlotLifecycle::Loading,
+                    spawn_ready: false,
+                    online_members: HashSet::new(),
+                    inspection_staff,
+                    dirty_via_override: false,
+                    pending_spawn_players: vec![staff_uuid],
+                },
+            );
+            log::info!(
+                "baf2 slot_manager: allocated StaffInspection slot ({}, {}) for offline island {} (active={})",
+                slot.x,
+                slot.z,
+                island_id,
+                self.entries.len()
+            );
+            AcquireOutcome::NeedsLoad { slot }
+        }
+    }
+
+    /// Reconciles active Staff inspectors standing on `DIM_ISLANDS` slots.
+    /// Returns `(island_id, slot, wipe_only)` for any `StaffInspection` (or inspection-only `Loading`)
+    /// island whose last Admin has left, transitioning it cleanly to `SlotLifecycle::Unloading`.
+    pub fn sync_staff_inspectors(
+        &mut self,
+        present_by_island: &HashMap<String, HashSet<u128>>,
+    ) -> Vec<(String, SlotCoord, bool)> {
+        let mut to_unload = Vec::new();
+        for entry in self.entries.values_mut() {
+            if entry.inspection_staff.is_empty() {
+                continue;
+            }
+            // While Loading and spawn isn't ready yet, keep waiting Admins attached!
+            if entry.lifecycle == SlotLifecycle::Loading && !entry.spawn_ready {
+                entry.inspection_staff.retain(|uid| {
+                    present_by_island
+                        .values()
+                        .any(|set| set.contains(uid))
+                        || entry.pending_spawn_players.contains(uid)
+                });
+            } else {
+                let present = present_by_island.get(&entry.island_id);
+                entry
+                    .inspection_staff
+                    .retain(|uid| present.is_some_and(|set| set.contains(uid)));
+            }
+            if entry.inspection_staff.is_empty() && entry.online_members.is_empty() {
+                match entry.lifecycle {
+                    SlotLifecycle::StaffInspection => {
+                        let wipe_only = !entry.dirty_via_override;
+                        entry.lifecycle = SlotLifecycle::Unloading;
+                        entry.spawn_ready = false;
+                        log::info!(
+                            "baf2 slot_manager: last Admin left StaffInspection island {} -> unloading (wipe_only={})",
+                            entry.island_id,
+                            wipe_only
+                        );
+                        to_unload.push((entry.island_id.clone(), entry.slot, wipe_only));
+                    }
+                    SlotLifecycle::Loading => {
+                        entry.lifecycle = SlotLifecycle::Unloading;
+                        entry.spawn_ready = false;
+                        to_unload.push((entry.island_id.clone(), entry.slot, true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        to_unload
+    }
+
+    /// Removes `staff_uuid` from any `inspection_staff` set (e.g. on logout or `/staff off`).
+    pub fn remove_staff_inspector(&mut self, staff_uuid: u128) -> Vec<(String, SlotCoord, bool)> {
+        let mut to_unload = Vec::new();
+        for entry in self.entries.values_mut() {
+            entry.pending_spawn_players.retain(|&u| u != staff_uuid);
+            if entry.inspection_staff.remove(&staff_uuid)
+                && entry.inspection_staff.is_empty()
+                && entry.online_members.is_empty()
+            {
+                match entry.lifecycle {
+                    SlotLifecycle::StaffInspection => {
+                        let wipe_only = !entry.dirty_via_override;
+                        entry.lifecycle = SlotLifecycle::Unloading;
+                        entry.spawn_ready = false;
+                        to_unload.push((entry.island_id.clone(), entry.slot, wipe_only));
+                    }
+                    SlotLifecycle::Loading => {
+                        entry.lifecycle = SlotLifecycle::Unloading;
+                        entry.spawn_ready = false;
+                        to_unload.push((entry.island_id.clone(), entry.slot, true));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        to_unload
+    }
+
     /// Marks an island's load job as complete (or spawn-ready) and drains queued players waiting to land.
+    /// Inspection-only loads (0 online members, >= 1 inspecting Staff) enter paused `StaffInspection`.
     pub fn mark_active(&mut self, island_id: &str) -> Vec<u128> {
         let Some(entry) = self.entries.get_mut(island_id) else {
             return Vec::new();
         };
         if entry.lifecycle == SlotLifecycle::Loading {
-            entry.lifecycle = SlotLifecycle::Active;
+            if entry.online_members.is_empty() && !entry.inspection_staff.is_empty() {
+                entry.lifecycle = SlotLifecycle::StaffInspection;
+            } else {
+                entry.lifecycle = SlotLifecycle::Active;
+            }
         }
         entry.spawn_ready = true;
         std::mem::take(&mut entry.pending_spawn_players)
@@ -375,6 +558,9 @@ impl SlotManager {
     }
 
     /// Returns islands currently in `GracePeriod` whose timer has expired and should now snapshot & wipe.
+    /// If an Admin is currently inspecting the island when the 30s grace timer expires, transitions it
+    /// to `StaffInspection` with `dirty_via_override = true` so the owner's edits are preserved until
+    /// the Admin finishes and leaves cleanly.
     pub fn take_expired_grace_islands(&mut self, current_tick: u64) -> Vec<(String, SlotCoord)> {
         let mut due = Vec::new();
         for entry in self.entries.values_mut() {
@@ -384,8 +570,13 @@ impl SlotManager {
                 && current_tick >= expires_at_tick
                 && entry.online_members.is_empty()
             {
-                entry.lifecycle = SlotLifecycle::Unloading;
-                due.push((entry.island_id.clone(), entry.slot));
+                if !entry.inspection_staff.is_empty() {
+                    entry.lifecycle = SlotLifecycle::StaffInspection;
+                    entry.dirty_via_override = true;
+                } else {
+                    entry.lifecycle = SlotLifecycle::Unloading;
+                    due.push((entry.island_id.clone(), entry.slot));
+                }
             }
         }
         due
@@ -393,6 +584,8 @@ impl SlotManager {
 
     /// Returns all currently active/grace/unloading slots `(island_id, SlotCoord)` for graceful
     /// shutdown flush so an island mid-unload is NEVER skipped on restart (`P0-01`).
+    /// Clean read-only `StaffInspection` slots are excluded so shutting down never alters untouched
+    /// offline islands; `dirty_via_override` inspections ARE included so Admin edits persist.
     pub fn active_islands_snapshot(&self) -> Vec<(String, SlotCoord)> {
         self.entries
             .values()
@@ -400,7 +593,7 @@ impl SlotManager {
                 matches!(
                     e.lifecycle,
                     SlotLifecycle::Active | SlotLifecycle::GracePeriod { .. } | SlotLifecycle::Unloading
-                )
+                ) || (e.lifecycle == SlotLifecycle::StaffInspection && e.dirty_via_override)
             })
             .map(|e| (e.island_id.clone(), e.slot))
             .collect()
@@ -445,6 +638,7 @@ impl SlotManager {
         entry.lifecycle = SlotLifecycle::Unloading;
         entry.spawn_ready = false;
         entry.online_members.clear();
+        entry.inspection_staff.clear();
         entry.pending_spawn_players.clear();
         Some((entry.slot, was_loading))
     }
@@ -603,5 +797,52 @@ mod tests {
         assert_eq!(freed, Some(slot));
         assert!(requeue.is_empty(), "force unload must not auto-requeue evacuated members");
         assert_eq!(mgr.active_count(), 0);
+    }
+
+    #[test]
+    fn staff_inspection_pauses_sim_promotes_on_member_and_wipes_clean_when_untouched() {
+        let mut mgr = SlotManager::default();
+        let AcquireOutcome::NeedsLoad { slot } = mgr.acquire_for_staff_inspection("isl_off", 99)
+        else {
+            panic!("expected NeedsLoad for offline island");
+        };
+        assert!(mgr.is_slot_inspecting("isl_off"));
+        assert!(!mgr.is_slot_strictly_active(slot));
+
+        // Load finishes -> transitions to paused StaffInspection (0 simulation, 0 shutdown save)
+        assert_eq!(mgr.mark_active("isl_off"), vec![99]);
+        assert!(mgr.is_slot_inspecting("isl_off"));
+        assert!(!mgr.is_slot_strictly_active(slot));
+        assert!(mgr.all_simulating_slots().is_empty());
+        assert!(mgr.active_islands_snapshot().is_empty());
+
+        // Leaving untouched triggers wipe_only = true!
+        let unloads = mgr.remove_staff_inspector(99);
+        assert_eq!(unloads, vec![("isl_off".to_owned(), slot, true)]);
+        mgr.finish_unload("isl_off");
+        assert_eq!(mgr.active_count(), 0);
+
+        // Re-inspect + mark dirty via Edit Override -> wipe_only = false (persists Admin edit)
+        let AcquireOutcome::NeedsLoad { slot: s2 } = mgr.acquire_for_staff_inspection("isl_off", 77)
+        else {
+            panic!("expected NeedsLoad");
+        };
+        mgr.mark_active("isl_off");
+        mgr.mark_inspection_dirty("isl_off");
+        assert_eq!(mgr.active_islands_snapshot().len(), 1);
+        let unloads2 = mgr.remove_staff_inspector(77);
+        assert_eq!(unloads2, vec![("isl_off".to_owned(), s2, false)]);
+        mgr.finish_unload("isl_off");
+
+        // Member connecting during StaffInspection promotes cleanly to Active without reloading!
+        let AcquireOutcome::NeedsLoad { slot: s3 } = mgr.acquire_for_staff_inspection("isl_off", 55)
+        else {
+            panic!("expected NeedsLoad");
+        };
+        mgr.mark_active("isl_off");
+        let promoted = mgr.acquire_for_member("isl_off", "owner_u", Some(10));
+        assert_eq!(promoted, AcquireOutcome::AlreadyLoaded { slot: s3, ready: true });
+        assert!(mgr.is_slot_strictly_active(s3));
+        assert!(!mgr.is_slot_inspecting("isl_off"));
     }
 }

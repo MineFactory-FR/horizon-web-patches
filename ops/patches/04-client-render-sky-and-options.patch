@@ -610,6 +610,492 @@ index 8c69576..b92ca6e 100644
 +    screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
 +    assert_eq!(screen.value(), "/help");
 +}
+diff --git a/crates/horizon-client-render/src/dynamic_light.rs b/crates/horizon-client-render/src/dynamic_light.rs
+index 840c029..3a60989 100644
+--- a/crates/horizon-client-render/src/dynamic_light.rs
++++ b/crates/horizon-client-render/src/dynamic_light.rs
+@@ -1,11 +1,14 @@
+-//! Horizon Extras' dynamic lights (docs/extras.md): a torch, lantern or other light source held by
+-//! a player or mob, dropped as an item, or an entity on fire lights the blocks and entities
+-//! around it. Not in vanilla; off by default.
++//! Dynamic lights (`horizon.dynamic_lights`): a torch, lantern or other light source held in
++//! either hand by a player or mob, dropped as an item, a naturally glowing mob, a glowing
++//! projectile, primed TNT, or an entity on fire lights the blocks and entities around it.
+ //!
+ //! Client-only and at render time: the light engine, chunk meshes and saves never see it. Each
+-//! frame the game picks the [`MAX`] sources nearest the camera; terrain.wgsl and entity.wgsl
+-//! raise a vertex's block light to `level - distance` (one level per block, as block light falls
+-//! off) when that is brighter. Off, the list is empty and the shaders skip the loop.
++//! frame the game picks up to [`MAX`] sources (or [`FAST_MAX`] in Fast mode) nearest the camera,
++//! keeping the local player's own held light guaranteed in slot 0; terrain.wgsl, visbuffer.wgsl
++//! and entity.wgsl raise a vertex's block light to `level - distance` (one level per block, as
++//! block light falls off) when that is brighter. In Fancy mode, special energy/soul/redstone
++//! sources also emit a subtle colored tint through `Globals.colored_lights`. Off, both lists are
++//! empty and the shaders skip the loops completely.
+ use crate::blocks::BlockFacts;
+ use glam::DVec3;
+ use horizon_world::registry::BlockRegistry;
+@@ -13,6 +16,8 @@ use std::collections::HashMap;
+ 
+ /// Lights the shaders read: `Globals.dynamic_lights` in gfx.rs, terrain.wgsl and entity.wgsl.
+ pub const MAX: usize = 16;
++/// GPU light budget in Fast mode (mobile/tablet/low-end GPUs), with slot 0 reserved for the local player.
++pub const FAST_MAX: usize = 4;
+ /// Camera-relative position and radius; RGB intensity in a second vec4. The shaders read it as a flat
+ /// `array<vec4<f32>, 32>` (nested arrays need ARB_arrays_of_arrays, absent from GL below 4.3).
+ pub type Colored = [[f32; 4]; 2];
+@@ -22,33 +27,229 @@ pub fn select_colored(
+     sources: impl Iterator<Item = ([f64; 3], u32, f32, f32)>,
+     camera: DVec3,
+ ) -> Vec<Colored> {
+-    let mut nearest: Vec<_> = sources.collect();
++    select_colored_with_priority(None, sources, camera, MAX)
++}
++
++/// Nearest validated visual colored lights with an optional priority source (e.g. the local
++/// player's held light) guaranteed not to be evicted by nearby world sources.
++pub fn select_colored_with_priority(
++    priority: Option<([f64; 3], u32, f32, f32)>,
++    sources: impl Iterator<Item = ([f64; 3], u32, f32, f32)>,
++    camera: DVec3,
++    max_sources: usize,
++) -> Vec<Colored> {
++    let cap = max_sources.min(MAX);
++    if cap == 0 || !camera.is_finite() {
++        return Vec::new();
++    }
++    let encode = |(at, rgb, radius, intensity): ([f64; 3], u32, f32, f32)| -> Option<Colored> {
++        let pos = DVec3::from(at);
++        if !pos.is_finite() || !radius.is_finite() || radius <= 0.0 || !intensity.is_finite() || intensity <= 0.0 {
++            return None;
++        }
++        let rel = (pos - camera).as_vec3();
++        Some([
++            [rel.x, rel.y, rel.z, radius],
++            [
++                ((rgb >> 16) & 255) as f32 / 255.0,
++                ((rgb >> 8) & 255) as f32 / 255.0,
++                (rgb & 255) as f32 / 255.0,
++                intensity.clamp(0.0, 1.0),
++            ],
++        ])
++    };
++    let mut out = Vec::with_capacity(cap);
++    if let Some(p) = priority.and_then(encode) {
++        out.push(p);
++    }
++    let remaining = cap.saturating_sub(out.len());
++    if remaining == 0 {
++        return out;
++    }
++    let mut nearest: Vec<_> = sources
++        .filter(|(at, _, radius, intensity)| {
++            let d = (DVec3::from(*at) - camera).length_squared();
++            d.is_finite() && radius.is_finite() && *radius > 0.0 && intensity.is_finite() && *intensity > 0.0
++        })
++        .collect();
+     nearest.sort_by(|a, b| {
+         (DVec3::from(a.0) - camera)
+             .length_squared()
+             .total_cmp(&(DVec3::from(b.0) - camera).length_squared())
+     });
+-    nearest
+-        .into_iter()
+-        .take(MAX)
+-        .map(|(at, rgb, radius, intensity)| {
+-            let at = (DVec3::from(at) - camera).as_vec3();
+-            [
+-                [at.x, at.y, at.z, radius],
+-                [
+-                    ((rgb >> 16) & 255) as f32 / 255.0,
+-                    ((rgb >> 8) & 255) as f32 / 255.0,
+-                    (rgb & 255) as f32 / 255.0,
+-                    intensity,
+-                ],
+-            ]
+-        })
+-        .collect()
++    out.extend(nearest.into_iter().take(remaining).filter_map(encode));
++    out
+ }
++
+ /// What an entity on fire gives off, as a lit campfire or fire block does.
+ pub const BURNING: u8 = 15;
+-/// Sources farther than this from the camera light nothing it can see well.
+-const REACH: f64 = 96.0;
++/// Sources farther than this from the camera light nothing it can see well (Fancy mode).
++pub const REACH: f64 = 96.0;
++/// Tighter culling reach in Fast mode to keep shader light loops cheap on mobile/low-end GPUs.
++pub const FAST_REACH: f64 = 32.0;
++
++/// Curated non-block vanilla items that glow when held or dropped (LambDynamicLights / OptiFine parity).
++const VANILLA_ITEM_LUMINANCE: &[(&str, u8)] = &[
++    ("minecraft:lava_bucket", 15),
++    ("minecraft:nether_star", 12),
++    ("minecraft:end_crystal", 12),
++    ("minecraft:blaze_rod", 10),
++    ("minecraft:fire_charge", 10),
++    ("minecraft:blaze_powder", 8),
++    ("minecraft:glowstone_dust", 8),
++    ("minecraft:glow_ink_sac", 8),
++    ("minecraft:glow_berries", 8),
++    ("minecraft:prismarine_crystals", 8),
++    ("minecraft:magma_cream", 8),
++    ("minecraft:spectral_arrow", 8),
++    ("minecraft:glow_item_frame", 8),
++];
++
++/// Curated Minefactory (`baf2:*`) luminous/energy/nuclear blocks and items when held or dropped.
++/// Ordinary industrial machines, benches, conveyors, silos, drills, pipes and chests are
++/// deliberately omitted so holding a workbench or belt never acts like a torch.
++const MINEFACTORY_ITEM_LUMINANCE: &[(&str, u8)] = &[
++    // Dedicated lighting & luminescent dust
++    ("baf2:glow_lamp", 15),
++    ("baf2:glow_dust", 10),
++    // Uranium & nuclear family
++    ("baf2:reactor_core", 14),
++    ("baf2:uranium_block", 13),
++    ("baf2:fuel_rod", 13),
++    ("baf2:uranium_fuel_rod", 13),
++    ("baf2:plutonium_pellet", 12),
++    ("baf2:uranium_pellet", 11),
++    ("baf2:uranium_glass", 10),
++    ("baf2:uranium_deposit", 9),
++    ("baf2:uranium_grit", 9),
++    ("baf2:raw_uranium", 8),
++    ("baf2:uranium_ore", 8),
++    // Voltite & electric family
++    ("baf2:voltite_block", 12),
++    ("baf2:voltite_cell", 11),
++    ("baf2:arc_caster", 11),
++    ("baf2:voltite_deposit", 9),
++    ("baf2:voltite_dust", 8),
++    ("baf2:raw_voltite", 8),
++    ("baf2:voltite_ore", 7),
++    // Comet, Nova & Quantum family
++    ("baf2:isotope_comet_heart", 15),
++    ("baf2:nova_trophy", 15),
++    ("baf2:comet_heart", 14),
++    ("baf2:homestead_core", 14),
++    ("baf2:nova_core", 14),
++    ("baf2:quantum_core", 14),
++    ("baf2:star_forge", 13),
++    ("baf2:comet_core", 13),
++    ("baf2:comet_beacon", 13),
++    ("baf2:nova_matter", 12),
++    ("baf2:isotope_comet_block", 11),
++    ("baf2:starbore_drill", 11),
++    ("baf2:nova_blade", 11),
++    ("baf2:comet_shard", 10),
++    ("baf2:isotope_shard", 10),
++    ("baf2:comet_ore", 9),
++];
++
++/// Whether `item` is an open flame that extinguishes when submerged in water.
++/// Waterproof lanterns, sea lanterns, glowstone, lava buckets (sealed), aquatic gems and
++/// Minefactory energy/nuclear sources keep shining underwater.
++pub fn is_water_sensitive(item: &str) -> bool {
++    matches!(
++        item,
++        "minecraft:torch"
++            | "minecraft:soul_torch"
++            | "minecraft:campfire"
++            | "minecraft:soul_campfire"
++            | "minecraft:blaze_rod"
++            | "minecraft:blaze_powder"
++            | "minecraft:fire_charge"
++    )
++}
++
++/// Optional subtle colored tint `(0xRRGGBB, intensity)` for special held/dropped light sources
++/// in Fancy mode. Returns `None` for classic warm sources (torches, lanterns, glowstone, lava,
++/// `baf2:glow_lamp`) so they render through the pure native warm Minecraft lightmap.
++pub fn item_tint(item: &str) -> Option<(u32, f32)> {
++    match item {
++        // Minefactory Uranium / Nuclear -> subtle emerald green
++        "baf2:reactor_core"
++        | "baf2:uranium_block"
++        | "baf2:fuel_rod"
++        | "baf2:uranium_fuel_rod"
++        | "baf2:uranium_pellet"
++        | "baf2:uranium_glass"
++        | "baf2:uranium_deposit"
++        | "baf2:uranium_grit"
++        | "baf2:raw_uranium"
++        | "baf2:uranium_ore"
++        | "baf2:isotope_shard" => Some((0x26E375, 0.24)),
++
++        // Minefactory Voltite / Electric -> crisp cyan
++        "baf2:voltite_block"
++        | "baf2:voltite_cell"
++        | "baf2:arc_caster"
++        | "baf2:voltite_deposit"
++        | "baf2:voltite_dust"
++        | "baf2:raw_voltite"
++        | "baf2:voltite_ore"
++        | "baf2:quantum_core" => Some((0x2AD8FF, 0.24)),
++
++        // Minefactory Comet / Nova & vanilla purple crystalline sources -> violet-nova
++        "baf2:isotope_comet_heart"
++        | "baf2:nova_trophy"
++        | "baf2:comet_heart"
++        | "baf2:homestead_core"
++        | "baf2:nova_core"
++        | "baf2:star_forge"
++        | "baf2:comet_core"
++        | "baf2:comet_beacon"
++        | "baf2:nova_matter"
++        | "baf2:isotope_comet_block"
++        | "baf2:starbore_drill"
++        | "baf2:nova_blade"
++        | "baf2:comet_shard"
++        | "baf2:comet_ore"
++        | "baf2:plutonium_pellet"
++        | "minecraft:crying_obsidian"
++        | "minecraft:amethyst_cluster"
++        | "minecraft:large_amethyst_bud"
++        | "minecraft:medium_amethyst_bud"
++        | "minecraft:small_amethyst_bud"
++        | "minecraft:enchanting_table"
++        | "minecraft:ender_chest" => Some((0xB266FF, 0.22)),
++
++        // Soul flames & aquatic bioluminescence -> icy cyan-blue
++        "minecraft:soul_torch"
++        | "minecraft:soul_lantern"
++        | "minecraft:soul_campfire"
++        | "minecraft:sea_lantern"
++        | "minecraft:conduit"
++        | "minecraft:prismarine_crystals"
++        | "minecraft:glow_ink_sac"
++        | "minecraft:glow_item_frame" => Some((0x38D5E8, 0.22)),
++
++        // Froglights with distinct non-warm hues
++        "minecraft:verdant_froglight" => Some((0x6EEB9B, 0.18)),
++        "minecraft:pearlescent_froglight" => Some((0xD5A6FF, 0.18)),
++
++        // Redstone torch -> subtle crimson glow
++        "minecraft:redstone_torch" => Some((0xFF3328, 0.22)),
++
++        _ => None,
++    }
++}
++
++/// Optional subtle colored tint `(0xRRGGBB, intensity)` for naturally luminous entities/projectiles
++/// that emit light without holding an item.
++pub fn entity_tint(entity_id: &str) -> Option<(u32, f32)> {
++    match entity_id {
++        "minecraft:glow_squid" => Some((0x38D5E8, 0.22)),
++        "minecraft:allay" => Some((0x52E2FF, 0.20)),
++        "minecraft:dragon_fireball" => Some((0xC855FF, 0.26)),
++        _ => None,
++    }
++}
+ 
+ /// How brightly each item glows when held or dropped.
+ #[derive(Debug, Default)]
+@@ -57,18 +258,43 @@ pub struct Luminance(HashMap<String, u8>);
+ impl Luminance {
+     /// A block item glows like its block's default state (`getLightEmission`): torches 14,
+     /// lanterns and glowstone 15, a lit redstone torch 7; a furnace's item, unlit, not at all.
++    ///
++    /// Minefactory (`baf2:*`) uses the curated [`MINEFACTORY_ITEM_LUMINANCE`] allowlist so
++    /// ordinary machines, benches and conveyors do not act like flashlights when held, while
++    /// glowing lamps and energy/nuclear components shine with tailored levels.
+     pub fn new(facts: &BlockFacts, registry: &BlockRegistry) -> Self {
+         let mut map = HashMap::new();
+         for (id, state) in facts.states.iter().enumerate() {
+             if state.emission == 0 || *state.item != *state.name {
+                 continue;
+             }
++            if state.name.starts_with("baf2:") {
++                continue;
++            }
+             if registry.default_state(&state.name).map(|d| d.0 as usize) == Some(id) {
+                 map.insert(state.item.to_string(), state.emission);
+             }
+         }
+-        // A bucket of lava glows as lava does.
+-        map.insert("minecraft:lava_bucket".into(), 15);
++        for &(item, level) in VANILLA_ITEM_LUMINANCE {
++            map.insert(item.to_owned(), level);
++        }
++        for &(item, level) in MINEFACTORY_ITEM_LUMINANCE {
++            map.insert(item.to_owned(), level);
++        }
++        Self(map)
++    }
++
++    /// Curated non-block vanilla and Minefactory item luminance without requiring block facts.
++    pub fn curated_defaults() -> Self {
++        let mut map = HashMap::with_capacity(
++            VANILLA_ITEM_LUMINANCE.len() + MINEFACTORY_ITEM_LUMINANCE.len(),
++        );
++        for &(item, level) in VANILLA_ITEM_LUMINANCE {
++            map.insert(item.to_owned(), level);
++        }
++        for &(item, level) in MINEFACTORY_ITEM_LUMINANCE {
++            map.insert(item.to_owned(), level);
++        }
+         Self(map)
+     }
+ 
+@@ -76,6 +302,15 @@ impl Luminance {
+         self.0.get(item).copied().unwrap_or(0)
+     }
+ 
++    /// Luminance of `item` taking water submersion into account.
++    pub fn of_in_water(&self, item: &str, underwater: bool) -> u8 {
++        if underwater && is_water_sensitive(item) {
++            0
++        } else {
++            self.of(item)
++        }
++    }
++
+     /// The HDR tier of an item that glows, as its block's (`mesher::hdr_tier`), 0 for the rest.
+     pub fn hdr_tier(&self, item: &str) -> u8 {
+         let name = item.strip_prefix("minecraft:").unwrap_or(item);
+@@ -107,8 +342,38 @@ pub fn select_iter(
+     sources: impl IntoIterator<Item = Source>,
+     camera: DVec3,
+     out: &mut Vec<[f32; 4]>,
++) {
++    select_iter_with_budget(None, sources, camera, MAX, REACH, out);
++}
++
++/// Streaming zero-allocation selection bounded to `max_sources` (capped at [`MAX`]) and `reach`,
++/// with an optional `priority` source (the local player's held light) guaranteed to keep slot 0
++/// whenever active and within reach.
++pub fn select_iter_with_budget(
++    priority: Option<Source>,
++    sources: impl IntoIterator<Item = Source>,
++    camera: DVec3,
++    max_sources: usize,
++    reach: f64,
++    out: &mut Vec<[f32; 4]>,
+ ) {
+     out.clear();
++    let cap = max_sources.min(MAX);
++    if cap == 0 || !camera.is_finite() || !(reach.is_finite() && reach >= 0.0) {
++        return;
++    }
++    let reach_sq = reach * reach;
++    if let Some(p) = priority {
++        let d = p.at.distance_squared(camera);
++        if p.level > 0 && (0.0..=reach_sq).contains(&d) {
++            let rel = (p.at - camera).as_vec3();
++            out.push([rel.x, rel.y, rel.z, f32::from(p.level.min(15))]);
++        }
++    }
++    let remaining = cap.saturating_sub(out.len());
++    if remaining == 0 {
++        return;
++    }
+     let mut near = [(
+         0.0_f64,
+         Source {
+@@ -120,18 +385,18 @@ pub fn select_iter(
+     for source in sources {
+         let distance = source.at.distance_squared(camera);
+         // The original <= test also rejects NaN and infinite distances.
+-        if source.level == 0 || !(0.0..=REACH * REACH).contains(&distance) {
++        if source.level == 0 || !(0.0..=reach_sq).contains(&distance) {
+             continue;
+         }
+         let at = near[..len].partition_point(|(d, _)| d.total_cmp(&distance).is_le());
+-        if at == MAX {
++        if at == remaining {
+             continue;
+         }
+-        // Insert after equal distances: the first MAX sources in input order win ties.
+-        let end = len.min(MAX - 1);
++        // Insert after equal distances: the first remaining sources in input order win ties.
++        let end = len.min(remaining - 1);
+         near.copy_within(at..end, at + 1);
+         near[at] = (distance, source);
+-        len = (len + 1).min(MAX);
++        len = (len + 1).min(remaining);
+     }
+     out.extend(near[..len].iter().map(|(_, s)| {
+         let p = (s.at - camera).as_vec3();
+@@ -170,6 +435,77 @@ mod tests {
+         assert_eq!(lum.hdr_tier("minecraft:apple"), 0);
+     }
+ 
++    #[test]
++    fn curated_vanilla_and_minefactory_items_and_water_rules() {
++        let lum = Luminance::from_pairs(
++            &VANILLA_ITEM_LUMINANCE
++                .iter()
++                .chain(MINEFACTORY_ITEM_LUMINANCE.iter())
++                .copied()
++                .chain([("minecraft:torch", 14), ("minecraft:lantern", 15)])
++                .collect::<Vec<_>>(),
++        );
++        // Curated non-block vanilla & Minefactory energy items glow
++        assert_eq!(lum.of("minecraft:blaze_rod"), 10);
++        assert_eq!(lum.of("minecraft:nether_star"), 12);
++        assert_eq!(lum.of("minecraft:glow_ink_sac"), 8);
++        assert_eq!(lum.of("baf2:glow_lamp"), 15);
++        assert_eq!(lum.of("baf2:uranium_fuel_rod"), 13);
++        assert_eq!(lum.of("baf2:comet_core"), 13);
++        assert_eq!(lum.of("baf2:voltite_cell"), 11);
++        // Ordinary Minefactory machines/benches are excluded from held lighting
++        assert_eq!(lum.of("baf2:machine_bench"), 0);
++        assert_eq!(lum.of("baf2:burner_drill"), 0);
++        assert_eq!(lum.of("baf2:fast_belt"), 0);
++        // Open flames extinguish underwater; lanterns, lava bucket & baf2 energy sources stay lit
++        assert_eq!(lum.of_in_water("minecraft:torch", false), 14);
++        assert_eq!(lum.of_in_water("minecraft:torch", true), 0);
++        assert_eq!(lum.of_in_water("minecraft:blaze_rod", true), 0);
++        assert_eq!(lum.of_in_water("minecraft:fire_charge", true), 0);
++        assert_eq!(lum.of_in_water("minecraft:lantern", true), 15);
++        assert_eq!(lum.of_in_water("minecraft:lava_bucket", true), 15);
++        assert_eq!(lum.of_in_water("minecraft:glow_ink_sac", true), 8);
++        assert_eq!(lum.of_in_water("baf2:uranium_fuel_rod", true), 13);
++        assert_eq!(lum.of_in_water("baf2:glow_lamp", true), 15);
++    }
++
++    #[test]
++    fn subtle_colored_tints_only_apply_to_special_sources() {
++        assert_eq!(item_tint("minecraft:torch"), None);
++        assert_eq!(item_tint("minecraft:lantern"), None);
++        assert_eq!(item_tint("minecraft:glowstone"), None);
++        assert_eq!(item_tint("baf2:glow_lamp"), None);
++        let (u_rgb, u_a) = item_tint("baf2:uranium_fuel_rod").unwrap();
++        assert_eq!(u_rgb, 0x26E375);
++        assert!((0.15..=0.30).contains(&u_a));
++        assert_eq!(item_tint("baf2:voltite_cell").map(|c| c.0), Some(0x2AD8FF));
++        assert_eq!(item_tint("baf2:comet_core").map(|c| c.0), Some(0xB266FF));
++        assert_eq!(item_tint("minecraft:soul_lantern").map(|c| c.0), Some(0x38D5E8));
++        assert_eq!(item_tint("minecraft:redstone_torch").map(|c| c.0), Some(0xFF3328));
++        assert_eq!(entity_tint("minecraft:glow_squid").map(|c| c.0), Some(0x38D5E8));
++        assert_eq!(entity_tint("minecraft:blaze"), None);
++    }
++
++    #[test]
++    fn priority_source_keeps_slot_zero_in_fast_budget_even_among_closer_sources() {
++        let camera = DVec3::new(0.0, 65.0, 0.0);
++        let player = Source {
++            at: DVec3::new(0.0, 64.2, 4.0), // 3rd-person camera behind player
++            level: 14,
++        };
++        let crowd = (0..20).map(|i| Source {
++            at: DVec3::new(0.1 * f64::from(i), 65.0, 0.1),
++            level: 15,
++        });
++        let mut out = Vec::new();
++        select_iter_with_budget(Some(player), crowd, camera, FAST_MAX, FAST_REACH, &mut out);
++        assert_eq!(out.len(), FAST_MAX);
++        assert_eq!(out[0], [0.0, -0.8, 4.0, 14.0]);
++        // Budget 0 clears immediately
++        select_iter_with_budget(Some(player), std::iter::empty(), camera, 0, REACH, &mut out);
++        assert!(out.is_empty());
++    }
++
+     #[test]
+     fn colored_sources_are_camera_relative_and_bounded() {
+         let lights = select_colored(
 diff --git a/crates/horizon-client-render/src/dynamic_resolution.rs b/crates/horizon-client-render/src/dynamic_resolution.rs
 index 49f6032..5a0a4f8 100644
 --- a/crates/horizon-client-render/src/dynamic_resolution.rs
@@ -2816,10 +3302,77 @@ index 153ca6a..825b4a6 100644
      /// Close this frame's staging buffers: they come back for reuse once the
      /// encoder's submission finishes on the GPU, and stale burst chunks are
 diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
-index c73e9bd..22d594a 100644
+index c73e9bd..844dbb6 100644
 --- a/crates/horizon-client-render/src/graphics.rs
 +++ b/crates/horizon-client-render/src/graphics.rs
-@@ -837,6 +837,10 @@ impl Graphics {
+@@ -178,6 +178,66 @@ impl EntityCullingMode {
+     }
+ }
+ 
++/// Dynamic lighting quality for held items (both hands), glowing entities and projectiles.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
++pub enum DynamicLightsMode {
++    Off,
++    Fast,
++    #[default]
++    Fancy,
++}
++impl DynamicLightsMode {
++    pub const ALL: [DynamicLightsMode; 3] = [
++        DynamicLightsMode::Off,
++        DynamicLightsMode::Fast,
++        DynamicLightsMode::Fancy,
++    ];
++    pub fn name(self) -> &'static str {
++        match self {
++            Self::Off => "off",
++            Self::Fast => "fast",
++            Self::Fancy => "fancy",
++        }
++    }
++    pub fn label_key(self) -> &'static str {
++        match self {
++            Self::Off => "Off",
++            Self::Fast => "horizon.graphics.dynamic_lights.fast",
++            Self::Fancy => "horizon.graphics.dynamic_lights.fancy",
++        }
++    }
++    pub fn label(self) -> &'static str {
++        match self {
++            Self::Off => "Off",
++            Self::Fast => "Fast",
++            Self::Fancy => "Fancy",
++        }
++    }
++    pub fn parse(s: &str) -> Self {
++        match s {
++            "off" | "false" => Self::Off,
++            "fast" => Self::Fast,
++            "fancy" | "true" | "full" => Self::Fancy,
++            _ => Self::default(),
++        }
++    }
++    /// GPU light budget `(max_sources, reach_blocks)` for this mode.
++    pub fn budget(self) -> (usize, f64) {
++        match self {
++            Self::Off => (0, 0.0),
++            Self::Fast => (
++                crate::dynamic_light::FAST_MAX,
++                crate::dynamic_light::FAST_REACH,
++            ),
++            Self::Fancy => (crate::dynamic_light::MAX, crate::dynamic_light::REACH),
++        }
++    }
++    /// Whether subtle colored tints (`Globals.colored_lights`) are enabled in this mode.
++    pub fn colored_tints(self) -> bool {
++        matches!(self, Self::Fancy)
++    }
++}
++
+ /// Particle visibility strategy, independent of Entity Culling.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+ pub enum ParticleCullingMode {
+@@ -837,6 +897,10 @@ impl Graphics {
  #[derive(Clone, Debug, PartialEq)]
  pub struct Graphics {
      pub preset: Preset,
@@ -2830,7 +3383,7 @@ index c73e9bd..22d594a 100644
      /// Distant surface terrain range, in chunks; 0 disables LODs.
      pub lod_distance: u32,
      /// How finely far terrain is drawn; Full unless the player picks Reduced.
-@@ -983,11 +987,17 @@ pub struct Graphics {
+@@ -983,11 +1047,20 @@ pub struct Graphics {
      /// not `shaderPack`, which versions before the clean-room rewrite saved and which stays
      /// ignored.
      pub shader_pack: String,
@@ -2839,6 +3392,9 @@ index c73e9bd..22d594a 100644
 +    pub keep_fullscreen_on_esc: bool,
 +    /// Web Multitasking: smoothly mute game audio whenever the browser tab is hidden or unfocused.
 +    pub mute_in_background: bool,
++    /// Client-side dynamic lighting from held items (main hand & off-hand), glowing entities and
++    /// projectiles (`dynamic_light`). Device-local in `horizon-graphics.txt`.
++    pub dynamic_lights: DynamicLightsMode,
  }
  impl Default for Graphics {
      fn default() -> Self {
@@ -2848,16 +3404,17 @@ index c73e9bd..22d594a 100644
              lod_distance: 0,
              far_detail: FarDetail::Full,
              cave_culling: true,
-@@ -1046,6 +1056,8 @@ impl Default for Graphics {
+@@ -1046,6 +1119,9 @@ impl Default for Graphics {
              watchdog_driver: None,
              translucent_batching: true,
              shader_pack: String::new(),
 +            keep_fullscreen_on_esc: true,
 +            mute_in_background: false,
++            dynamic_lights: DynamicLightsMode::Fancy,
          }
      }
  }
-@@ -1135,6 +1147,9 @@ impl Graphics {
+@@ -1135,6 +1211,9 @@ impl Graphics {
              let number = |d: u32| value.parse().unwrap_or(d);
              match key.trim() {
                  "preset" => g.preset = Preset::parse(value),
@@ -2867,16 +3424,17 @@ index c73e9bd..22d594a 100644
                  "lodDistance" => {
                      g.lod_distance = number(g.lod_distance).min(crate::lod::MAX_CHUNKS)
                  }
-@@ -1234,6 +1249,8 @@ impl Graphics {
+@@ -1234,6 +1313,9 @@ impl Graphics {
                  "watchdogApi" => g.watchdog_api = GraphicsApi::from_name(value),
                  "watchdogDriver" => g.watchdog_driver = Some(value.to_owned()),
                  "pickedShaderPack" => g.shader_pack = value.to_owned(),
 +                "keepFullscreenOnEsc" => g.keep_fullscreen_on_esc = flag(g.keep_fullscreen_on_esc),
 +                "muteInBackground" => g.mute_in_background = flag(g.mute_in_background),
++                "dynamicLights" => g.dynamic_lights = DynamicLightsMode::parse(value),
                  "overlay" => {
                      g.overlay = match value {
                          "fps" => Overlay::Fps,
-@@ -1341,6 +1358,15 @@ impl Graphics {
+@@ -1341,6 +1423,16 @@ impl Graphics {
              text += &format!("watchdogDriver:{driver}\n");
          }
          text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
@@ -2885,14 +3443,15 @@ index c73e9bd..22d594a 100644
 +            bool_text(self.dynamic_render_distance)
 +        );
 +        text += &format!(
-+            "keepFullscreenOnEsc:{}\nmuteInBackground:{}\n",
++            "keepFullscreenOnEsc:{}\nmuteInBackground:{}\ndynamicLights:{}\n",
 +            bool_text(self.keep_fullscreen_on_esc),
-+            bool_text(self.mute_in_background)
++            bool_text(self.mute_in_background),
++            self.dynamic_lights.name()
 +        );
          text
      }
      pub fn save(&self, dir: &Path) {
-@@ -1391,6 +1417,14 @@ impl Graphics {
+@@ -1391,6 +1483,14 @@ impl Graphics {
      /// pools take their size when they start.
      pub fn worker_threads(&self) -> usize {
          if self.workers > 0 {
@@ -2907,7 +3466,7 @@ index c73e9bd..22d594a 100644
              return self.workers as usize;
          }
          // Vanilla's count (Util.maxAllowedExecutorThreads: every core but
-@@ -1675,6 +1709,7 @@ mod tests {
+@@ -1675,6 +1775,7 @@ mod tests {
      fn round_trips() {
          let g = Graphics {
              preset: Preset::Balanced,
@@ -2915,16 +3474,17 @@ index c73e9bd..22d594a 100644
              lod_distance: 256,
              far_detail: FarDetail::Reduced,
              cave_culling: false,
-@@ -1734,6 +1769,8 @@ mod tests {
+@@ -1734,6 +1835,9 @@ mod tests {
              watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
              translucent_batching: false,
              shader_pack: "Golden Hour".into(),
 +            keep_fullscreen_on_esc: false,
 +            mute_in_background: true,
++            dynamic_lights: DynamicLightsMode::Fast,
          };
          assert_eq!(Graphics::parse(&g.serialize()), g);
          // 4x MSAA replaces FXAA, TAA and its upscaling, in a file that names them too.
-@@ -2090,4 +2127,23 @@ mod tests {
+@@ -2090,4 +2194,23 @@ mod tests {
          assert_eq!(g.battery_limit(260, true, false), 30);
          assert_eq!(g.battery_limit(10, true, false), 10);
      }
@@ -2949,10 +3509,42 @@ index c73e9bd..22d594a 100644
 +    }
  }
 diff --git a/crates/horizon-client-render/src/graphics_preset.rs b/crates/horizon-client-render/src/graphics_preset.rs
-index 21be685..7c31ff7 100644
+index 21be685..71ff47e 100644
 --- a/crates/horizon-client-render/src/graphics_preset.rs
 +++ b/crates/horizon-client-render/src/graphics_preset.rs
-@@ -73,7 +73,7 @@ fn table(preset: Preset) -> Option<Table> {
+@@ -5,7 +5,9 @@
+ //! choice: the display preferences (`graphics_ui`'s `touched`), Far Detail and Leaf
+ //! Culling, which follow the machine and the look the player picked, and Translucent
+ //! Batching, on unless the player turned it off.
+-use super::{EntityCullingMode, GpuCullingMode, ParticleCullingMode, Preset, Upscaling};
++use super::{
++    DynamicLightsMode, EntityCullingMode, GpuCullingMode, ParticleCullingMode, Preset, Upscaling,
++};
+ use crate::settings::Settings;
+ 
+ /// What differs between the presets. Every one of them also turns on entity and particle
+@@ -32,6 +34,7 @@ struct Table {
+     resolution_scale: u32,
+     fxaa: bool,
+     dither_cutout_mips: bool,
++    dynamic_lights: DynamicLightsMode,
+ }
+ 
+ fn table(preset: Preset) -> Option<Table> {
+@@ -52,6 +55,7 @@ fn table(preset: Preset) -> Option<Table> {
+             resolution_scale: 75,
+             fxaa: false,
+             dither_cutout_mips: false,
++            dynamic_lights: DynamicLightsMode::Off,
+         },
+         Preset::Performance => Table {
+             render_distance: 8,
+@@ -69,11 +73,12 @@ fn table(preset: Preset) -> Option<Table> {
+             resolution_scale: 100,
+             fxaa: false,
+             dither_cutout_mips: false,
++            dynamic_lights: DynamicLightsMode::Fast,
+         },
          Preset::Balanced => Table {
              render_distance: 12,
              simulation_distance: 8,
@@ -2961,7 +3553,12 @@ index 21be685..7c31ff7 100644
              particles: 1,
              entity_shadows: true,
              biome_blend: 1,
-@@ -90,7 +90,7 @@ fn table(preset: Preset) -> Option<Table> {
+@@ -86,11 +91,12 @@ fn table(preset: Preset) -> Option<Table> {
+             resolution_scale: 100,
+             fxaa: false,
+             dither_cutout_mips: false,
++            dynamic_lights: DynamicLightsMode::Fancy,
+         },
          Preset::Quality => Table {
              render_distance: 16,
              simulation_distance: 12,
@@ -2970,7 +3567,12 @@ index 21be685..7c31ff7 100644
              particles: 0,
              entity_shadows: true,
              biome_blend: 2,
-@@ -107,7 +107,7 @@ fn table(preset: Preset) -> Option<Table> {
+@@ -103,11 +109,12 @@ fn table(preset: Preset) -> Option<Table> {
+             resolution_scale: 100,
+             fxaa: true,
+             dither_cutout_mips: false,
++            dynamic_lights: DynamicLightsMode::Fancy,
+         },
          Preset::Ultra => Table {
              render_distance: 24,
              simulation_distance: 12,
@@ -2979,10 +3581,62 @@ index 21be685..7c31ff7 100644
              particles: 0,
              entity_shadows: true,
              biome_blend: 3,
+@@ -120,6 +127,7 @@ fn table(preset: Preset) -> Option<Table> {
+             resolution_scale: 100,
+             fxaa: true,
+             dither_cutout_mips: true,
++            dynamic_lights: DynamicLightsMode::Fancy,
+         },
+         Preset::Custom => return None,
+     })
+@@ -161,6 +169,7 @@ pub fn apply_preset(preset: Preset, s: &mut Settings) {
+     g.weather = true;
+     g.animated_textures = true;
+     g.dither_cutout_mips = t.dither_cutout_mips;
++    g.dynamic_lights = t.dynamic_lights;
+     g.resolution_scale = t.resolution_scale;
+     g.dynamic_resolution = false;
+     g.fxaa = t.fxaa;
+@@ -281,6 +290,7 @@ mod tier_tests {
+         assert_eq!(s.render_distance, 6);
+         assert_eq!(s.simulation_distance, 5);
+         assert_eq!(s.horizon.resolution_scale, 75);
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Off);
+     }
+ 
+     #[test]
+@@ -297,6 +307,7 @@ mod tier_tests {
+         apply_first_launch_tier(low, &mut s_low);
+         assert_eq!(s_low.render_distance, 8);
+         assert_eq!(s_low.simulation_distance, 6);
++        assert_eq!(s_low.horizon.dynamic_lights, DynamicLightsMode::Fast);
+ 
+         let dgpu = adapter(
+             "NVIDIA GeForce RTX 4070",
+@@ -309,5 +320,6 @@ mod tier_tests {
+         let mut s_high = Settings::default();
+         apply_first_launch_tier(high, &mut s_high);
+         assert_eq!(s_high.render_distance, 12);
++        assert_eq!(s_high.horizon.dynamic_lights, DynamicLightsMode::Fancy);
+     }
+ }
 diff --git a/crates/horizon-client-render/src/graphics_ui.rs b/crates/horizon-client-render/src/graphics_ui.rs
-index 8cfa9e0..b5b8396 100644
+index 8cfa9e0..c45a3b7 100644
 --- a/crates/horizon-client-render/src/graphics_ui.rs
 +++ b/crates/horizon-client-render/src/graphics_ui.rs
+@@ -7,9 +7,9 @@
+ use crate::{
+     gfx::EffectiveOutput,
+     graphics::{
+-        EntityCullingMode, FarDetail, FrameGeneration, GpuCullingMode, GraphicsApi, HdrLook,
+-        HdrMode, HdrSetup as Setup, LeafCullingMode, Overlay, Pacing, ParallelTickMode,
+-        ParticleCullingMode, PresentMode, Preset, RayTracingMode, Upscaling,
++        DynamicLightsMode, EntityCullingMode, FarDetail, FrameGeneration, GpuCullingMode,
++        GraphicsApi, HdrLook, HdrMode, HdrSetup as Setup, LeafCullingMode, Overlay, Pacing,
++        ParallelTickMode, ParticleCullingMode, PresentMode, Preset, RayTracingMode, Upscaling,
+     },
+     graphics_style::Cost,
+     lang,
 @@ -104,6 +104,7 @@ impl Page {
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  pub enum H {
@@ -2991,7 +3645,7 @@ index 8cfa9e0..b5b8396 100644
      LodDistance,
      FarDetail,
      CaveCulling,
-@@ -157,6 +158,10 @@ pub enum H {
+@@ -157,6 +158,12 @@ pub enum H {
      ShaderPacks,
      GraphicsApi,
      TranslucentBatching,
@@ -2999,10 +3653,12 @@ index 8cfa9e0..b5b8396 100644
 +    KeepFullscreenOnEsc,
 +    /// Web Multitasking: mute game audio while the browser tab is hidden or unfocused.
 +    MuteInBackground,
++    /// Client-side dynamic lights (Off / Fast / Fancy) for held items, entities and projectiles.
++    DynamicLights,
  }
  
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -219,9 +224,34 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+@@ -219,9 +226,34 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                          ),
                      ],
                  ),
@@ -3037,7 +3693,7 @@ index 8cfa9e0..b5b8396 100644
                          v(
                              Opt::RenderDistance,
                              High,
-@@ -250,6 +280,16 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+@@ -250,6 +282,16 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                      vec![
                          v(Opt::GuiScale, None, "Size of menus and the HUD."),
                          v(Opt::Fullscreen, None, "Fills the screen (borderless)."),
@@ -3054,7 +3710,20 @@ index 8cfa9e0..b5b8396 100644
                          v(
                              Opt::ExclusiveFullscreen,
                              None,
-@@ -397,21 +437,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+@@ -345,7 +387,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+                         ),
+                         v(Opt::Vignette, None, "Darkens the screen's edges."),
+                         v(Opt::ChunkFade, None, "Fades newly loaded chunks in."),
+-                        e(crate::extras::Item::DynamicLights, Low),
++                        h(
++                            H::DynamicLights,
++                            Low,
++                            "horizon.extras.dynamic_lights.tooltip",
++                        ),
+                         e(crate::extras::Item::Fullbright, None),
+                     ],
+                 ),
+@@ -397,21 +443,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                  (
                      "Image",
                      vec![
@@ -3076,7 +3745,19 @@ index 8cfa9e0..b5b8396 100644
                          h(
                              H::Antialiasing,
                              Medium,
-@@ -914,6 +939,9 @@ impl H {
+@@ -810,6 +841,11 @@ fn description(
+                 "Skips offscreen, subpixel and terrain-hidden particles with less render-thread work."
+             }
+         },
++        (Item::Horizon(H::DynamicLights), _) => match s.horizon.dynamic_lights {
++            DynamicLightsMode::Off => "horizon.graphics.dynamic_lights.note.off",
++            DynamicLightsMode::Fast => "horizon.graphics.dynamic_lights.note.fast",
++            DynamicLightsMode::Fancy => "horizon.graphics.dynamic_lights.note.fancy",
++        },
+         _ => text,
+     }
+ }
+@@ -914,6 +950,9 @@ impl H {
          let g = &s.horizon;
          match self {
              H::Preset => labelled("Horizon Preset", g.preset.label()),
@@ -3086,7 +3767,7 @@ index 8cfa9e0..b5b8396 100644
              H::LodDistance => match g.lod_distance {
                  0 => labelled("LOD Distance", "Off"),
                  n => labelled("LOD Distance", lang::tr("%s chunks", &[&n])),
-@@ -1041,6 +1069,10 @@ impl H {
+@@ -1041,6 +1080,17 @@ impl H {
                  "Translucent Batching",
                  on_off(g.translucent_batching && crate::graphics::translucent_batching_offered()),
              ),
@@ -3094,18 +3775,34 @@ index 8cfa9e0..b5b8396 100644
 +                labelled("Keep Fullscreen on Esc", on_off(g.keep_fullscreen_on_esc))
 +            }
 +            H::MuteInBackground => labelled("Mute in Background", on_off(g.mute_in_background)),
++            H::DynamicLights => Text::option_name_value(
++                Text::literal(lang::get_or("horizon.extras.dynamic_lights", "Dynamic lights")),
++                Text::literal(lang::get_or(
++                    g.dynamic_lights.label_key(),
++                    g.dynamic_lights.label(),
++                )),
++            ),
              H::Overlay => labelled(
                  "Performance Overlay",
                  match g.overlay {
-@@ -1093,6 +1125,7 @@ impl H {
+@@ -1091,8 +1141,16 @@ impl H {
+             select_preset(s, preset);
+             return;
          }
++        if self == H::DynamicLights {
++            s.horizon.dynamic_lights =
++                step(&DynamicLightsMode::ALL, s.horizon.dynamic_lights, back);
++            // Explicit mode selection supersedes any legacy `horizon-extras.txt` boolean flag.
++            s.extras.dynamic_lights = false;
++            return;
++        }
          let g = &mut s.horizon;
          match self {
 +            H::DynamicRenderDistance => g.dynamic_render_distance = !g.dynamic_render_distance,
              H::FarDetail => {
                  g.far_detail = step(&[FarDetail::Full, FarDetail::Reduced], g.far_detail, back)
              }
-@@ -1172,6 +1205,8 @@ impl H {
+@@ -1172,6 +1230,8 @@ impl H {
                  set_graphics_api(s, next);
              }
              H::TranslucentBatching => g.translucent_batching = !g.translucent_batching,
@@ -3114,7 +3811,7 @@ index 8cfa9e0..b5b8396 100644
              H::Pacing => {
                  g.pacing = match g.pacing {
                      Pacing::Efficient => Pacing::Precise,
-@@ -1231,6 +1266,7 @@ fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
+@@ -1231,6 +1291,7 @@ fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
  fn graphics_key_item(key: &str) -> Option<H> {
      Some(match key {
          "preset" => H::Preset,
@@ -3122,16 +3819,27 @@ index 8cfa9e0..b5b8396 100644
          "lodDistance" => H::LodDistance,
          "farDetail" => H::FarDetail,
          "caveCulling" => H::CaveCulling,
-@@ -1279,6 +1315,8 @@ fn graphics_key_item(key: &str) -> Option<H> {
+@@ -1279,6 +1340,9 @@ fn graphics_key_item(key: &str) -> Option<H> {
          "rayTracing" => H::RayTracing,
          "graphicsApi" => H::GraphicsApi,
          "batchTranslucent" => H::TranslucentBatching,
 +        "keepFullscreenOnEsc" => H::KeepFullscreenOnEsc,
 +        "muteInBackground" => H::MuteInBackground,
++        "dynamicLights" => H::DynamicLights,
          _ => return None,
      })
  }
-@@ -1467,6 +1505,7 @@ impl Item {
+@@ -1356,6 +1420,9 @@ pub fn set_key(s: &mut Settings, key: &str, value: &str) -> Result<(), String> {
+             if key != "workers" {
+                 s.horizon.workers = workers;
+             }
++            if key == "dynamicLights" {
++                s.extras.dynamic_lights = false;
++            }
+         }
+     }
+     if let Some(h) = graphics_key_item(key) {
+@@ -1467,6 +1534,7 @@ impl Item {
      pub fn switch(self, s: &Settings) -> Option<bool> {
          let g = &s.horizon;
          Some(match self {
@@ -3139,7 +3847,7 @@ index 8cfa9e0..b5b8396 100644
              Item::Horizon(H::CaveCulling) => g.cave_culling,
              Item::Horizon(H::OpaqueIce) => g.opaque_ice,
              Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
-@@ -1487,6 +1526,8 @@ impl Item {
+@@ -1487,6 +1555,8 @@ impl Item {
              Item::Horizon(H::TranslucentBatching) => {
                  g.translucent_batching && crate::graphics::translucent_batching_offered()
              }
@@ -3148,7 +3856,7 @@ index 8cfa9e0..b5b8396 100644
              Item::Vanilla(Opt::Vsync) => s.vsync,
              Item::Extra(e) => return e.switch(&s.extras),
              Item::Vanilla(Opt::Fullscreen) => s.fullscreen,
-@@ -1531,7 +1572,12 @@ impl Item {
+@@ -1531,7 +1601,12 @@ impl Item {
          }
          match self {
              // Options.applyGraphicsPreset, as Video Settings' slider does it.
@@ -3162,7 +3870,7 @@ index 8cfa9e0..b5b8396 100644
              Item::Horizon(h) => h.set_slider(s, v),
              Item::Extra(_) | Item::Benchmark(_) => return,
          }
-@@ -1556,6 +1602,7 @@ impl Item {
+@@ -1556,6 +1631,7 @@ impl Item {
              Item::Extra(_)
                  | Item::Horizon(
                      H::Preset
@@ -3170,7 +3878,7 @@ index 8cfa9e0..b5b8396 100644
                          | H::Overlay
                          | H::ScreenshotQuality
                          | H::Pacing
-@@ -1568,6 +1615,8 @@ impl Item {
+@@ -1568,6 +1644,8 @@ impl Item {
                          | H::RayTracing
                          | H::GraphicsApi
                          | H::TranslucentBatching
@@ -3179,7 +3887,7 @@ index 8cfa9e0..b5b8396 100644
                  )
                  | Item::Vanilla(
                      Opt::GuiScale
-@@ -1613,6 +1662,23 @@ impl Item {
+@@ -1613,6 +1691,23 @@ impl Item {
  
  /// Whether a setting is on the screen now: Upscaling only while TAA is, which does it.
  fn shown(item: Item, s: &Settings) -> bool {
@@ -3203,7 +3911,80 @@ index 8cfa9e0..b5b8396 100644
      match item {
          Item::Horizon(H::Upscaling) => s.horizon.taa,
          Item::Extra(crate::extras::Item::Fullbright) => !s.fullbright_held,
-@@ -3390,6 +3456,16 @@ mod tests {
+@@ -2232,11 +2327,59 @@ mod tests {
+         exclusive.cycle(&mut s, false, FB, &NONE);
+         assert_eq!(exclusive.switch(&s), Some(true));
+         assert!(s.file.bool("exclusiveFullscreen"));
+-        // The graphics extras switch their own setting.
+-        let lights = Item::Extra(crate::extras::Item::DynamicLights);
++        // Dynamic Lights cycles through Fancy -> Off -> Fast -> Fancy and clears any legacy extra flag.
++        let lights = Item::Horizon(H::DynamicLights);
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fancy);
++        assert_eq!(lights.switch(&s), None);
++        s.extras.dynamic_lights = true;
+         lights.cycle(&mut s, false, FB, &NONE);
+-        assert!(s.extras.dynamic_lights);
+-        assert_eq!(lights.switch(&s), Some(true));
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Off);
++        assert!(!s.extras.dynamic_lights);
++        lights.cycle(&mut s, false, FB, &NONE);
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fast);
++        lights.cycle(&mut s, false, FB, &NONE);
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fancy);
++        lights.cycle(&mut s, true, FB, &NONE);
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fast);
++    }
++
++    #[test]
++    fn dynamic_lights_three_modes_round_trip_follow_presets_and_set_key() {
++        let mut s = Settings::default();
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fancy);
++        for mode in DynamicLightsMode::ALL {
++            s.horizon.dynamic_lights = mode;
++            assert_eq!(
++                crate::graphics::Graphics::parse(&s.horizon.serialize()).dynamic_lights,
++                mode
++            );
++        }
++        // Legacy boolean values still parse cleanly
++        assert_eq!(
++            crate::graphics::Graphics::parse("dynamicLights:true\n").dynamic_lights,
++            DynamicLightsMode::Fancy
++        );
++        assert_eq!(
++            crate::graphics::Graphics::parse("dynamicLights:false\n").dynamic_lights,
++            DynamicLightsMode::Off
++        );
++        // Presets map to the expected device-tier dynamic light modes
++        crate::graphics::apply_preset(Preset::FullPerformance, &mut s);
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Off);
++        crate::graphics::apply_preset(Preset::Performance, &mut s);
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fast);
++        for preset in [Preset::Balanced, Preset::Quality, Preset::Ultra] {
++            crate::graphics::apply_preset(preset, &mut s);
++            assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fancy);
++        }
++        // set_key clears legacy extra flag and updates mode cleanly
++        s.extras.dynamic_lights = true;
++        set_key(&mut s, "dynamicLights", "off").unwrap();
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Off);
++        assert!(!s.extras.dynamic_lights);
++        set_key(&mut s, "dynamicLights", "fast").unwrap();
++        assert_eq!(s.horizon.dynamic_lights, DynamicLightsMode::Fast);
++        assert_eq!(s.horizon.preset, Preset::Custom);
+     }
+ 
+     #[test]
+@@ -2365,7 +2508,7 @@ mod tests {
+             groups.flat_map(|group| group.rows).any(|r| r.id == item)
+         };
+         let fullbright = Item::Extra(crate::extras::Item::Fullbright);
+-        let lights = Item::Extra(crate::extras::Item::DynamicLights);
++        let lights = Item::Horizon(H::DynamicLights);
+         assert!(listed(&s, fullbright));
+         let free = screen.stamp(&s);
+         s.fullbright_held = true;
+@@ -3390,6 +3533,16 @@ mod tests {
          assert!(s.horizon.fxaa && !s.horizon.taa && !s.horizon.msaa4x);
          assert_eq!(s.horizon.upscaling, Upscaling::Native);
  
@@ -3220,7 +4001,7 @@ index 8cfa9e0..b5b8396 100644
          // HDR and GraphicsApi clear their startup/watchdog holds, and GraphicsApi syncs options.txt.
          s.horizon.hdr_failed_start = Some("driver".into());
          s.horizon.safe_start = Some("driver".into());
-@@ -3423,6 +3499,27 @@ mod tests {
+@@ -3423,6 +3576,27 @@ mod tests {
          assert!(s.horizon.fog);
          assert_eq!(s.horizon.workers, 128);
      }

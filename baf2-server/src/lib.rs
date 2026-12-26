@@ -1,7 +1,7 @@
 //! Minefactory — Native Server Gameplay Engine (`baf2_engine`) for Horizon.
 //!
 //! Runs natively inside the dedicated Horizon server alongside `horizon-mods/baf2.hmod`.
-//! Zero vanilla Minecraft items or blocks are hijacked; all 86 Minefactory blocks and 89 items
+//! Zero vanilla Minecraft items or blocks are hijacked; all Minefactory blocks and items
 //! are real native `baf2:*` mod entries with:
 //! - 60 FPS smooth conveyor sliding via `minecraft:item_display` (`BeltNetwork`, `teleport_duration = 2`)
 //! - Real native right-click panels (`baf2:machine` 3-slot & `baf2:panel` 1-slot) on EVERY machine/bench/core/silo/reactor/drop_pad
@@ -16,6 +16,7 @@ mod chat_mod;
 mod chat_text;
 mod gateway_bridge;
 mod island_history;
+mod islands_hub;
 mod staff;
 mod belts;
 mod border_guard;
@@ -25,6 +26,7 @@ mod holograms;
 mod island_store;
 mod gear;
 mod machine_ops;
+mod machine_visuals;
 mod multiplayer;
 mod native_slots;
 mod player_location;
@@ -263,7 +265,6 @@ fn sync_payload_id() -> PayloadId {
 }
 
 const FLUID_TANK_CAP: u32 = 2_000;
-const WATER_PUMP_RATE: u32 = 6;
 const CRYO_MIXER_RATE: u32 = 12;
 const COLLIDER_NOVA_FOCUS: u32 = 480_000;
 const COLLIDER_FOCUS_BY_LASERS: [u32; 5] = [0, 1_000, 2_500, 5_000, 8_000];
@@ -601,6 +602,7 @@ struct FactoryRuntime {
     open_machine_pos: HashMap<u128, [i32; 3]>,
     modal_seq_counter: u32,
     hover_pos: HashMap<u128, Option<[i32; 3]>>,
+    hover_entity: HashMap<u128, Option<u32>>,
     toast: HashMap<u128, (String, u64)>,
     sky_charges: HashMap<u128, u32>,
     /// The tick each player's last [`QuestEvent::JetpackSecond`] was counted.
@@ -629,9 +631,9 @@ struct FactoryRuntime {
     falling_comets: Vec<FallingComet>,
     expansion_jobs: Vec<world_gen::IslandExpansionJob>,
     drop_pad_stand: HashMap<u128, DropPadStand>,
-    /// Deferred post-placement adjustments (executed at `ServerTickEnd` on the exact same tick,
-    /// AFTER Horizon finishes writing `EntityPlaceEvent.state` into the level!).
-    pending_placed_blocks: Vec<([i32; 3], String, bool)>,
+    /// Deferred post-placement adjustments `(dim_id, pos, block_id, flip_facing)` executed at
+    /// `ServerTickEnd` on the exact same tick, AFTER Horizon finishes writing `EntityPlaceEvent.state`!
+    pending_placed_blocks: Vec<(String, [i32; 3], String, bool)>,
     /// Tracks whether Minefactory base movement/gravity attributes have been applied for each online player.
     physics_applied: HashSet<u128>,
     /// The players who see in the dark thanks to their Nova set (`gear.rs`).
@@ -714,11 +716,95 @@ struct FactoryRuntime {
     wilds_boss_contributors: HashMap<u32, HashMap<u128, u64>>,
     /// Sliding 60-second harvest timestamps for `Arc Caster` on island deposits (`D-BETA-06`).
     arc_island_deposit_hits: HashMap<u128, VecDeque<u64>>,
+    /// Per-slot cached `(machines, belts)` counts refreshed in 1 single O(N) pass at 1 Hz (0 scan at 2 Hz HUD).
+    slot_machine_counts: HashMap<SlotCoord, (u32, u32)>,
+    /// Per-slot cached electrical grid capacity refreshed at 1 Hz alongside `slot_machine_counts`.
+    slot_power_caps: HashMap<SlotCoord, f64>,
+    /// Tick of last `refresh_slot_stats_cache()` pass.
+    slot_stats_tick: u64,
+    /// RAM cache for `island_id -> (display_name, cached_tick)` (eliminates 2 Hz sync SQLite in `build_hud_sync`).
+    island_name_cache: HashMap<String, (String, u64)>,
+    /// RAM cache for `player_uuid -> (unclaimed_recovery_batches, cached_tick)` (eliminates 2 Hz sync SQLite).
+    recovery_count_cache: HashMap<u128, (u32, u64)>,
+    /// Dirty-hashed cache of serialized 89-quest `HudSync` lists per `island_id`.
+    quest_hud_cache: HashMap<String, (u64, Vec<QuestProgress>, u32, u32, Option<String>)>,
+    /// Per-anchor `reactor::detect_multiblock` cache `(cached_tick, Option<DetectedReactor>)` (TTL 2s, invalidated on edits).
+    reactor_detect_cache: HashMap<[i32; 3], (u64, Option<reactor::DetectedReactor>)>,
     dirty_fluid_recompute: bool,
     dirty: bool,
 }
 
 impl FactoryRuntime {
+    /// Refreshes per-slot `(machines, belts)` and battery/vault power capacity in ONE single pass
+    /// over `self.machines` so 2 Hz HUD syncs and energy ticks never re-scan `rt.machines` globally.
+    pub(crate) fn refresh_slot_stats_cache(&mut self) {
+        self.slot_machine_counts.clear();
+        self.slot_power_caps.clear();
+        let mut vault_bonus: HashMap<SlotCoord, f64> = HashMap::new();
+        let mut cells_by_slot: HashMap<SlotCoord, HashSet<[i32; 3]>> = HashMap::new();
+        for (&pos, id) in &self.machines {
+            let slot = SlotCoord::from_world_xz(pos[0], pos[2]);
+            let entry = self.slot_machine_counts.entry(slot).or_insert((0, 0));
+            if recipes::is_belt_block(id) {
+                entry.1 += 1;
+            } else {
+                entry.0 += 1;
+            }
+            match id.as_str() {
+                "baf2:charge_vault" => {
+                    *vault_bonus.entry(slot).or_insert(0.0) += 8_000.0;
+                }
+                "baf2:battery_cell" => {
+                    cells_by_slot.entry(slot).or_default().insert(pos);
+                }
+                _ => {}
+            }
+        }
+        let all_slots: HashSet<SlotCoord> = self
+            .slot_machine_counts
+            .keys()
+            .copied()
+            .chain(vault_bonus.keys().copied())
+            .chain(cells_by_slot.keys().copied())
+            .collect();
+        for slot in all_slots {
+            let mut cap = 4_000.0 + vault_bonus.get(&slot).copied().unwrap_or(0.0);
+            if let Some(battery_cells) = cells_by_slot.get(&slot) {
+                let mut visited: HashSet<[i32; 3]> = HashSet::new();
+                for &seed in battery_cells {
+                    if !visited.insert(seed) {
+                        continue;
+                    }
+                    let mut q = VecDeque::new();
+                    q.push_back(seed);
+                    let mut min_p = seed;
+                    let mut max_p = seed;
+                    let mut count = 0u32;
+                    while let Some(cur) = q.pop_front() {
+                        count += 1;
+                        for i in 0..3 {
+                            min_p[i] = min_p[i].min(cur[i]);
+                            max_p[i] = max_p[i].max(cur[i]);
+                        }
+                        for d in [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]] {
+                            let n = [cur[0] + d[0], cur[1] + d[1], cur[2] + d[2]];
+                            if battery_cells.contains(&n) && visited.insert(n) {
+                                q.push_back(n);
+                            }
+                        }
+                    }
+                    let w = (max_p[0] - min_p[0] + 1) as u32;
+                    let h = (max_p[1] - min_p[1] + 1) as u32;
+                    let d = (max_p[2] - min_p[2] + 1) as u32;
+                    if w >= 2 && h >= 2 && d >= 2 && w <= 12 && h <= 12 && d <= 12 && count == w * h * d {
+                        cap += battery_multiblock_capacity(w, h, d) as f64;
+                    }
+                }
+            }
+            self.slot_power_caps.insert(slot, cap);
+        }
+        self.slot_stats_tick = self.tick;
+    }
     pub(crate) fn wilds_seed(&self) -> i64 {
         self.wilds.as_ref().map(|w| w.active_seed).unwrap_or(1)
     }
@@ -835,6 +921,7 @@ impl Default for FactoryRuntime {
             open_machine_pos: HashMap::new(),
             modal_seq_counter: 1,
             hover_pos: HashMap::new(),
+            hover_entity: HashMap::new(),
             toast: HashMap::new(),
             sky_charges: HashMap::new(),
             jetpack_counted: HashMap::new(),
@@ -895,6 +982,13 @@ impl Default for FactoryRuntime {
             player_barrier_last_hit_tick: HashMap::new(),
             wilds_boss_contributors: HashMap::new(),
             arc_island_deposit_hits: HashMap::new(),
+            slot_machine_counts: HashMap::new(),
+            slot_power_caps: HashMap::new(),
+            slot_stats_tick: 0,
+            island_name_cache: HashMap::new(),
+            recovery_count_cache: HashMap::new(),
+            quest_hud_cache: HashMap::new(),
+            reactor_detect_cache: HashMap::new(),
             dirty_fluid_recompute: false,
             dirty: false,
         }
@@ -1202,7 +1296,11 @@ fn inject_slot_logic_snapshot_without_clear(
     mut snap: IslandLogicSnapshot,
 ) -> Option<multiplayer::OfflineCatchupResult> {
     let now = world_db::unix_now();
-    let offline_secs = if snap.progress.last_saved_unix > 0 && now > snap.progress.last_saved_unix + 60 {
+    // Skip offline catchup entirely during paused StaffInspection of an offline island (`ADR-0021`)!
+    let offline_secs = if !rt.slots.is_slot_inspecting(island_id)
+        && snap.progress.last_saved_unix > 0
+        && now > snap.progress.last_saved_unix + 60
+    {
         (now - snap.progress.last_saved_unix) as u64
     } else {
         0
@@ -2018,6 +2116,7 @@ pub(crate) const STARTER_KIT: &[(&str, u32)] = &[
 
 fn is_tracked_machine(block_id: &str) -> bool {
     block_id.starts_with("baf2:")
+        && !block_id.starts_with("baf2:workshop_")
         && !matches!(
             block_id,
             "baf2:scaffolding"
@@ -2035,6 +2134,8 @@ fn is_tracked_machine(block_id: &str) -> bool {
 
 #[allow(dead_code)]
 fn scan_island_machines(host: &dyn Host, level: LevelRef, rt: &mut FactoryRuntime) {
+    rt.live.draw_per_s.clear();
+    rt.live.visuals.clear();
     rt.machines.clear();
     let active_slots = rt.slots.all_active_slots();
     for (_, slot) in active_slots {
@@ -2362,6 +2463,9 @@ fn sync_belt_and_neighbors(
 
 
 pub(crate) fn power_capacity_for_slot(rt: &FactoryRuntime, slot: SlotCoord) -> f64 {
+    if rt.slot_stats_tick > 0 && rt.tick.saturating_sub(rt.slot_stats_tick) <= 25 {
+        return rt.slot_power_caps.get(&slot).copied().unwrap_or(4_000.0);
+    }
     // Base Core = 4,000, Charge Vault = +8,000 each
     let mut cap = 4_000.0;
     let mut battery_cells: HashSet<[i32; 3]> = HashSet::new();
@@ -2445,6 +2549,9 @@ fn current_tier_spec(tier: u32) -> &'static recipes::CoreTierSpec {
 }
 
 fn count_machines_and_belts_for_slot(rt: &FactoryRuntime, slot: SlotCoord) -> (u32, u32) {
+    if rt.slot_stats_tick > 0 && rt.tick.saturating_sub(rt.slot_stats_tick) <= 25 {
+        return rt.slot_machine_counts.get(&slot).copied().unwrap_or((0, 0));
+    }
     let mut machines = 0u32;
     let mut belts = 0u32;
     for (&pos, id) in &rt.machines {
@@ -2905,6 +3012,8 @@ fn turn_block(
 ) -> bool {
     let state = if is_corner_belt_block(block_id) {
         format!("{block_id}[facing={facing},turn=straight]")
+    } else if let Some(activity) = level.block_property(&*host, pos, "activity") {
+        format!("{block_id}[facing={facing},activity={activity}]")
     } else {
         format!("{block_id}[facing={facing}]")
     };
@@ -2968,7 +3077,11 @@ fn emit_from_machine(
     }
     if dst_id == "baf2:star_forge" || dst_id == "baf2:forge_hopper" {
         let slot = SlotCoord::from_world_xz(out_pos[0], out_pos[2]);
-        return forge::deliver(host, level, rt, slot, item_id, 1, false) > 0;
+        let accepted = forge::deliver(host, level, rt, slot, item_id, 1, false) > 0;
+        if accepted && dst_id == "baf2:forge_hopper" {
+            rt.live.forge_deliveries.insert(out_pos);
+        }
+        return accepted;
     }
     // D-BETA-06: Particle Collider accepts `star_alloy` & `glow_dust` automatically via belts/loaders!
     if dst_id == "baf2:collider" {

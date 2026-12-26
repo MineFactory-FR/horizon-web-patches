@@ -4,7 +4,7 @@
 //! Everything here builds `Text`; who may write is `chat_mod`'s job, and it reads the message with
 //! its codes taken out ([`strip_codes`]), so a colour never hides a word or a link from it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, RwLock};
 
 use horizon_baf2_proto::chat::{
@@ -340,14 +340,101 @@ pub fn tab_list_name(name: &str) -> Option<Text> {
     look_of(name).name.map(|_| name_text(name))
 }
 
-/// Colours the display name the engine built for `username`, keeping its click and hover. A name
-/// that is more than the bare username (a team's prefix) is left alone.
+static FOUNDER_BADGE_NAMES: LazyLock<RwLock<HashSet<String>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
+
+/// Registers or clears the cosmetic `[Fondateur]` chat prefix for an online player (`ADR-0020`).
+pub fn set_founder_badge_for_name(username: &str, visible: bool) {
+    let key = username.to_ascii_lowercase();
+    if let Ok(mut set) = FOUNDER_BADGE_NAMES.write() {
+        if visible {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+}
+
+pub fn has_founder_badge_for_name(username: &str) -> bool {
+    FOUNDER_BADGE_NAMES
+        .read()
+        .map(|set| set.contains(&username.to_ascii_lowercase()))
+        .unwrap_or(false)
+}
+
+/// Colours the display name the engine built for `username`, keeping its click and hover, and
+/// prepends the optional cosmetic `[Fondateur]` tag when enabled by an entitled supporter.
 pub fn restyle_display_name(username: &str, display: &mut Text) {
-    if let Some(color) = look_of(username).name
-        && display.plain() == username
-    {
+    if display.plain() != username {
+        return;
+    }
+    if let Some(color) = look_of(username).name {
         *display = color.paint(username, display.style.clone());
     }
+    if has_founder_badge_for_name(username) {
+        let badge = clickable(
+            bold("[Fondateur] ", 0xF59E0B),
+            TextClick::RunCommand("/support".into()),
+            "Soutien Fondateur Minefactory · 100 % cosmétique (/support)",
+        );
+        let styled_name = display.clone();
+        *display = line([badge, styled_name]);
+    }
+}
+
+/// Bilingual native chat card linking to `minefactory.fr/support/` (`/support`, `/soutenir`, `/donate`).
+pub fn support_card(fr: bool) -> Text {
+    let url = if fr {
+        "https://minefactory.fr/fr/support/"
+    } else {
+        "https://minefactory.fr/support/"
+    };
+    let heading = line([
+        bold(if fr { "Soutenir Minefactory" } else { "Support Minefactory" }, 0xF59E0B),
+        colored(if fr { " · 100 % non pay-to-win" } else { " · 100% non pay-to-win" }, CHAT_TEXT_DIM),
+    ]);
+    let body = colored(
+        if fr {
+            "Aidez à financer les serveurs et débloquez le badge cosmétique [Fondateur] (activable via /badge)."
+        } else {
+            "Help fund the servers and unlock the cosmetic [Fondateur] badge (toggle anytime with /badge)."
+        },
+        CHAT_TEXT,
+    );
+    let link_line = line([
+        colored(if fr { "Ouvrir : " } else { "Open: " }, CHAT_TEXT_SOFT),
+        colored(url, CHAT_ACTION),
+    ]);
+    clickable(
+        card(ChatCardKind::Update, heading, [body, link_line]),
+        TextClick::OpenUrl(url.into()),
+        if fr {
+            "Cliquer pour ouvrir la page Soutenir Minefactory dans le navigateur"
+        } else {
+            "Click to open the Minefactory Support page in your browser"
+        },
+    )
+}
+
+/// Bilingual native celebration card sent live when a connected player unlocks `[Fondateur]`.
+pub fn founder_unlock_card(fr: bool) -> Text {
+    let heading = bold(
+        if fr {
+            "Merci · Statut [Fondateur] activé !"
+        } else {
+            "Thank You · [Fondateur] Badge Unlocked!"
+        },
+        0xF59E0B,
+    );
+    let body = colored(
+        if fr {
+            "Votre soutien contribue directement à Minefactory. Utilisez /badge pour afficher ou masquer votre badge chat."
+        } else {
+            "Your support directly powers Minefactory. Use /badge anytime to show or hide your chat badge."
+        },
+        CHAT_TEXT,
+    );
+    card(ChatCardKind::Update, heading, [body])
 }
 
 /// Interactive bold action button `[label]` in chat (e.g. `[✓ Accepter]`, `[✕ Refuser]`, `[📋 Copier]`).

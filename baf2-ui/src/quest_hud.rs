@@ -5,9 +5,13 @@
 //! was the main reason it read badly. The card says one thing to do, as a verb, an object and a
 //! place, in the game's language (French or English).
 
+use crate::world_overlay::{
+    HUD_KEYCAP_BG, HUD_KEYCAP_BORDER, HUD_MON_BG, HUD_MON_BORDER, HUD_MON_HAIR, HUD_MON_INSET,
+    era_monitor_accent,
+};
 use crate::{
-    BX_AMBER, BX_CYAN, BX_GOLD, BX_LIME, BX_TEXT_WHITE, draw_item_id, draw_scaled_text,
-    scaled_text_width,
+    BX_AMBER, BX_CYAN, BX_GOLD, BX_LIME, BX_TEXT_WHITE, draw_item_id, draw_rect_outline,
+    draw_scaled_text, scaled_text_width,
 };
 use horizon_baf2_proto::{
     ActiveQuestCard, HudSync, QUEST_CARD_FORGE, QUEST_CARD_SIDE, QuestBanner, QuestStep,
@@ -15,8 +19,10 @@ use horizon_baf2_proto::{
 };
 use mod_api::{ClientHost, DrawContext};
 
-/// Width of the quest cards, in GUI pixels.
-pub const CARD_W: f32 = 158.0;
+/// Width of the floating right-docked Tactical Objective Ribbon, in GUI pixels.
+pub const CARD_W: f32 = 162.0;
+/// Width of the soft left feathered fade wing in front of the ribbon body.
+const FEATHER_W: f32 = 10.0;
 /// How long the "mission accomplished" banner stays, in ticks.
 pub const BANNER_TICKS: u16 = 96;
 /// The mission card is shown in full this long when the player joins...
@@ -24,24 +30,26 @@ const FULL_TICKS_FIRST: u16 = 160;
 /// ...and this long when a new mission starts, the first part under a "new mission" header.
 const FULL_TICKS_NEW: u16 = 240;
 const NEW_TICKS: u16 = 120;
-/// How long the side quest opens when it changes or moves forward.
+/// How long the side quest glows softly when it changes or moves forward.
 const SIDE_OPEN_TICKS: u16 = 140;
 const STEP_FLASH_TICKS: u8 = 24;
 const GAIN_FLASH_TICKS: u8 = 30;
+/// Duration of the fluid right-to-left glide-in when a new mission arrives (`200 ms`).
+const SLIDE_IN_SECS: f32 = 0.20;
+/// Duration of the luminous shimmer sweep along the progress ribbon (`550 ms`).
+const SHIMMER_SECS: f32 = 0.55;
 
 const INK: u32 = 0xFF1A_1300;
-const PANEL: u32 = 0xF014_1A2E;
-const PANEL_EDGE: u32 = 0xFF0A_0D17;
-const BOX: u32 = 0xFF22_2B45;
-const BOX_EDGE: u32 = 0xFF3B_4769;
-const SLOT_BG: u32 = 0xFF10_141F;
-const TRACK: u32 = 0xFF0B_0F1B;
-const TRACK_EDGE: u32 = 0xFF2A_3350;
-const MUTED: u32 = 0xFF9A_A6C0;
-const LINE_H: f32 = 9.0;
+const PANEL: u32 = HUD_MON_BG;
+const PANEL_EDGE: u32 = HUD_MON_BORDER;
+const BOX: u32 = HUD_MON_INSET;
+const TRACK: u32 = HUD_MON_INSET;
+const TRACK_EDGE: u32 = HUD_MON_BORDER;
+const MUTED: u32 = 0xFFA2_AEC6;
 
-/// What changed on the quest HUD lately, so the card can show it: kept between syncs.
-#[derive(Clone, Debug, Default)]
+/// What changed on the quest HUD lately, plus 60+ FPS frame-rate-independent interpolation state
+/// (smooth slide-in, lerped progress fill, shimmer sweep, and silky compass rotation).
+#[derive(Clone, Debug)]
 pub struct QuestHudAnim {
     seen: bool,
     main_key: String,
@@ -52,7 +60,7 @@ pub struct QuestHudAnim {
     last_banner_seq: u32,
     /// The mission card shows in full while this runs, then folds to the step alone.
     pub full_ticks: u16,
-    /// The header reads "new mission" while this runs.
+    /// The header highlights briefly while a new mission starts.
     pub new_ticks: u16,
     /// The step just changed.
     pub step_flash: u8,
@@ -61,6 +69,45 @@ pub struct QuestHudAnim {
     pub side_open_ticks: u16,
     pub banner: Option<QuestBanner>,
     pub banner_ticks: u16,
+    /// Smoothly interpolated progress ratio `[0.0..=1.0]` at 60+ FPS.
+    pub progress_display: f32,
+    /// Smooth entrance slide `[0.0..=1.0]` (`1.0` = settled flush at screen edge).
+    pub slide_in: f32,
+    /// Luminous shimmer wave phase `[0.0..=1.0]` (`>= 1.0` = inactive).
+    pub shimmer_phase: f32,
+    /// Side-quest cyan shimmer wave phase `[0.0..=1.0]` (`>= 1.0` = inactive).
+    pub side_shimmer_phase: f32,
+    /// Smoothly interpolated compass heading in radians (`None` before first target).
+    pub angle_display: Option<f32>,
+    /// Last render frame timestamp for frame-rate-independent easing.
+    last_frame: Option<horizon_os::time::Instant>,
+}
+
+impl Default for QuestHudAnim {
+    fn default() -> Self {
+        Self {
+            seen: false,
+            main_key: String::new(),
+            main_step: (StepVerb::Objective, String::new(), String::new()),
+            main_have: 0,
+            side_key: String::new(),
+            side_have: 0,
+            last_banner_seq: 0,
+            full_ticks: 0,
+            new_ticks: 0,
+            step_flash: 0,
+            gain_flash: 0,
+            side_open_ticks: 0,
+            banner: None,
+            banner_ticks: 0,
+            progress_display: 0.0,
+            slide_in: 1.0,
+            shimmer_phase: 1.0,
+            side_shimmer_phase: 1.0,
+            angle_display: None,
+            last_frame: None,
+        }
+    }
 }
 
 /// What identifies the thing a card tracks: a quest, or an Endless Forge order.
@@ -86,17 +133,26 @@ impl QuestHudAnim {
         let have = main.map_or(0, |c| c.have);
         if !self.seen {
             self.full_ticks = FULL_TICKS_FIRST;
+            let need = main.map_or(1, |c| c.need.max(1));
+            self.progress_display = (have as f32 / need as f32).clamp(0.0, 1.0);
+            self.slide_in = 0.0;
         } else if key != self.main_key {
             if !key.is_empty() {
                 self.full_ticks = FULL_TICKS_NEW;
                 self.new_ticks = NEW_TICKS;
+                self.slide_in = 0.0;
+                self.shimmer_phase = 0.0;
+                let need = main.map_or(1, |c| c.need.max(1));
+                self.progress_display = (have as f32 / need as f32).clamp(0.0, 1.0);
             }
         } else {
             if step != self.main_step {
                 self.step_flash = STEP_FLASH_TICKS;
+                self.shimmer_phase = 0.0;
             }
             if have > self.main_have {
                 self.gain_flash = GAIN_FLASH_TICKS;
+                self.shimmer_phase = 0.0;
             }
         }
         self.main_key = key;
@@ -111,6 +167,7 @@ impl QuestHudAnim {
             && (side_key != self.side_key || side_have > self.side_have)
         {
             self.side_open_ticks = SIDE_OPEN_TICKS;
+            self.side_shimmer_phase = 0.0;
         }
         self.side_key = side_key;
         self.side_have = side_have;
@@ -142,6 +199,58 @@ impl QuestHudAnim {
     /// Whether the banner is on screen (the top-centre block tooltip waits for it).
     pub fn banner_showing(&self) -> bool {
         self.banner_ticks > 0 && self.banner.is_some()
+    }
+
+    /// Advances 60+ FPS frame-rate-independent animations (`progress_display`, `slide_in`,
+    /// `shimmer_phase`, `side_shimmer_phase`, `angle_display`).
+    pub fn step_frame(&mut self, target_ratio: f32, target_angle: Option<f32>) {
+        let now = horizon_os::time::Instant::now();
+        let dt = self
+            .last_frame
+            .map_or(0.016, |prev| now.saturating_duration_since(prev).as_secs_f32())
+            .clamp(0.001, 0.08);
+        self.last_frame = Some(now);
+        self.advance_dt(dt, target_ratio, target_angle);
+    }
+
+    /// Deterministic easing core tested cleanly in unit tests.
+    pub(crate) fn advance_dt(&mut self, dt: f32, target_ratio: f32, target_angle: Option<f32>) {
+        let target_ratio = target_ratio.clamp(0.0, 1.0);
+        let prog_k = 1.0 - (-dt * 12.0).exp();
+        if (self.progress_display - target_ratio).abs() < 0.002 {
+            self.progress_display = target_ratio;
+        } else {
+            self.progress_display += (target_ratio - self.progress_display) * prog_k;
+        }
+
+        if self.slide_in < 1.0 {
+            self.slide_in = (self.slide_in + dt / SLIDE_IN_SECS).min(1.0);
+        }
+        if self.shimmer_phase < 1.0 {
+            self.shimmer_phase = (self.shimmer_phase + dt / SHIMMER_SECS).min(1.0);
+        }
+        if self.side_shimmer_phase < 1.0 {
+            self.side_shimmer_phase = (self.side_shimmer_phase + dt / SHIMMER_SECS).min(1.0);
+        }
+
+        if let Some(target) = target_angle {
+            match self.angle_display {
+                Some(cur) => {
+                    let mut delta = target - cur;
+                    while delta > std::f32::consts::PI {
+                        delta -= std::f32::consts::TAU;
+                    }
+                    while delta < -std::f32::consts::PI {
+                        delta += std::f32::consts::TAU;
+                    }
+                    let ang_k = 1.0 - (-dt * 16.0).exp();
+                    self.angle_display = Some(cur + delta * ang_k);
+                }
+                None => self.angle_display = Some(target),
+            }
+        } else {
+            self.angle_display = None;
+        }
     }
 }
 
@@ -315,7 +424,7 @@ pub fn quest_title(id: &str, fallback: &str, title_fr: &str, fr: bool) -> String
 }
 
 /// A card's objective sentence in the game's language.
-fn card_objective(card: &ActiveQuestCard, fr: bool) -> String {
+pub(crate) fn card_objective(card: &ActiveQuestCard, fr: bool) -> String {
     if fr && !card.objective_fr.is_empty() {
         return card.objective_fr.clone();
     }
@@ -384,17 +493,10 @@ fn fade(argb: u32, mul: f32) -> u32 {
     (alpha.min(255) << 24) | (argb & 0x00FF_FFFF)
 }
 
-/// A rectangle with its four corner pixels cut, the cards' outline.
-fn notched(draw: &mut dyn DrawContext, r: [f32; 4], argb: u32) {
-    draw.fill([r[0] + 1.0, r[1], r[2] - 2.0, r[3]], argb);
-    draw.fill([r[0], r[1] + 1.0, 1.0, r[3] - 2.0], argb);
-    draw.fill([r[0] + r[2] - 1.0, r[1] + 1.0, 1.0, r[3] - 2.0], argb);
-}
-
-/// A card's body: a dark edge and the panel inside.
+/// A card's body: unified `#141824` Industrial Dark Monitor with crisp 1 px slate border.
 fn panel(draw: &mut dyn DrawContext, r: [f32; 4], alpha: f32) {
-    notched(draw, r, fade(PANEL_EDGE, alpha));
-    draw.fill([r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0], fade(PANEL, alpha));
+    draw.fill(r, fade(PANEL, alpha));
+    draw_rect_outline(draw, r, 1.0, fade(PANEL_EDGE, alpha));
 }
 
 /// A one-pixel frame.
@@ -427,13 +529,7 @@ fn cut_by(text: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
     format!("{}…", out.trim_end())
 }
 
-/// Breaks `text` at spaces into at most `max_lines` lines no wider than `max_w`; what does not
-/// fit ends the last line with an ellipsis.
-fn wrap(draw: &dyn DrawContext, text: &str, max_w: f32, max_lines: usize) -> Vec<String> {
-    wrap_by(text, max_w, max_lines, |s| draw.text_width(s))
-}
-
-/// [`wrap`] over any way to measure a string.
+/// [`wrap_by`] over any way to measure a string.
 fn wrap_by(text: &str, max_w: f32, max_lines: usize, width: impl Fn(&str) -> f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if max_lines == 0 {
@@ -464,62 +560,6 @@ fn wrap_by(text: &str, max_w: f32, max_lines: usize, width: impl Fn(&str) -> f32
         }
     }
     lines
-}
-
-/// The lines of a step as the card stacks them, each with its colour.
-fn step_lines(draw: &dyn DrawContext, words: &StepWords, max_w: f32, accent: u32) -> Vec<(String, u32, bool)> {
-    let mut out: Vec<(String, u32, bool)> = Vec::new();
-    out.push((fit(draw, &words.verb, max_w), accent, false));
-    // An objective sentence is long: it gets the lines a place and a hint would take.
-    let object_lines = if words.place.is_empty() && words.hint.is_empty() { 3 } else { 2 };
-    for line in wrap(draw, &words.object, max_w, object_lines) {
-        out.push((line, BX_TEXT_WHITE, false));
-    }
-    if !words.place.is_empty() {
-        // The place sits behind a small marker, drawn by the caller: `true` asks for it.
-        out.push((fit(draw, &words.place, max_w - 7.0), MUTED, true));
-    }
-    if !words.hint.is_empty() {
-        out.push((fit(draw, &words.hint, max_w), MUTED, false));
-    }
-    out
-}
-
-/// Draws the step: its item in a slot, its lines to the right. Returns the height used.
-#[allow(clippy::too_many_arguments)]
-fn draw_step(
-    host: &dyn ClientHost,
-    draw: &mut dyn DrawContext,
-    words: &StepWords,
-    x: f32,
-    y: f32,
-    w: f32,
-    accent: u32,
-    flash: f32,
-) -> f32 {
-    let lines = step_lines(draw, words, w - 25.0, accent);
-    let h = (lines.len() as f32 * LINE_H).max(20.0);
-    let slot_y = y + ((h - 20.0) * 0.5).floor();
-    frame(draw, [x, slot_y, 20.0, 20.0], accent);
-    draw.fill([x + 1.0, slot_y + 1.0, 18.0, 18.0], SLOT_BG);
-    if flash > 0.0 {
-        draw.fill([x + 1.0, slot_y + 1.0, 18.0, 18.0], fade(accent, 0.55 * flash));
-    }
-    draw_item_id(host, draw, &words.icon, [x + 2.0, slot_y + 2.0], 16.0);
-    let tx = x + 25.0;
-    let mut ty = y + ((h - lines.len() as f32 * LINE_H) * 0.5).floor() + 1.0;
-    for (line, colour, marked) in &lines {
-        if *marked {
-            // A small diamond: "at this place".
-            draw.fill([tx + 1.0, ty + 3.0, 3.0, 1.0], accent);
-            draw.fill([tx + 2.0, ty + 2.0, 1.0, 3.0], accent);
-            draw.text(line, [tx + 7.0, ty], *colour, true);
-        } else {
-            draw.text(line, [tx, ty], *colour, true);
-        }
-        ty += LINE_H;
-    }
-    h
 }
 
 /// Where the guide's target is for the player: how far, and how far to turn.
@@ -563,7 +603,7 @@ pub fn turn_angle(yaw_deg: f64, dx: f64, dz: f64) -> f64 {
 }
 
 /// A small arrow turned by `angle` (0 points up the screen, positive turns right), centred on `at`.
-fn draw_arrow(draw: &mut dyn DrawContext, at: [f32; 2], angle: f32, size: f32, argb: u32) {
+pub(crate) fn draw_arrow(draw: &mut dyn DrawContext, at: [f32; 2], angle: f32, size: f32, argb: u32) {
     let (sin, cos) = angle.sin_cos();
     let pt = |u: f32, v: f32| [at[0] + (u * cos + v * sin) * size, at[1] + (u * sin - v * cos) * size];
     // Head, then shaft: `v` runs along the arrow, `u` across it.
@@ -571,84 +611,8 @@ fn draw_arrow(draw: &mut dyn DrawContext, at: [f32; 2], angle: f32, size: f32, a
     draw.quad([pt(-0.28, 0.2), pt(-0.28, -1.0), pt(0.28, -1.0), pt(0.28, 0.2)], argb);
 }
 
-/// The count's bar, its figures and the distance to the target, on one row.
-#[allow(clippy::too_many_arguments)]
-fn draw_progress(
-    draw: &mut dyn DrawContext,
-    x: f32,
-    y: f32,
-    w: f32,
-    have: u32,
-    need: u32,
-    view: Option<TargetView>,
-    gain: f32,
-) {
-    let mut right = x + w;
-    if let Some(view) = view {
-        let txt = format!("{} m", view.dist.round() as u32);
-        let tw = draw.text_width(&txt);
-        right -= tw;
-        draw.text(&txt, [right, y], BX_AMBER, true);
-        right -= 7.0;
-        draw_arrow(draw, [right + 2.5, y + 4.0], view.angle, 3.4, BX_AMBER);
-        right -= 5.0;
-    }
-    if need <= 1 {
-        return;
-    }
-    let count = format!("{}/{}", have.min(need), need);
-    let cw = draw.text_width(&count);
-    right -= cw;
-    draw.text(&count, [right, y], if gain > 0.0 { BX_TEXT_WHITE } else { BX_LIME }, true);
-    let bar_w = right - 4.0 - x;
-    if bar_w < 16.0 {
-        return;
-    }
-    let (bx, by, bh) = (x, y + 1.0, 6.0);
-    if need <= 10 {
-        let gap = 2.0;
-        let seg = ((bar_w - gap * (need - 1) as f32) / need as f32).floor().max(2.0);
-        for i in 0..need {
-            let sx = bx + i as f32 * (seg + gap);
-            draw.fill([sx, by, seg, bh], TRACK_EDGE);
-            let done = i < have;
-            draw.fill([sx + 1.0, by + 1.0, seg - 2.0, bh - 2.0], if done { BX_LIME } else { TRACK });
-            // The segment just won lights up white, then settles.
-            if done && i + 1 == have && gain > 0.0 {
-                draw.fill([sx + 1.0, by + 1.0, seg - 2.0, bh - 2.0], fade(0xFFFF_FFFF, gain));
-            }
-        }
-    } else {
-        let ratio = (have as f32 / need as f32).clamp(0.0, 1.0);
-        draw.fill([bx, by, bar_w, bh], TRACK_EDGE);
-        draw.fill([bx + 1.0, by + 1.0, bar_w - 2.0, bh - 2.0], TRACK);
-        let fill_w = ((bar_w - 2.0) * ratio).round();
-        if fill_w > 0.0 {
-            draw.fill([bx + 1.0, by + 1.0, fill_w, bh - 2.0], BX_LIME);
-            if gain > 0.0 {
-                draw.fill([bx + 1.0, by + 1.0, fill_w, bh - 2.0], fade(0xFFFF_FFFF, gain * 0.8));
-            }
-        }
-    }
-}
-
-/// The reward row: its label on the left, the item and its count on the right.
-fn draw_reward(host: &dyn ClientHost, draw: &mut dyn DrawContext, fr: bool, card: &ActiveQuestCard, x: f32, y: f32, w: f32) {
-    let name = thing_name(host, fr, &card.reward_item);
-    let full = format!("{} × {}", card.reward_count, name);
-    let head = word("reward", fr);
-    // The reward's whole name matters more than the word "Reward": the word goes first.
-    if draw.text_width(head) + 8.0 + 12.0 + draw.text_width(&full) <= w {
-        draw.text(head, [x, y], MUTED, true);
-    }
-    let label = fit(draw, &full, w - 12.0);
-    let lw = draw.text_width(&label);
-    draw.text(&label, [x + w - lw, y], BX_GOLD, true);
-    draw_item_id(host, draw, &card.reward_item, [x + w - lw - 11.0, y - 1.0], 10.0);
-}
-
 /// Item chips of an Endless Forge order: each item and how many are in the bag.
-fn draw_chips(host: &dyn ClientHost, draw: &mut dyn DrawContext, card: &ActiveQuestCard, x: f32, y: f32, w: f32) {
+pub(crate) fn draw_chips(host: &dyn ClientHost, draw: &mut dyn DrawContext, card: &ActiveQuestCard, x: f32, y: f32, w: f32) {
     let mut cx = x;
     for chip in card.chips.iter().take(4) {
         let done = chip.have >= chip.need;
@@ -686,218 +650,480 @@ fn card_head(card: &ActiveQuestCard, fr: bool, new: bool) -> (String, String) {
     (header, quest_title(&card.quest_id, &card.title, &card.title_fr, fr))
 }
 
-/// The mission card in full: header, title, step, progress and reward. Returns its height.
+/// Draws a sleek integrated `[J]` keycap pill inside the ribbon eyebrow (skipped in Touch mode).
+fn draw_keycap_pill(draw: &mut dyn DrawContext, key: &str, right_x: f32, y: f32) -> f32 {
+    let tw = scaled_text_width(draw, key, 0.64, true);
+    let kw = (tw + 6.0).max(11.0).ceil();
+    let kx = right_x - kw;
+    draw.fill([kx, y, kw, 9.5], HUD_KEYCAP_BG);
+    draw_rect_outline(draw, [kx, y, kw, 9.5], 0.75, HUD_KEYCAP_BORDER);
+    draw_scaled_text(
+        draw,
+        key,
+        [kx + ((kw - tw) * 0.5).floor(), y + 1.6],
+        0.64,
+        BX_TEXT_WHITE,
+        true,
+        false,
+    );
+    kw
+}
+
+/// Converts a step's verb (`"FABRIQUER ×2"`) into readable title-case (`"Fabriquer ×2"`),
+/// avoiding ALL-CAPS visual shouting while preserving count badges and readability.
+fn verb_sentence_case(words: &StepWords) -> String {
+    let mut chars = words.verb.chars();
+    match chars.next() {
+        Some(first) => {
+            let mut out = first.to_string();
+            for ch in chars {
+                if ch == '×' {
+                    out.push('×');
+                } else {
+                    for lc in ch.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
+            }
+            out
+        }
+        None => String::new(),
+    }
+}
+
+/// Draws a silky borderless floating backdrop anchored to the right edge:
+/// a 6-step feathered twilight fade on the left wing (`FEATHER_W`), transitioning seamlessly into
+/// a uniform `#141824` body across `[x .. x + w]`, finished with a clean `2 px` luminous accent
+/// spine on the right edge (`x + w - 2.0`). Zero rigid outer cage, zero internal halo bars!
+fn draw_feathered_ribbon(
+    draw: &mut dyn DrawContext,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    accent: u32,
+    base_alpha: f32,
+    glow: f32,
+) {
+    // 6-step seamless feathered fade on the left wing (`[x - FEATHER_W .. x]`)
+    const STEPS: usize = 6;
+    const BODY_BG: u32 = 0xD414_1824;
+    let step_w = FEATHER_W / STEPS as f32;
+    for i in 0..STEPS {
+        let frac = (i as f32 + 0.5) / STEPS as f32;
+        let col = fade(BODY_BG, base_alpha * frac * frac);
+        draw.fill([x - FEATHER_W + i as f32 * step_w, y, step_w + 0.5, h], col);
+    }
+    // Single uniform translucent dark monitor surface (zero mid-panel seam or hidden gradient bar)
+    draw.fill([x, y, w, h], fade(BODY_BG, base_alpha));
+    // Whisper-thin top edge hairline
+    draw.fill([x, y, w, 0.75], fade(HUD_MON_HAIR, 0.45 * base_alpha));
+    // Crisp 2px luminous right-edge spine
+    let spine_col = if glow > 0.05 {
+        blend_white(accent, glow * 0.45)
+    } else {
+        accent
+    };
+    draw.fill([x + w - 2.0, y, 2.0, h], fade(spine_col, base_alpha));
+}
+
+/// Lightens `argb` toward pure white by `t` (`0.0..=1.0`) for fluid shimmer & pulse accents.
+fn blend_white(argb: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let a = (argb >> 24) & 0xFF;
+    let ch = |shift: u32| -> u32 {
+        let v = ((argb >> shift) & 0xFF) as f32;
+        (v * inv + 255.0 * t).round().clamp(0.0, 255.0) as u32
+    };
+    (a << 24) | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// Draws a silky horizontal shimmer sweep across `[x, y, w, h]` at normalized `phase` (`0..1`).
+fn draw_shimmer_sweep(draw: &mut dyn DrawContext, x: f32, y: f32, w: f32, h: f32, phase: f32, accent: u32) {
+    if phase <= 0.0 || phase >= 1.0 {
+        return;
+    }
+    let band_w = (w * 0.28).clamp(18.0, 44.0);
+    let center = x - band_w * 0.5 + (w + band_w) * phase;
+    let x0 = (center - band_w * 0.5).max(x);
+    let x1 = (center + band_w * 0.5).min(x + w);
+    if x1 <= x0 + 0.5 {
+        return;
+    }
+    let env = (phase * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+    draw.fill([x0, y, x1 - x0, h], fade(blend_white(accent, 0.70), 0.75 * env));
+}
+
+/// Fluid Tactical Objective Ribbon (non-expanded right HUD):
+/// - Borderless feathered twilight backdrop anchored to the right screen edge by a 2px Era spine
+/// - Whisper eyebrow (`0.66×`) showing the FULL mission title (zero ugly truncation) + `[J]` pill
+/// - Instant-clarity focal row: frameless floating `16×16` item icon over a soft diamond aura +
+///   title-case Era verb + crisp pure-white hero target + right-aligned live counter (`0/2`)
+/// - Contextual single-line cue (`◆ Établi` or hint) + silky 60 FPS rotating compass (`↗ 6 m`)
+/// - Continuous 60 FPS lerped glowing progress hairline along the bottom edge with shimmer sweep.
 #[allow(clippy::too_many_arguments)]
-fn draw_main_full(
+fn draw_main_ribbon(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
     fr: bool,
+    core_tier: u32,
     card: &ActiveQuestCard,
     anim: &QuestHudAnim,
     view: Option<TargetView>,
-    x: f32,
+    base_x: f32,
     y: f32,
     tick: u32,
+    touch_mode: bool,
 ) -> f32 {
     let w = CARD_W;
-    let words = step_words(host, fr, &card.step, &card_objective(card, fr));
-    let lines = step_lines(draw, &words, w - 14.0 - 25.0, BX_AMBER);
-    let step_h = (lines.len() as f32 * LINE_H).max(20.0);
     let forge = card.kind == QUEST_CARD_FORGE;
-    let box_h = step_h + 6.0;
-    let new = anim.new_ticks > 0;
-    let (header, title) = card_head(card, fr, new);
-    let title_lines = wrap(draw, &title, w - 10.0, 2);
-    let title_h = title_lines.len().max(1) as f32 * LINE_H;
-    let h = 17.0 + title_h + box_h + 4.0 + 10.0 + if forge { 16.0 } else { 14.0 } + 3.0;
-    if new {
-        // A breathing halo while the mission is new.
-        let pulse = 0.45 + 0.45 * ((tick as f32) * 0.22).sin().abs();
-        frame(draw, [x - 2.0, y - 2.0, w + 4.0, h + 4.0], fade(BX_AMBER, pulse * 0.55));
-        frame(draw, [x - 1.0, y - 1.0, w + 2.0, h + 2.0], fade(BX_AMBER, pulse));
+    let accent = if forge { BX_GOLD } else { era_monitor_accent(core_tier) };
+    let words = step_words(host, fr, &card.step, &card_objective(card, fr));
+    let is_objective = card.step.verb == StepVerb::Objective;
+
+    // Cubic ease-out slide-in from the right edge when a new mission starts
+    let slide_rem = 1.0 - anim.slide_in.clamp(0.0, 1.0);
+    let slide_px = (slide_rem * slide_rem * slide_rem * 16.0).round();
+    let x = base_x + slide_px;
+    let appear_alpha = (0.35 + 0.65 * anim.slide_in.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+
+    let tx = x + 28.0;
+    let right_pad = 7.0;
+    let text_w = (w - 28.0 - right_pad).max(60.0);
+
+    // Measure hero target lines (1 crisp line for normal steps, up to 2 for freeform Objective text)
+    let obj_lines = wrap_by(
+        &words.object,
+        text_w,
+        if is_objective { 2 } else { 1 },
+        |s| scaled_text_width(draw, s, 0.88, false),
+    );
+    let obj_h = (obj_lines.len().max(1) as f32) * 9.5;
+
+    // Contextual footer row: Place / Hint on left + smooth compass distance on right
+    let cue_text = if !words.place.is_empty() {
+        Some((words.place.clone(), true))
+    } else if !words.hint.is_empty() {
+        Some((words.hint.clone(), false))
+    } else {
+        None
+    };
+    let has_cue_row = cue_text.is_some() || view.is_some();
+    let forge_h = if forge { 14.5 } else { 0.0 };
+    let cue_h = if has_cue_row { 9.5 } else { 0.0 };
+    let body_h = (9.0 + obj_h + cue_h).max(22.0);
+    let h = (14.5 + 3.0 + body_h + forge_h + 5.0).ceil();
+
+    let step_flash = f32::from(anim.step_flash) / f32::from(STEP_FLASH_TICKS);
+    let gain_flash = f32::from(anim.gain_flash) / f32::from(GAIN_FLASH_TICKS);
+    let new_pulse = if anim.new_ticks > 0 {
+        0.35 + 0.55 * ((tick as f32) * 0.22).sin().abs()
+    } else {
+        0.0
+    };
+    let glow = step_flash.max(gain_flash * 0.7).max(new_pulse * 0.65);
+
+    draw_feathered_ribbon(draw, x, y, w, h, accent, appear_alpha, glow);
+
+    // Band 1: Whisper Eyebrow — FULL mission title (0.66×) + sleek `[J]` pill
+    let key_reserve = if !touch_mode {
+        let key = crate::keybinds::key_badge(crate::keybinds::KEY_QUESTS);
+        draw_keycap_pill(draw, &key, x + w - 5.5, y + 2.2) + 4.5
+    } else {
+        0.0
+    };
+    let (_, title) = card_head(card, fr, false);
+    let title_avail = (w - 8.5 - key_reserve).max(40.0);
+    let title_fit = fit_by(&title, title_avail, |s| scaled_text_width(draw, s, 0.66, false));
+    let eyebrow_col = if anim.new_ticks > 0 {
+        blend_white(accent, 0.25)
+    } else {
+        0xFFA8_B8D2
+    };
+    draw_scaled_text(
+        draw,
+        &title_fit,
+        [x + 4.0, y + 3.8],
+        0.66,
+        fade(eyebrow_col, appear_alpha),
+        false,
+        true,
+    );
+
+    // Subtle faded separator hairline (stronger near right spine, airy on left)
+    draw.fill([x + 4.0, y + 13.5, w - 10.0, 0.75], fade(HUD_MON_HAIR, 0.45 * appear_alpha));
+
+    // Band 2: Clean floating focal item icon (zero diamond/box background)
+    let body_top = y + 16.5;
+    let icon_cx = x + 14.5;
+    let icon_cy = body_top + (body_h * 0.5).floor();
+    draw_item_id(host, draw, &words.icon, [icon_cx - 8.0, icon_cy - 8.0], 16.0);
+
+    // Row A: Readable Title-Case Era Verb (left) + crisp Counter `0/2` (right)
+    let count_str = if !forge && card.need > 1 {
+        Some(format!("{}/{}", card.have.min(card.need), card.need))
+    } else {
+        None
+    };
+    let count_w = count_str
+        .as_deref()
+        .map_or(0.0, |c| scaled_text_width(draw, c, 0.76, true) + 5.0);
+    let verb_txt = verb_sentence_case(&words);
+    let verb_fit = fit_by(&verb_txt, (text_w - count_w).max(32.0), |s| {
+        scaled_text_width(draw, s, 0.72, true)
+    });
+    draw_scaled_text(
+        draw,
+        &verb_fit,
+        [tx, body_top],
+        0.72,
+        fade(accent, appear_alpha),
+        true,
+        true,
+    );
+    if let Some(ref cstr) = count_str {
+        let cw = scaled_text_width(draw, cstr, 0.76, true);
+        let ccol = if gain_flash > 0.0 {
+            BX_TEXT_WHITE
+        } else if card.have > 0 {
+            BX_LIME
+        } else {
+            0xFFD0_DCED
+        };
+        draw_scaled_text(
+            draw,
+            cstr,
+            [x + w - right_pad - cw, body_top - 0.5],
+            0.76,
+            fade(ccol, appear_alpha),
+            true,
+            true,
+        );
     }
-    panel(draw, [x, y, w, h], 1.0);
-    draw.fill([x + 1.0, y + 1.0, w - 2.0, 11.0], BX_AMBER);
-    draw.text(&header, [x + 5.0, y + 3.0], INK, false);
-    // One pip per mission of the tier: done, the current one, to come.
-    if !forge && card.total > 0 && card.total <= 14 {
-        let mut px = x + w - 5.0 - card.total as f32 * 4.0 + 1.0;
-        for i in 1..=card.total {
-            let colour = if i < card.index {
-                INK
-            } else if i == card.index {
-                0xFFFF_FFFF
+
+    // Row B: Crisp Pure-White Hero Target (`Planches de chêne`)
+    let mut cur_y = body_top + 9.0;
+    for line in &obj_lines {
+        draw_scaled_text(
+            draw,
+            line,
+            [tx, cur_y],
+            0.88,
+            fade(BX_TEXT_WHITE, appear_alpha),
+            false,
+            true,
+        );
+        cur_y += 9.5;
+    }
+
+    // Row C: Contextual Place / Hint (left) + Smooth 60 FPS Rotating Compass Arrow & Distance (right)
+    if has_cue_row {
+        let mut right_edge = x + w - right_pad;
+        if let Some(view) = view {
+            let dtxt = format!("{} m", view.dist.round() as u32);
+            let dw = scaled_text_width(draw, &dtxt, 0.70, true);
+            right_edge -= dw;
+            draw_scaled_text(
+                draw,
+                &dtxt,
+                [right_edge, cur_y + 0.5],
+                0.70,
+                fade(BX_AMBER, appear_alpha),
+                true,
+                true,
+            );
+            right_edge -= 7.5;
+            let smooth_ang = anim.angle_display.unwrap_or(view.angle);
+            draw_arrow(
+                draw,
+                [right_edge + 2.5, cur_y + 3.8],
+                smooth_ang,
+                3.0,
+                fade(BX_AMBER, appear_alpha),
+            );
+            right_edge -= 4.5;
+        }
+        if let Some((ref ctxt, is_place)) = cue_text {
+            let avail = (right_edge - tx - if is_place { 7.0 } else { 0.0 }).max(24.0);
+            let fitted = fit_by(ctxt, avail, |s| scaled_text_width(draw, s, 0.68, false));
+            if is_place {
+                let dcx = tx + 2.0;
+                let dcy = cur_y + 3.2;
+                draw.quad(
+                    [[dcx, dcy - 2.0], [dcx + 2.0, dcy], [dcx, dcy + 2.0], [dcx - 2.0, dcy]],
+                    fade(accent, 0.90 * appear_alpha),
+                );
+                draw_scaled_text(draw, &fitted, [tx + 6.5, cur_y + 0.5], 0.68, fade(MUTED, appear_alpha), false, true);
             } else {
-                0x5C1A_1300
-            };
-            draw.fill([px, y + 5.0, 3.0, 3.0], colour);
-            px += 4.0;
+                draw_scaled_text(draw, &fitted, [tx, cur_y + 0.5], 0.68, fade(MUTED, appear_alpha), false, true);
+            }
         }
     }
-    for (i, line) in title_lines.iter().enumerate() {
-        draw.text(line, [x + 5.0, y + 15.0 + i as f32 * LINE_H], BX_TEXT_WHITE, true);
-    }
 
-    let (bx, by) = (x + 4.0, y + 17.0 + title_h);
-    draw.fill([bx, by, w - 8.0, box_h], BOX_EDGE);
-    draw.fill([bx + 1.0, by + 1.0, w - 10.0, box_h - 2.0], BOX);
-    let flash = f32::from(anim.step_flash) / f32::from(STEP_FLASH_TICKS);
-    if flash > 0.0 {
-        frame(draw, [bx, by, w - 8.0, box_h], fade(BX_AMBER, flash));
-    }
-    draw_step(host, draw, &words, bx + 3.0, by + 3.0, w - 14.0, BX_AMBER, flash);
-
-    let py = by + box_h + 4.0;
-    let gain = f32::from(anim.gain_flash) / f32::from(GAIN_FLASH_TICKS);
-    draw_progress(draw, x + 5.0, py, w - 10.0, card.have, card.need, view, gain);
-    draw.fill([x + 4.0, py + 11.0, w - 8.0, 1.0], 0x30FF_FFFF);
+    // Optional Endless Forge order item chips
     if forge {
-        draw_chips(host, draw, card, x + 5.0, py + 14.0, w - 10.0);
-    } else {
-        draw_reward(host, draw, fr, card, x + 5.0, py + 15.0, w - 10.0);
+        draw_chips(host, draw, card, x + 6.0, body_top + body_h + 1.5, w - 12.0);
     }
+
+    // Bottom edge: Ultra-sleek 2.5px continuous 60 FPS lerped progress bar + shimmer sweep
+    let bar_x = x + 4.0;
+    let bar_y = y + h - 2.5;
+    let bar_w = w - 6.0;
+    if !forge && card.need > 1 {
+        draw.fill([bar_x, bar_y, bar_w, 2.5], fade(0xCC09_0D18, appear_alpha));
+        let fill_w = (bar_w * anim.progress_display.clamp(0.0, 1.0)).round();
+        if fill_w > 0.5 {
+            let fill_col = if gain_flash > 0.0 {
+                blend_white(BX_LIME, gain_flash * 0.55)
+            } else {
+                BX_LIME
+            };
+            draw.fill([bar_x, bar_y, fill_w, 2.5], fade(fill_col, appear_alpha));
+        }
+        draw_shimmer_sweep(draw, bar_x, bar_y, bar_w, 2.5, anim.shimmer_phase, accent);
+    } else {
+        // Single-step or Forge quest: subtle luminous base accent hairline with shimmer sweep
+        draw.fill([bar_x, bar_y + 1.0, bar_w, 1.5], fade(accent, 0.30 * appear_alpha));
+        draw_shimmer_sweep(draw, bar_x, bar_y + 0.5, bar_w, 2.0, anim.shimmer_phase, accent);
+    }
+
     h
 }
 
-/// The mission card folded to what to do now. Returns its height.
+/// Side quest as a whisper-light feathered twilight strip tucked cleanly below the main ribbon
+/// (2px cyan right spine, glowing cyan diamond `◆`, title + `have/need`, smooth cyan shimmer).
 #[allow(clippy::too_many_arguments)]
-fn draw_main_compact(
-    host: &dyn ClientHost,
+fn draw_side_ribbon(
     draw: &mut dyn DrawContext,
     fr: bool,
     card: &ActiveQuestCard,
-    anim: &QuestHudAnim,
-    view: Option<TargetView>,
+    side_shimmer: f32,
+    side_glow: f32,
+    show_keycap: bool,
     x: f32,
     y: f32,
 ) -> f32 {
-    let w = CARD_W;
-    let words = step_words(host, fr, &card.step, &card_objective(card, fr));
-    let lines = step_lines(draw, &words, w - 10.0 - 25.0, BX_AMBER);
-    let step_h = (lines.len() as f32 * LINE_H).max(20.0);
-    let (_, title) = card_head(card, fr, false);
-    let title_lines = wrap(draw, &title, w - 10.0, 2);
-    let title_h = title_lines.len().max(1) as f32 * LINE_H;
-    let h = 6.0 + step_h + 5.0 + title_h + 1.0 + 10.0 + 3.0;
-    panel(draw, [x, y, w, h], 1.0);
-    draw.fill([x + 1.0, y + 1.0, w - 2.0, 2.0], BX_AMBER);
-    let flash = f32::from(anim.step_flash) / f32::from(STEP_FLASH_TICKS);
-    if flash > 0.0 {
-        frame(draw, [x, y, w, h], fade(BX_AMBER, flash));
+    let (w, h) = (CARD_W, 15.5);
+    draw_feathered_ribbon(draw, x, y, w, h, BX_CYAN, 0.92, side_glow);
+
+    // Tiny glowing cyan diamond on the left
+    let dx = x + 7.5;
+    let dy = y + h * 0.5;
+    draw.quad(
+        [[dx, dy - 2.3], [dx + 2.3, dy], [dx, dy + 2.3], [dx - 2.3, dy]],
+        BX_CYAN,
+    );
+
+    let mut right = x + w - 6.0;
+    if show_keycap {
+        let key = crate::keybinds::key_badge(crate::keybinds::KEY_QUESTS);
+        let kw = draw_keycap_pill(draw, &key, right, y + 3.0);
+        right -= kw + 4.5;
     }
-    draw_step(host, draw, &words, x + 5.0, y + 6.0, w - 10.0, BX_AMBER, flash);
-    // The mission the step serves, over its own count: the count is the mission's, not the
-    // step's ("craft 2 planks" under a mission at 0/2 drills).
-    let ty = y + 6.0 + step_h + 3.0;
-    draw.fill([x + 4.0, ty, w - 8.0, 1.0], 0x30FF_FFFF);
-    for (i, line) in title_lines.iter().enumerate() {
-        draw.text(line, [x + 5.0, ty + 3.0 + i as f32 * LINE_H], MUTED, true);
-    }
-    let gain = f32::from(anim.gain_flash) / f32::from(GAIN_FLASH_TICKS);
-    draw_progress(draw, x + 5.0, ty + 4.0 + title_h, w - 10.0, card.have, card.need, view, gain);
-    h
-}
-
-/// The side quest as one line: its title and its count. Returns its height.
-fn draw_side_pill(draw: &mut dyn DrawContext, fr: bool, card: &ActiveQuestCard, x: f32, y: f32) -> f32 {
-    let (w, h) = (CARD_W, 14.0);
-    panel(draw, [x, y, w, h], 0.92);
-    draw.fill([x + 5.0, y + 5.0, 4.0, 4.0], BX_CYAN);
     let count = format!("{}/{}", card.have.min(card.need), card.need.max(1));
-    let cw = draw.text_width(&count);
-    draw.text(&count, [x + w - 5.0 - cw, y + 3.0], BX_CYAN, true);
+    let cw = scaled_text_width(draw, &count, 0.72, true);
+    draw_scaled_text(draw, &count, [right - cw, y + 4.5], 0.72, BX_CYAN, true, true);
+
     let title = quest_title(&card.quest_id, &card.title, &card.title_fr, fr);
-    draw.text(&fit(draw, &title, w - 24.0 - cw), [x + 13.0, y + 3.0], BX_TEXT_WHITE, true);
+    let avail = (right - cw - 5.5 - (x + 13.5)).max(24.0);
+    let fitted = fit_by(&title, avail, |s| scaled_text_width(draw, s, 0.72, false));
+    draw_scaled_text(draw, &fitted, [x + 13.5, y + 4.5], 0.72, 0xFFE2_ECF8, false, true);
+
+    draw_shimmer_sweep(draw, x + 4.0, y + h - 1.5, w - 6.0, 1.5, side_shimmer, BX_CYAN);
     h
 }
 
-/// The side quest opened: header, title, step and reward. Returns its height.
-fn draw_side_open(host: &dyn ClientHost, draw: &mut dyn DrawContext, fr: bool, card: &ActiveQuestCard, x: f32, y: f32) -> f32 {
-    let w = CARD_W;
-    let words = step_words(host, fr, &card.step, &card_objective(card, fr));
-    let lines = step_lines(draw, &words, w - 10.0 - 25.0, BX_CYAN);
-    let step_h = (lines.len() as f32 * LINE_H).max(20.0);
-    let h = 26.0 + step_h + 4.0 + 12.0 + 2.0;
-    panel(draw, [x, y, w, h], 1.0);
-    draw.fill([x + 1.0, y + 1.0, w - 2.0, 11.0], BX_CYAN);
-    draw.text(word("side", fr), [x + 5.0, y + 3.0], 0xFF06_1E26, false);
-    let count = format!("{}/{}", card.have.min(card.need), card.need.max(1));
-    let cw = draw.text_width(&count);
-    draw.text(&count, [x + w - 5.0 - cw, y + 3.0], 0xFF06_1E26, false);
-    let title = quest_title(&card.quest_id, &card.title, &card.title_fr, fr);
-    draw.text(&fit(draw, &title, w - 10.0), [x + 5.0, y + 15.0], BX_TEXT_WHITE, true);
-    draw_step(host, draw, &words, x + 5.0, y + 26.0, w - 10.0, BX_CYAN, 0.0);
-    let ry = y + 26.0 + step_h + 4.0;
-    draw.fill([x + 4.0, ry - 2.0, w - 8.0, 1.0], 0x30FF_FFFF);
-    draw_reward(host, draw, fr, card, x + 5.0, ry + 2.0, w - 10.0);
-    h
-}
-
-/// The quest cards, stacked from `y` at the screen's right edge. Returns the stack's bottom.
+/// The fluid right-docked Tactical Objective Ribbon + Side Quest strip. Returns the stack's bottom.
 #[allow(clippy::too_many_arguments)]
 pub fn render_cards(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
     hud: &HudSync,
-    anim: &QuestHudAnim,
+    anim: &mut QuestHudAnim,
     view: Option<TargetView>,
     tick: u32,
     y: f32,
 ) -> f32 {
     let [sw, _] = draw.size();
     let fr = is_french(host);
-    let x = (sw - CARD_W - 4.0).floor();
+    let touch_mode = horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH;
+    let x = (sw - CARD_W - 3.0).floor();
+    let target_ratio = hud
+        .active_main_card
+        .as_ref()
+        .map_or(0.0, |c| c.have as f32 / c.need.max(1) as f32);
+    anim.step_frame(target_ratio, view.map(|v| v.angle));
+
     let mut cy = y;
+    let has_main = hud.active_main_card.is_some();
     if let Some(card) = hud.active_main_card.as_ref() {
-        let h = if anim.full_ticks > 0 {
-            draw_main_full(host, draw, fr, card, anim, view, x, cy, tick)
-        } else {
-            draw_main_compact(host, draw, fr, card, anim, view, x, cy)
-        };
-        cy += h + 3.0;
+        let h = draw_main_ribbon(
+            host,
+            draw,
+            fr,
+            hud.core_tier,
+            card,
+            anim,
+            view,
+            x,
+            cy,
+            tick,
+            touch_mode,
+        );
+        cy += h + 3.5;
     }
     if let Some(card) = hud.active_side_card.as_ref().filter(|c| c.kind == QUEST_CARD_SIDE) {
-        let h = if anim.side_open_ticks > 0 {
-            draw_side_open(host, draw, fr, card, x, cy)
+        let side_glow = if anim.side_open_ticks > 0 {
+            0.35 + 0.55 * ((tick as f32) * 0.24).sin().abs()
         } else {
-            draw_side_pill(draw, fr, card, x, cy)
+            0.0
         };
+        let h = draw_side_ribbon(
+            draw,
+            fr,
+            card,
+            anim.side_shimmer_phase,
+            side_glow,
+            !has_main && !touch_mode,
+            x,
+            cy,
+        );
         cy += h + 3.0;
-    }
-    if hud.active_main_card.is_some() || hud.active_side_card.is_some() {
-        // The key that opens the quest journal (dynamically read from player's keybind!).
-        let label = "Journal";
-        let key = crate::keybinds::key_badge(crate::keybinds::KEY_QUESTS);
-        let lw = draw.text_width(label);
-        let kw = (draw.text_width(&key) + 6.0).max(11.0);
-        let kx = sw - 4.0 - lw - 4.0 - kw;
-        draw.fill([kx, cy, kw, 11.0], 0xFF8A_93A8);
-        draw.fill([kx + 1.0, cy + 1.0, kw - 2.0, 9.0], 0xFF14_1824);
-        let tx = kx + ((kw - draw.text_width(&key)) * 0.5).floor();
-        draw.text(&key, [tx, cy + 2.0], BX_TEXT_WHITE, false);
-        draw.text(label, [sw - 4.0 - lw, cy + 2.0], BX_TEXT_WHITE, true);
-        cy += 14.0;
     }
     cy
 }
 
 /// The "mission accomplished" banner, top centre, while `anim.banner_ticks` runs.
+#[allow(dead_code)]
 pub fn render_banner(host: &dyn ClientHost, draw: &mut dyn DrawContext, anim: &QuestHudAnim) {
+    render_banner_in_lane(host, draw, anim, 1, 0.0);
+}
+
+/// The "mission accomplished" banner centered inside `[0 .. sw - right_reserve]`.
+pub fn render_banner_in_lane(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    anim: &QuestHudAnim,
+    core_tier: u32,
+    right_reserve: f32,
+) {
     let Some(banner) = anim.banner.as_ref().filter(|_| anim.banner_ticks > 0) else {
         return;
     };
     let fr = is_french(host);
     let [sw, _] = draw.size();
+    let lane_w = (sw - right_reserve).max(160.0);
     let age = f32::from(BANNER_TICKS - anim.banner_ticks);
     let left = f32::from(anim.banner_ticks);
     // In over 6 ticks, out over 12.
     let alpha = (age / 6.0).min(1.0).min(left / 12.0);
     let slide = (1.0 - (age / 7.0).min(1.0)).powi(2) * -10.0;
-    let accent = if banner.is_side { BX_CYAN } else { BX_AMBER };
+    let accent = if banner.is_side { BX_CYAN } else { era_monitor_accent(core_tier) };
     let ink = if banner.is_side { 0xFF06_1E26 } else { INK };
     let has_next = !banner.is_side && !banner.next_id.is_empty();
     let has_more = banner.more > 0;
-    let w = 204.0_f32.min(sw - 16.0);
+    let w = 204.0_f32.min(lane_w - 12.0);
     let next_label = word("next", fr);
     let next_title = if has_next { quest_title(&banner.next_id, "", &banner.next_title_fr, fr) } else { String::new() };
     let next_inline = draw.text_width(next_label) + 5.0 + draw.text_width(&next_title) <= w - 12.0;
@@ -907,7 +1133,7 @@ pub fn render_banner(host: &dyn ClientHost, draw: &mut dyn DrawContext, anim: &Q
         (true, false) => 22.0,
     };
     let h = 59.0 + next_h + if has_more { 10.0 } else { 0.0 };
-    let x = ((sw - w) * 0.5).floor();
+    let x = ((lane_w - w) * 0.5).max(4.0).floor();
     let base_y = if horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH {
         38.0
     } else {
@@ -999,6 +1225,21 @@ pub fn render_target_marker(
     cards_bottom: f32,
     tick: u32,
 ) {
+    render_target_marker_with_right(host, draw, hud, view, cards_bottom, CARD_W, false, tick);
+}
+
+/// Variant of [`render_target_marker`] that respects a full-height pinned right sidebar (`right_full_height`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_target_marker_with_right(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    hud: &HudSync,
+    view: TargetView,
+    cards_bottom: f32,
+    right_blocked_w: f32,
+    right_full_height: bool,
+    tick: u32,
+) {
     let Some(wp) = hud.world_overlay.quest_waypoint.as_ref() else {
         return;
     };
@@ -1026,21 +1267,26 @@ pub fn render_target_marker(
         let pad = if near { 12.0 } else { 0.0 };
         let rest = fit(draw, &rest, (sw * 0.5 - lead_w - pad - 20.0).max(30.0));
         let w = 5.0 + pad + lead_w + 6.0 + draw.text_width(&rest) + 5.0;
-        let mut x = (at[0] - w * 0.5).round().clamp(4.0, sw - w - 4.0);
+        let max_x = if right_full_height {
+            (sw - right_blocked_w - 6.0 - w).max(4.0)
+        } else {
+            (sw - w - 4.0).max(4.0)
+        };
+        let mut x = (at[0] - w * 0.5).round().clamp(4.0, max_x);
         let y = (at[1] - 15.0).round().clamp(16.0, sh - 60.0);
         // Never over the quest cards.
-        if y < cards_bottom && x + w > sw - CARD_W - 8.0 {
-            x = sw - CARD_W - 8.0 - w;
+        if !right_full_height && y < cards_bottom && x + w > sw - right_blocked_w - 8.0 {
+            x = (sw - right_blocked_w - 8.0 - w).max(4.0);
         }
-        draw.fill([x - 1.0, y - 1.0, w + 2.0, 15.0], BX_AMBER);
-        draw.fill([x, y, w, 13.0], 0xF00E_1220);
+        draw.fill([x - 1.0, y - 1.0, w + 2.0, 15.0], era_monitor_accent(hud.core_tier));
+        draw.fill([x, y, w, 13.0], HUD_MON_BG);
         let mut tx = x + 5.0;
         if near {
             let left_button = matches!(wp.step.verb, StepVerb::Mine | StepVerb::Chop | StepVerb::Harvest);
             draw_mouse(draw, tx, y + 1.5, left_button);
             tx += pad;
         }
-        draw.text(&lead, [tx, y + 3.0], BX_AMBER, true);
+        draw.text(&lead, [tx, y + 3.0], era_monitor_accent(hud.core_tier), true);
         draw.text(&rest, [tx + lead_w + 6.0, y + 3.0], BX_TEXT_WHITE, true);
         return;
     }
@@ -1050,21 +1296,27 @@ pub fn render_target_marker(
     let w = 5.0 + 11.0 + 4.0 + 12.0 + 3.0 + dw + 5.0;
     let h = 18.0;
     let nudge = ((tick as f32) * 0.35).sin().abs() * 2.0;
-    let x = if to_right { sw - w - 4.0 + nudge } else { 4.0 - nudge };
+    let x = if to_right {
+        let right_edge = if right_full_height { sw - right_blocked_w - 4.0 } else { sw };
+        (right_edge - w - 4.0 + nudge).max(4.0)
+    } else {
+        4.0 - nudge
+    };
     let mut y = (sh * 0.5 - h - 14.0).round();
-    if to_right && y < cards_bottom + 4.0 {
+    if to_right && !right_full_height && y < cards_bottom + 4.0 {
         y = cards_bottom + 4.0;
     }
-    draw.fill([x - 1.0, y - 1.0, w + 2.0, h + 2.0], BX_AMBER);
-    draw.fill([x, y, w, h], 0xF00E_1220);
+    let accent = era_monitor_accent(hud.core_tier);
+    draw.fill([x - 1.0, y - 1.0, w + 2.0, h + 2.0], accent);
+    draw.fill([x, y, w, h], HUD_MON_BG);
     let (chev_x, icon_x, text_x) = if to_right {
         (x + w - 5.0 - 10.0, x + 5.0, x + 5.0 + 12.0 + 3.0)
     } else {
         (x + 5.0, x + 5.0 + 11.0 + 4.0, x + 5.0 + 11.0 + 4.0 + 12.0 + 3.0)
     };
-    draw_chevrons(draw, chev_x, y + 4.0, to_right, BX_AMBER);
+    draw_chevrons(draw, chev_x, y + 4.0, to_right, accent);
     draw_item_id(host, draw, &words.icon, [icon_x, y + 3.0], 12.0);
-    draw.text(&dist_txt, [text_x, y + 5.0], BX_AMBER, true);
+    draw.text(&dist_txt, [text_x, y + 5.0], accent, true);
 }
 
 /// Marks the hotbar slot that holds what the step needs in hand: an amber frame round the slot
@@ -1238,5 +1490,36 @@ mod tests {
             assert!(!QuestStep::hint_en(key).is_empty(), "{key}");
             assert!(!hint_word(key, true).is_empty() && !hint_word(key, false).is_empty(), "{key}");
         }
+    }
+
+    #[test]
+    fn fluid_ribbon_easing_and_sentence_case_behave_smoothly() {
+        let mut anim = QuestHudAnim {
+            slide_in: 0.0,
+            shimmer_phase: 0.0,
+            ..Default::default()
+        };
+        anim.advance_dt(0.05, 0.5, Some(3.0));
+        assert!(anim.progress_display > 0.0 && anim.progress_display < 0.5);
+        assert!(anim.slide_in > 0.0 && anim.slide_in < 1.0);
+        assert!(anim.shimmer_phase > 0.0 && anim.shimmer_phase < 1.0);
+        assert_eq!(anim.angle_display, Some(3.0));
+
+        // Shortest-arc wrap across +PI -> -PI should move positively past PI, not backwards through 0
+        anim.advance_dt(0.05, 0.5, Some(-3.0));
+        assert!(anim.angle_display.unwrap().abs() > 2.8);
+
+        for _ in 0..40 {
+            anim.advance_dt(0.05, 1.0, Some(0.0));
+        }
+        assert!((anim.progress_display - 1.0).abs() < 1e-3);
+        assert_eq!(anim.slide_in, 1.0);
+        assert_eq!(anim.shimmer_phase, 1.0);
+
+        let w = StepWords {
+            verb: "FABRIQUER ×2".into(),
+            ..StepWords::default()
+        };
+        assert_eq!(verb_sentence_case(&w), "Fabriquer ×2");
     }
 }

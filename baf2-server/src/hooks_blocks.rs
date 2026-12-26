@@ -46,8 +46,19 @@ impl Baf2Engine {
             return Flow::Cancel;
         }
 
-        // 1. Protect Homestead Core
-        if block_id == "baf2:homestead_core" {
+        // Mark StaffInspection dirty when an Admin edits with Edit Override on an inspected island
+        if dim_id == DIM_ISLANDS {
+            let mut rt = self.runtime.lock().unwrap();
+            if let Some((isl_id, _)) = rt.slots.island_at_world_pos(pos)
+                && rt.slots.is_slot_inspecting(isl_id)
+            {
+                let isl_owned = isl_id.to_owned();
+                rt.slots.mark_inspection_dirty(&isl_owned);
+            }
+        }
+
+        // 1. Protect Homestead Core on survival islands (Admin Lab allows breaking test cores)
+        if block_id == "baf2:homestead_core" && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB {
             let mut rt = self.runtime.lock().unwrap();
             set_toast(&mut rt, uuid, "Le Homestead Core est indestructible.");
             push_hud_sync(host, level, &mut rt, player);
@@ -134,6 +145,10 @@ impl Baf2Engine {
                 record_quest_event_by(&mut rt, player, QuestEvent::CometHeartBroken);
             }
             rt.machines.remove(&pos);
+            rt.slot_stats_tick = 0;
+            if reactor::is_nuclear_block(&block_id) {
+                rt.reactor_detect_cache.clear();
+            }
             rt.holograms.remove(host, pos);
             let recovered_belt = rt.belts.clear_tile(host, pos);
             for rid in recovered_belt {
@@ -145,6 +160,9 @@ impl Baf2Engine {
             {
                 give_item(host, player, &silo.item, silo.count);
             }
+            rt.live.draw_per_s.remove(&pos);
+            rt.live.visuals.remove(&pos);
+            rt.live.forge_deliveries.remove(&pos);
             rt.last_silo_visual.remove(&pos);
             rt.last_pipe_visual.remove(&pos);
             rt.last_tank_visual.remove(&pos);
@@ -336,8 +354,31 @@ impl Baf2Engine {
         if is_wilds_dimension(&dim_id) {
             return Flow::Cancel;
         }
+        // Admin Lab (`DIM_ADMIN_LAB`): allow full BAF2 machine/belt/silo/bench placement & orientation
+        // without enforcing survival 192×192 slot borders, machine caps, or survival achievements!
+        if dim_id == horizon_baf2_proto::DIM_ADMIN_LAB {
+            if block_id.starts_with("baf2:") {
+                let mut rt = self.runtime.lock().unwrap();
+                rt.pending_placed_blocks.push((
+                    dim_id,
+                    pos,
+                    block_id,
+                    is_forward_placed_logistics(&event.state.block().id(&*host)),
+                ));
+            }
+            return Flow::Continue;
+        }
         if dim_id != DIM_ISLANDS {
             return Flow::Continue;
+        }
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            if let Some((isl_id, _)) = rt.slots.island_at_world_pos(pos)
+                && rt.slots.is_slot_inspecting(isl_id)
+            {
+                let isl_owned = isl_id.to_owned();
+                rt.slots.mark_inspection_dirty(&isl_owned);
+            }
         }
         // P0-16: Prevent multi-block beds/doors and directional hoppers/dispensers/pistons from
         // extending or pointing across the `192×192` slot cell border or above `Y = 255`.
@@ -416,8 +457,12 @@ impl Baf2Engine {
         // Queue post-placement finalization for exact-same-tick `ServerTickEnd` (AFTER Horizon writes `event.state`!):
         // Registers in `rt.machines` ONLY once the block is genuinely committed (prevents phantom pipe respawns!),
         // and handles 180-deg forward flip for belts/loaders, exhaustive L-corner joining, BlockEntities, fluids & silos!
-        rt.pending_placed_blocks
-            .push((pos, block_id.clone(), is_forward_placed_logistics(&block_id)));
+        rt.pending_placed_blocks.push((
+            DIM_ISLANDS.to_owned(),
+            pos,
+            block_id.clone(),
+            is_forward_placed_logistics(&block_id),
+        ));
         // Modded BAF2 placement achievements (`ADR-0012`)
         if let Some(p) = acting_player {
             if block_id == "baf2:conveyor_belt" || block_id == "baf2:express_belt" {
@@ -612,9 +657,9 @@ impl Baf2Engine {
             return Flow::Cancel;
         }
 
-        // 0. DEPOSIT SEED PLANTING (strictly on own `DIM_ISLANDS` slot, never overwriting machines/Core `P0-13`!)
+        // 0. DEPOSIT SEED PLANTING (on own `DIM_ISLANDS` slot or `DIM_ADMIN_LAB`, never overwriting machines/Core `P0-13`!)
         if let Some(deposit_block) = recipes::seed_to_deposit(&held_id) {
-            if dim_id != DIM_ISLANDS {
+            if dim_id != DIM_ISLANDS && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB {
                 let mut rt = self.runtime.lock().unwrap();
                 set_toast(&mut rt, event.click.player, "Plantez vos graines de gisement sur votre île !");
                 push_hud_sync(host, level, &mut rt, player);
@@ -727,9 +772,11 @@ impl Baf2Engine {
                     event.click.player,
                     format!("Gisement plante : {} !", short_name(deposit_block)),
                 );
-                record_quest_event_by(&mut rt, player, QuestEvent::DepositSeedPlanted);
-                if held_id == "baf2:deposit_seed_voltite" {
-                    record_quest_event_by(&mut rt, player, QuestEvent::VoltiteSeedPlanted);
+                if dim_id == DIM_ISLANDS {
+                    record_quest_event_by(&mut rt, player, QuestEvent::DepositSeedPlanted);
+                    if held_id == "baf2:deposit_seed_voltite" {
+                        record_quest_event_by(&mut rt, player, QuestEvent::VoltiteSeedPlanted);
+                    }
                 }
             }
             push_hud_sync(host, level, &mut rt, player);
@@ -739,7 +786,10 @@ impl Baf2Engine {
             return Flow::Cancel;
         }
 
-        if !block_id.starts_with("baf2:") && block_id != "minecraft:crafting_table" {
+        // Decorations use the ordinary placement/break path, after the island permission check.
+        if block_id.starts_with("baf2:workshop_")
+            || (!block_id.starts_with("baf2:") && block_id != "minecraft:crafting_table")
+        {
             return Flow::Continue;
         }
 
@@ -814,9 +864,16 @@ impl Baf2Engine {
                         BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE,
                     );
                     rt.machines.remove(&pos);
+            rt.slot_stats_tick = 0;
+            if reactor::is_nuclear_block(&block_id) {
+                rt.reactor_detect_cache.clear();
+            }
                     rt.holograms.remove(host, pos);
                     rt.last_pipe_visual.remove(&pos);
                     rt.last_tank_visual.remove(&pos);
+                    rt.live.draw_per_s.remove(&pos);
+                    rt.live.visuals.remove(&pos);
+                    rt.live.forge_deliveries.remove(&pos);
                     rt.last_silo_visual.remove(&pos);
                     rt.persisted.fluid_tank_stored.remove(&pos);
                     let recovered_belt = rt.belts.clear_tile(host, pos);
@@ -892,7 +949,9 @@ impl Baf2Engine {
                     event.click.player,
                     UiAction::RotateBlock { pos },
                 );
-                if block_id == "baf2:coolant_mixer" || block_id == "baf2:water_pump" {
+                if dim_id == DIM_ISLANDS
+                    && (block_id == "baf2:coolant_mixer" || block_id == "baf2:water_pump")
+                {
                     recompute_fluid_networks(host, level, &mut rt, 0.0);
                 }
             }
@@ -965,6 +1024,7 @@ impl Baf2Engine {
                 give_item(host, player, &block_id, 1);
                 let mut rt = self.runtime.lock().unwrap();
                 rt.machines.insert(pos, new_bid.into());
+                rt.slot_stats_tick = 0;
                 if new_bid == "baf2:dense_silo" {
                     sync_silo_visual(host, level, &mut rt, pos);
                 }
@@ -1388,10 +1448,11 @@ impl Baf2Engine {
                         });
                 if landed_in_wilds {
                     consume_one_from_selected_slot(host, player);
+                    let caller_wuid = islands_hub::wilds_profile_uid(&rt, event.click.player);
                     rt.falling_comets.push(FallingComet {
                         seed: wilds_seed,
                         heart: [cx, cy + 2, cz],
-                        caller: event.click.player,
+                        caller: caller_wuid,
                     });
                     let beam_exp = rt.tick + 2400;
                     rt.comet_beams.push((wilds_dim, [cx as f64 + 0.5, cy as f64 + 3.0, cz as f64 + 0.5], beam_exp));
@@ -1402,11 +1463,31 @@ impl Baf2Engine {
                 Flow::Cancel
             }
             "baf2:mob_cage" => {
-                // D-BETA-06: Require capturing a REAL nearby living creature entity (never empty air!).
+                // D-BETA-06: Require capturing a REAL nearby living creature entity (never empty air!),
+                // and block capturing mobs in Hub or on read-only visited islands (`anti-grief`)!
+                if dim_id == DIM_HUB || dim_id == DIM_WILDS_TRANSIT {
+                    set_toast(&mut rt, event.click.player, "Mob Cage : désactivée au Hub.");
+                    push_hud_sync(host, level, &mut rt, player);
+                    *event.cancellation_result = InteractionResult::Fail;
+                    return Flow::Cancel;
+                }
                 let Some(ppos) = entity.position(&*host) else {
                     *event.cancellation_result = InteractionResult::Fail;
                     return Flow::Cancel;
                 };
+                if dim_id == DIM_ISLANDS {
+                    let p_bp = [ppos[0].floor() as i32, ppos[1].floor() as i32, ppos[2].floor() as i32];
+                    if self.can_edit_pos_with_rt(&*host, level, &rt, player, p_bp).is_err() {
+                        set_toast(
+                            &mut rt,
+                            event.click.player,
+                            "Mob Cage : capture interdite sur une île en visite (lecture seule).",
+                        );
+                        push_hud_sync(host, level, &mut rt, player);
+                        *event.cancellation_result = InteractionResult::Fail;
+                        return Flow::Cancel;
+                    }
+                }
                 let min = [ppos[0] - 5.0, ppos[1] - 2.5, ppos[2] - 5.0];
                 let max = [ppos[0] + 5.0, ppos[1] + 3.5, ppos[2] + 5.0];
                 let mut best: Option<(EntityRef, &'static str, f64, bool)> = None;
@@ -1746,9 +1827,9 @@ impl Baf2Engine {
                                         continue;
                                     }
                                 }
-                                let iid = stack.item().id(&*host);
                                 let cnt = stack.count();
-                                if give_item(host, player, &iid, cnt) {
+                                // Preserve exact stack durability (`give_stack`) so Pull Charm can never free-repair worn tools!
+                                if player.give_stack(host, stack).is_ok() {
                                     let _ = e.discard(host);
                                     pulled += cnt;
                                 }

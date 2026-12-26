@@ -10,6 +10,7 @@ pub mod patch_notes;
 pub mod wilds_map;
 
 pub mod achievements;
+pub mod islands;
 pub mod machines;
 pub mod protocol;
 pub mod quests;
@@ -18,6 +19,7 @@ pub mod tiers;
 pub mod wilds;
 
 pub use achievements::*;
+pub use islands::*;
 pub use machines::*;
 pub use protocol::*;
 pub use quests::*;
@@ -350,21 +352,28 @@ mod tests {
     #[test]
     fn recipes_cover_all_five_benches_and_phase_gating() {
         assert_eq!(recipes_for_bench("minecraft:crafting_table").len(), 23);
-        assert_eq!(recipes_for_bench("baf2:machine_bench").len(), 47);
+        assert_eq!(recipes_for_bench("baf2:machine_bench").len(), 55);
         assert_eq!(recipes_for_bench("baf2:parts_bench").len(), 15);
-        assert_eq!(recipes_for_bench("baf2:tool_bench").len(), 26);
+        assert_eq!(recipes_for_bench("baf2:tool_bench").len(), 41);
+        assert_eq!(
+            recipes_for_bench("baf2:tool_bench")
+                .iter()
+                .filter(|r| r.id.starts_with("repair_"))
+                .count(),
+            15
+        );
         assert_eq!(recipes_for_bench("baf2:atomic_bench").len(), 17);
         assert_eq!(ASSEMBLER_TARGETS.len(), 30);
         assert_eq!(WILDS_BIOMES.len(), 7);
         assert_eq!(MAIN_QUESTS.len(), 63);
         assert_eq!(SIDE_QUESTS.len(), 26);
         assert_eq!(SYNTHESIZER_PLANTS.len(), 36);
-        // Phase 1 hides later crafts cleanly; Tier 15 unlocks all 47 machine recipes!
+        // Phase 1 hides later crafts cleanly; Tier 15 unlocks all 55 machine recipes!
         let p1_machines = recipes_for_bench_unlocked("baf2:machine_bench", 1);
         let p15_machines = recipes_for_bench_unlocked("baf2:machine_bench", MAX_CORE_TIER);
         assert!(p1_machines.len() < p15_machines.len());
         assert!(p1_machines.iter().all(|r| r.min_tier == 1));
-        assert_eq!(p15_machines.len(), 47);
+        assert_eq!(p15_machines.len(), 55);
         assert_eq!(classify_block("minecraft:crafting_table"), BlockCategory::CraftingTable);
         assert_eq!(classify_block("minecraft:water"), BlockCategory::Vanilla);
         assert_eq!(classify_block("baf2:graphite_block"), BlockCategory::ReactorPart);

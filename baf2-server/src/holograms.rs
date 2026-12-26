@@ -556,6 +556,9 @@ mod tests {
             power,
             member_count: 1,
             allow_visitors: true,
+            access_mode: horizon_baf2_proto::IslandAccessMode::Request,
+            icon_item: horizon_baf2_proto::DEFAULT_ISLAND_ICON_ITEM.into(),
+            tagline: String::new(),
             grid_x: 0,
             grid_z: 0,
         }

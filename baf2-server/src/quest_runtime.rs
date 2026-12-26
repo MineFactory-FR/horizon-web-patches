@@ -7,6 +7,13 @@ pub(crate) fn is_player_on_sandbox(_rt: &FactoryRuntime, _uuid: u128) -> bool {
 }
 
 pub(crate) fn effective_tier_for_player(rt: &FactoryRuntime, uuid: u128) -> u32 {
+    if rt
+        .player_dims
+        .get(&uuid)
+        .is_some_and(|d| d == horizon_baf2_proto::DIM_ADMIN_LAB)
+    {
+        return MAX_CORE_TIER;
+    }
     rt.player_progress(uuid).core_tier.max(1)
 }
 

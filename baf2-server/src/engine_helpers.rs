@@ -490,6 +490,19 @@ impl Baf2Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn enqueue_island_load_for_inspection(
+        &self,
+        host: &mut dyn ServerHost,
+        rt: &mut FactoryRuntime,
+        island_id: &str,
+        slot: SlotCoord,
+        db: &world_db::WorldDb,
+        db_row: Option<&world_db::WorldIslandRow>,
+    ) {
+        let _ = self.enqueue_island_load_inner(host, rt, island_id, slot, db, db_row, None, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_island_load_with_focus(
         &self,
         host: &mut dyn ServerHost,
@@ -499,6 +512,30 @@ impl Baf2Engine {
         db: &world_db::WorldDb,
         db_row: Option<&world_db::WorldIslandRow>,
         priority_local_xz: Option<[i32; 2]>,
+    ) -> Option<multiplayer::OfflineCatchupResult> {
+        self.enqueue_island_load_inner(
+            host,
+            rt,
+            island_id,
+            slot,
+            db,
+            db_row,
+            priority_local_xz,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_island_load_inner(
+        &self,
+        host: &mut dyn ServerHost,
+        rt: &mut FactoryRuntime,
+        island_id: &str,
+        slot: SlotCoord,
+        db: &world_db::WorldDb,
+        db_row: Option<&world_db::WorldIslandRow>,
+        priority_local_xz: Option<[i32; 2]>,
+        skip_offline_catchup: bool,
     ) -> Option<multiplayer::OfflineCatchupResult> {
         let voxel_snap = db
             .load_island_voxel_blob(island_id)
@@ -538,7 +575,8 @@ impl Baf2Engine {
             .insert(island_id.to_owned(), preview_progress);
 
         let now = world_db::unix_now();
-        let catchup = if logic_snap.progress.last_saved_unix > 0
+        let catchup = if !skip_offline_catchup
+            && logic_snap.progress.last_saved_unix > 0
             && now > logic_snap.progress.last_saved_unix + 60
         {
             let offline_secs = (now - logic_snap.progress.last_saved_unix) as u64;
@@ -1111,6 +1149,19 @@ impl Baf2Engine {
         actor: PlayerRef,
         target_name: &str,
     ) {
+        let mut rt = self.runtime.lock().unwrap();
+        self.kick_visitor_from_island_with_rt(host, overworld, &mut rt, actor, target_name);
+    }
+
+    /// Same as [`Self::kick_visitor_from_island`] when `self.runtime` is already locked.
+    pub(crate) fn kick_visitor_from_island_with_rt(
+        &self,
+        host: &mut dyn ServerHost,
+        overworld: LevelRef,
+        rt: &mut FactoryRuntime,
+        actor: PlayerRef,
+        target_name: &str,
+    ) {
         let clean = target_name.trim();
         if clean.is_empty() {
             let _ = actor.tell(host, Text::literal("[Île] Usage : /visit kick <joueur>"));
@@ -1131,7 +1182,6 @@ impl Baf2Engine {
             let _ = actor.tell(host, Text::literal("[Île] Vous ne pouvez pas vous expulser vous-même."));
             return;
         }
-        let mut rt = self.runtime.lock().unwrap();
         let my_slot = rt.slot_for_player(actor.uuid());
         let my_isl = rt.player_home_island.get(&actor.uuid()).cloned();
         let vis_isl = rt.player_home_island.get(&visitor.uuid()).cloned();
@@ -1155,7 +1205,7 @@ impl Baf2Engine {
             return;
         }
         let vname = visitor.name(&*host).unwrap_or_else(|| clean.to_owned());
-        self.execute_teleport_home_now(host, overworld, &mut rt, visitor);
+        self.execute_teleport_home_now(host, overworld, rt, visitor);
         let _ = visitor.tell(
             host,
             Text::literal("[Visite] Vous avez été renvoyé sur votre île par le propriétaire."),
@@ -1164,6 +1214,7 @@ impl Baf2Engine {
             host,
             Text::literal(format!("[Île] {vname} a été renvoyé sur son île.")),
         );
+        set_toast(rt, actor.uuid(), format!("{vname} expulsé de l'île."));
     }
 
     /// Detaches `member_uuid_dashed` from any resident island slot, aborting incomplete loads and

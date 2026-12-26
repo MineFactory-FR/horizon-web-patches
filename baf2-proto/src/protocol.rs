@@ -153,8 +153,28 @@ pub struct TerminalSnapshot {
     pub entries: Vec<TerminalEntry>,
 }
 
+/// Result of the last simulated step. A partially completed recipe can be stalled.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineActivity {
+    #[default]
+    Idle,
+    Running,
+    NoPower,
+    NoInput,
+    OutputFull,
+    Paused,
+    Danger,
+    Low,
+    Mid,
+    High,
+    Full,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BlockSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<MachineActivity>,
     pub pos: [i32; 3],
     pub block_id: String,
     pub display_name: String,
@@ -230,6 +250,33 @@ pub struct BlockSnapshot {
     /// What the machine makes of `input_item`, and how many at a time.
     #[serde(default)]
     pub product: Option<(String, u32)>,
+}
+
+/// Visual rank badge & rail accent for a living mob under the player's crosshair.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MobWailaRank {
+    #[default]
+    Passive,
+    Hostile,
+    Elite,
+    Boss,
+}
+
+/// Sober, name-free WAILA snapshot for a living mob under the crosshair.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MobWailaSnapshot {
+    pub health: u32,
+    pub max_health: u32,
+    #[serde(default)]
+    pub rank: MobWailaRank,
+    /// True when the mob already renders a native top-center BossBar (Wilds Boss):
+    /// client shifts cleanly underneath and previews loot icons without duplicating HP.
+    #[serde(default)]
+    pub has_boss_bar: bool,
+    /// Up to 3 iconic item IDs previewing the mob's key drops.
+    #[serde(default)]
+    pub loot_items: Vec<String>,
 }
 
 /// Authoritative server -> client HUD + WAILA + Open Panel snapshot (`baf2:sync`).
@@ -400,6 +447,28 @@ pub struct HudSync {
     /// True when the connected player is using a temporary Guest session (`D-BETA-08` subtle save nudge).
     #[serde(default)]
     pub is_guest: bool,
+    /// Authoritative active island ID for the connected player (`ADR-0021`).
+    #[serde(default)]
+    pub active_island_id: String,
+    /// Authoritative custom display name of the player's active island (`ADR-0021`).
+    #[serde(default)]
+    pub active_island_name: String,
+    /// Number of actionable pending `/visit` and `/tpa` requests waiting for this player (`ADR-0021`).
+    #[serde(default)]
+    pub pending_social_requests: u8,
+    /// Number of unclaimed recovery chests waiting for this player (`ADR-0021`).
+    #[serde(default)]
+    pub unclaimed_recovery_batches: u16,
+    /// Rich on-demand payload for the revamped `(B)` console (`None` during normal 2 Hz ticks).
+    #[serde(default)]
+    pub island_hub: Option<IslandHubSnapshot>,
+    /// Sober, name-free WAILA snapshot for the living mob currently under the crosshair.
+    #[serde(default)]
+    pub waila_mob: Option<MobWailaSnapshot>,
+    /// Peak temperature (`°C`) of any running overheating Nuclear Reactor on the player's home
+    /// island (`0` when all reactors are safe or offline) for global exception-driven HUD alerts.
+    #[serde(default)]
+    pub reactor_overheat_temp: u16,
 }
 
 /// Authoritative server -> client edit permission hint so the client never flashes ghost
@@ -492,6 +561,9 @@ pub struct PlayerProfileSnapshot {
 pub enum UiAction {
     HoverPos {
         pos: Option<[i32; 3]>,
+    },
+    HoverEntity {
+        entity_id: Option<u32>,
     },
     InteractBlock {
         pos: [i32; 3],
@@ -743,6 +815,72 @@ pub enum UiAction {
     /// Toggles own island visitor privacy (`public` / `private`) from own profile.
     SocialSetIslandPrivacy {
         public: bool,
+    },
+    /// Requests the rich on-demand `(B)` Island Hub snapshot (`ADR-0021`).
+    RequestIslandHub,
+    /// Switches the player's active profile to `island_id` (atomic inventory swap + TP, `ADR-0021`).
+    SwitchIslandById {
+        island_id: String,
+    },
+    /// Creates a brand-new island profile within the player's quota (`ADR-0021`).
+    CreateNewIsland {
+        name: String,
+        access_mode: IslandAccessMode,
+        icon_item: String,
+        tagline: String,
+    },
+    /// Updates name, native item emblem, and optional tagline on an owned island (`ADR-0021`).
+    UpdateIslandMeta {
+        island_id: String,
+        name: String,
+        icon_item: String,
+        tagline: String,
+    },
+    /// Sets one of the 3 explicit visitor access modes (`private | request | open`) on an owned island.
+    SetIslandAccessMode {
+        island_id: String,
+        access_mode: IslandAccessMode,
+    },
+    /// Deletes a solo owned island (auto-snapshot + cooldown + profile inventory purge, `ADR-0021`).
+    DeleteIsland {
+        island_id: String,
+    },
+    /// Resets the player's last remaining owned island to fresh Tier 1 (`ADR-0021`).
+    ResetIsland {
+        island_id: String,
+    },
+    /// Transfers ownership of an owned Co-op island to an existing Co-op member (`ADR-0021`).
+    TransferIslandOwnership {
+        island_id: String,
+        target_name: String,
+    },
+    /// Joins a Co-op island using an invite code directly from `(B)` (`ADR-0021`).
+    JoinCoopCode {
+        code: String,
+    },
+    /// Leaves a specific joined Co-op island (`ADR-0021`).
+    LeaveCoopIsland {
+        island_id: String,
+    },
+    /// Revokes an active Co-op invite code on the player's owned island (`ADR-0021`).
+    RevokeCoopInvite {
+        code: String,
+    },
+    /// Accepts or declines a pending `/visit`, `/tpa`, or `/tpahere` request in 1 click (`ADR-0021`).
+    RespondSocialRequest {
+        kind: String,
+        requester_name: String,
+        accept: bool,
+    },
+    /// Kicks a live non-member visitor from the player's active island (`ADR-0021`).
+    KickIslandVisitor {
+        target_name: String,
+    },
+    /// Claims waiting recovery chest items in 1 click from `(B)` (`ADR-0021`).
+    ClaimRecoveryChest,
+    /// Visits an island from `(B) Voyages` (direct read-only TP if `Open` & loaded, else `/visit` request).
+    VisitIslandById {
+        island_id: String,
     },
     /// Staff & Admin Lab control action (`ADR-0018`, server verifies authoritative `StaffRole`).
     Admin(AdminUiAction),

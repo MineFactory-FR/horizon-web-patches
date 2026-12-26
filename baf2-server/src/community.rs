@@ -256,6 +256,22 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         sandbox_only: false,
     },
     CommandHelpEntry {
+        root: "support",
+        usage: "/support",
+        category: "Communauté",
+        summary: "Soutenir Minefactory (100 % non-P2W · lien minefactory.fr/support/)",
+        min_role: ROLE_PLAYER,
+        sandbox_only: false,
+    },
+    CommandHelpEntry {
+        root: "badge",
+        usage: "/badge [on|off]",
+        category: "Communauté",
+        summary: "Afficher ou masquer votre badge cosmétique [Fondateur] en chat",
+        min_role: ROLE_PLAYER,
+        sandbox_only: false,
+    },
+    CommandHelpEntry {
         root: "help",
         usage: "/help [page]",
         category: "Progression",
@@ -400,6 +416,12 @@ pub const PLAYER_ALLOWED_ROOTS: &[&str] = &[
     "rd",
     "report",
     "discord",
+    "support",
+    "soutenir",
+    "donate",
+    "badge",
+    "fondateur",
+    "founder",
     "help",
 ];
 
@@ -572,6 +594,77 @@ pub struct SocialManager {
 }
 
 impl SocialManager {
+    /// Lists all unexpired incoming `/visit` (for host or shared active island) and `/tpa`/`/tpahere`
+    /// requests actionable in 1 click inside `(B) Équipe & Accès` (`ADR-0021`).
+    pub fn list_pending_requests_for(
+        &self,
+        target_uuid: u128,
+        active_island_id: Option<&str>,
+        tick: u64,
+    ) -> Vec<horizon_baf2_proto::PendingSocialRequestView> {
+        let mut out = Vec::new();
+        for r in &self.visit_requests {
+            if tick >= r.expires_tick {
+                continue;
+            }
+            let for_me = r.host_player == target_uuid
+                || active_island_id.is_some_and(|aid| aid == r.island_id);
+            if for_me {
+                out.push(horizon_baf2_proto::PendingSocialRequestView {
+                    kind: "visit".to_owned(),
+                    requester_name: r.requester_name.clone(),
+                    expires_in_secs: r.expires_tick.saturating_sub(tick) / 20,
+                });
+            }
+        }
+        for r in &self.tpa_requests {
+            if tick >= r.expires_tick {
+                continue;
+            }
+            if r.target == target_uuid {
+                out.push(horizon_baf2_proto::PendingSocialRequestView {
+                    kind: if r.here { "tpahere" } else { "tpa" }.to_owned(),
+                    requester_name: r.sender_name.clone(),
+                    expires_in_secs: r.expires_tick.saturating_sub(tick) / 20,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn count_pending_requests_for(
+        &self,
+        target_uuid: u128,
+        active_island_id: Option<&str>,
+        tick: u64,
+    ) -> u8 {
+        self.list_pending_requests_for(target_uuid, active_island_id, tick)
+            .len()
+            .min(u8::MAX as usize) as u8
+    }
+
+    /// Takes a matching pending `/visit` request addressed either directly to `host_player` OR to
+    /// their active Co-op `island_id` so Co-op partners can also approve visits from `(B)`.
+    pub fn take_visit_for_host_or_island(
+        &mut self,
+        host_player: u128,
+        active_island_id: Option<&str>,
+        requester_name: Option<&str>,
+        tick: u64,
+    ) -> Option<PendingVisitRequest> {
+        self.gc_expired(tick);
+        let needle = requester_name.map(|s| s.trim().to_ascii_lowercase());
+        let idx = self.visit_requests.iter().rposition(|r| {
+            let matches_host = r.host_player == host_player
+                || active_island_id.is_some_and(|aid| aid == r.island_id);
+            matches_host
+                && needle
+                    .as_deref()
+                    .is_none_or(|n| n.is_empty() || r.requester_name.to_ascii_lowercase() == n)
+        })?;
+        Some(self.visit_requests.remove(idx))
+    }
+
     pub fn gc_expired(&mut self, tick: u64) -> (Vec<PendingVisitRequest>, Vec<PendingTpaRequest>) {
         let mut exp_v = Vec::new();
         self.visit_requests.retain(|r| {

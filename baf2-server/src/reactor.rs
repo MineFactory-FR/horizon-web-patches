@@ -267,6 +267,8 @@ pub struct ReactorState {
     pub last_alarm_tick: u64,
     #[serde(default)]
     pub last_visual_active: bool,
+    #[serde(default)]
+    pub last_visual_danger: bool,
     /// Reactor Power slider `0..=100` (synced with `control_rods = 100 - power_pct`).
     #[serde(default = "default_power_pct")]
     pub power_pct: u8,
@@ -303,6 +305,7 @@ impl Default for ReactorState {
             waste_stored: 0,
             last_alarm_tick: 0,
             last_visual_active: false,
+            last_visual_danger: false,
             power_pct: 100,
             overdrive: false,
             heat_pct: 0,
@@ -1415,11 +1418,13 @@ pub fn sync_frame_active_visual(
     level: LevelRef,
     frames: &[[i32; 3]],
     active: bool,
+    danger: bool,
 ) {
-    let state_str = if active {
-        "baf2:reactor_frame[active=true]"
-    } else {
-        "baf2:reactor_frame[active=false]"
+    let state_str = match (active, danger) {
+        (true, true) => "baf2:reactor_frame[active=true,danger=true]",
+        (true, false) => "baf2:reactor_frame[active=true,danger=false]",
+        (false, true) => "baf2:reactor_frame[active=false,danger=true]",
+        (false, false) => "baf2:reactor_frame[active=false,danger=false]",
     };
     let Some(state_id) = host.block_state_id(state_str) else {
         return;

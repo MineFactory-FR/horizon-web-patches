@@ -169,8 +169,11 @@ fn is_official_discord_invite(after_prefix: &str) -> bool {
     code == OFFICIAL_DISCORD_INVITE_CODE
 }
 
-fn is_allowed_host(host: &str) -> bool {
-    let clean = host
+fn is_allowed_host(authority: &str) -> bool {
+    // Strip optional RFC 3986 `userinfo@` prefix so `https://minefactory.fr@evil.com` CANNOT
+    // masquerade as `minefactory.fr`!
+    let host_part = authority.rsplit('@').next().unwrap_or("");
+    let clean = host_part
         .split(':')
         .next()
         .unwrap_or("")
@@ -178,8 +181,28 @@ fn is_allowed_host(host: &str) -> bool {
     clean == "minefactory.fr" || clean.ends_with(".minefactory.fr")
 }
 
+const BLOCKED_SHORTENER_DOMAINS: &[&str] = &[
+    "bit.ly/",
+    "tinyurl.com/",
+    "t.co/",
+    "cutt.ly/",
+    "rb.gy/",
+    "is.gd/",
+    "ow.ly/",
+    "rebrand.ly/",
+    "shorturl.at/",
+    "grabify.link/",
+    "iplogger.org/",
+    "bitly.com/",
+];
+
 fn contains_blocked_external_link(raw: &str) -> bool {
     let low = raw.to_ascii_lowercase();
+    for shortener in BLOCKED_SHORTENER_DOMAINS {
+        if low.contains(shortener) {
+            return true;
+        }
+    }
     for invite_prefix in ["discord.gg/", "discord.com/invite/"] {
         let mut rest = low.as_str();
         while let Some(idx) = rest.find(invite_prefix) {
@@ -194,19 +217,22 @@ fn contains_blocked_external_link(raw: &str) -> bool {
         let mut rest = low.as_str();
         while let Some(idx) = rest.find(scheme) {
             let after = &rest[idx + scheme.len()..];
-            let host: String = after
+            let authority: String = after
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '/' && *c != '?' && *c != '#')
                 .collect();
-            let is_official_discord_url = (host == "discord.gg"
-                && after
-                    .strip_prefix("discord.gg/")
-                    .is_some_and(is_official_discord_invite))
-                || ((host == "discord.com" || host == "www.discord.com")
+            let has_userinfo = authority.contains('@');
+            let host = authority.rsplit('@').next().unwrap_or("");
+            let is_official_discord_url = !has_userinfo
+                && ((host == "discord.gg"
                     && after
-                        .strip_prefix(&format!("{host}/invite/"))
-                        .is_some_and(is_official_discord_invite));
-            if !is_allowed_host(&host) && !is_official_discord_url {
+                        .strip_prefix("discord.gg/")
+                        .is_some_and(is_official_discord_invite))
+                    || ((host == "discord.com" || host == "www.discord.com")
+                        && after
+                            .strip_prefix(&format!("{host}/invite/"))
+                            .is_some_and(is_official_discord_invite)));
+            if has_userinfo || (!is_allowed_host(&authority) && !is_official_discord_url) {
                 return true;
             }
             rest = after;
@@ -257,6 +283,19 @@ mod tests {
         ));
         assert!(matches!(
             cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "https://discord.gg/CSyzd2wRBZfake", 1010),
+            ChatDecision::Block { category: "link_filter", .. }
+        ));
+        // Anti-phishing: RFC 3986 `@` userinfo bypass and bare URL shorteners MUST be blocked
+        assert!(matches!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "check https://minefactory.fr@evil.com/steal", 1010),
+            ChatDecision::Block { category: "link_filter", .. }
+        ));
+        assert!(matches!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "free loot bit.ly/scam123", 1010),
+            ChatDecision::Block { category: "link_filter", .. }
+        ));
+        assert!(matches!(
+            cm.evaluate_message(u, "Bob", StaffRole::Player, None, 0, "grabify.link/xyz", 1010),
             ChatDecision::Block { category: "link_filter", .. }
         ));
         assert_eq!(

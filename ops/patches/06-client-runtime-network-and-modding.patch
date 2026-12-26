@@ -1118,6 +1118,104 @@ index e0bf5fc..c8a3b35 100644
      }
      /// One key event, the window's after it handled it or the control socket's: the mods'
      /// mappings bound to it hear it (`KeyMapping.set`, `KeyMapping.click`), then `input_key`
+diff --git a/crates/horizon-client/src/game/modding/native_visuals.rs b/crates/horizon-client/src/game/modding/native_visuals.rs
+index fe708b0..3e8c2f3 100644
+--- a/crates/horizon-client/src/game/modding/native_visuals.rs
++++ b/crates/horizon-client/src/game/modding/native_visuals.rs
+@@ -1,10 +1,12 @@
+ use super::Game;
++use super::dynamic_lights::TintKind;
+ use horizon_client::{dynamic_light, gizmos};
+ 
+ /// Non-particle requests survive a late particle clear. Select the combined nearest
+ /// lights only after particle extraction, so removed particles cannot displace them.
+ #[derive(Default)]
+ pub(super) struct FrameVisuals {
++    player_item_light: Option<mod_api::ColoredLight>,
+     item_lights: Vec<mod_api::ColoredLight>,
+     mod_lights: Vec<mod_api::ColoredLight>,
+ }
+@@ -23,7 +25,11 @@ impl FrameVisuals {
+                 game.particles
+                     .lights(entries, game.clock.camera_fraction() as f32)
+             });
+-        dynamic_light::select_colored(
++        let priority = self
++            .player_item_light
++            .map(|l| (l.at, l.rgb, l.radius, l.intensity));
++        dynamic_light::select_colored_with_priority(
++            priority,
+             self.mod_lights
+                 .into_iter()
+                 .map(|l| (l.at, l.rgb, l.radius, l.intensity))
+@@ -34,6 +40,7 @@ impl FrameVisuals {
+                         .map(|l| (l.at, l.rgb, l.radius, l.intensity)),
+                 ),
+             camera,
++            dynamic_light::MAX,
+         )
+     }
+ }
+@@ -54,24 +61,44 @@ impl Game<'_> {
+         lines: &mut Vec<gizmos::Line>,
+     ) -> FrameVisuals {
+         let mut visuals = FrameVisuals::default();
+-        // Held and dropped items whose block the pack's `[[lights]]` colour shine in that colour,
+-        // as far as their dynamic light reaches.
+-        if let Some(renderer) = self.renderer.as_ref().filter(|r| r.has_light_colors()) {
+-            for (source, item) in self.dynamic_light_sources(alpha) {
+-                let Some(color) = item.and_then(|i| renderer.light_color(i)) else {
+-                    continue;
+-                };
+-                let top = color[0].max(color[1]).max(color[2]);
+-                if source.level == 0 || top <= 0.0 {
+-                    continue;
++        // In Fancy mode, special held/dropped/entity light sources emit a subtle colored tint
++        // (respecting any resource-pack `[[lights]]` color override first). Fast & Off emit none.
++        if self.effective_dynamic_lights_mode().colored_tints() {
++            let pack_renderer = self.renderer.as_ref().filter(|r| r.has_light_colors());
++            let to_colored = |source: dynamic_light::Source, tint: TintKind<'_>| {
++                if source.level == 0 {
++                    return None;
+                 }
+-                let [r, g, b] = color.map(|c| (c / top * 255.0).round() as u32);
+-                visuals.item_lights.push(mod_api::ColoredLight::new(
++                let (rgb, intensity) = match tint {
++                    TintKind::Item(item) => {
++                        if let Some(color) = pack_renderer.and_then(|r| r.light_color(item)) {
++                            let top = color[0].max(color[1]).max(color[2]);
++                            if top <= 0.0 {
++                                return None;
++                            }
++                            let [r, g, b] = color.map(|c| (c / top * 255.0).round() as u32);
++                            (r << 16 | g << 8 | b, 1.0)
++                        } else {
++                            dynamic_light::item_tint(item)?
++                        }
++                    }
++                    TintKind::Entity(id) => dynamic_light::entity_tint(id)?,
++                    TintKind::None => return None,
++                };
++                Some(mod_api::ColoredLight::new(
+                     source.at.to_array(),
+-                    r << 16 | g << 8 | b,
++                    rgb,
+                     f32::from(source.level),
+-                    1.0,
+-                ));
++                    intensity,
++                ))
++            };
++            if let Some((source, tint)) = self.local_player_dynamic_light() {
++                visuals.player_item_light = to_colored(source, tint);
++            }
++            for (source, tint) in self.world_dynamic_light_sources(alpha) {
++                if let Some(light) = to_colored(source, tint) {
++                    visuals.item_lights.push(light);
++                }
+             }
+         }
+         let Some(player) = self.native_player() else {
 diff --git a/crates/horizon-client/src/game/native_hooks/shared.rs b/crates/horizon-client/src/game/native_hooks/shared.rs
 index 5a1e34a..7e8198a 100644
 --- a/crates/horizon-client/src/game/native_hooks/shared.rs

@@ -393,8 +393,7 @@ pub fn build_island_power_snapshot(
         match bid.as_str() {
             "baf2:generator" => {
                 gen_total += 1;
-                let burn = rt.persisted.machine_slots.get(&pos).map(|m| m.burn_ticks).unwrap_or(0);
-                if burn > 0 {
+                if rt.live.visuals.get(&pos) == Some(&horizon_baf2_proto::MachineActivity::Running) {
                     gen_run += 1;
                 }
                 if let Some((_, c)) = native_slots::read_fuel_slot(host, level, pos, bid) {
@@ -403,8 +402,7 @@ pub fn build_island_power_snapshot(
             }
             "baf2:volt_engine" => {
                 volt_total += 1;
-                let burn = rt.persisted.machine_slots.get(&pos).map(|m| m.burn_ticks).unwrap_or(0);
-                if burn > 0 {
+                if rt.live.visuals.get(&pos) == Some(&horizon_baf2_proto::MachineActivity::Running) {
                     volt_run += 1;
                 }
                 if let Some((_, c)) = native_slots::read_fuel_slot(host, level, pos, bid) {
@@ -433,51 +431,22 @@ pub fn build_island_power_snapshot(
             | "baf2:collider"
             | "baf2:smelter"
             | "baf2:crusher"
+            | "baf2:burner_drill"
+            | "baf2:tree_cutter"
             | "baf2:alloy_kiln" => {
-                let clvl = rt
-                    .persisted
-                    .coupler_levels
-                    .get(&pos)
-                    .copied()
-                    .unwrap_or(if rt.persisted.electrified.contains(&pos) { 1 } else { 0 });
+                let clvl = machine_ops::coupler_level_at(rt, pos);
                 // Uncoupled burner machines don't consume island power
-                if matches!(bid.as_str(), "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln")
+                if matches!(bid.as_str(), "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln" | "baf2:burner_drill" | "baf2:tree_cutter")
                     && clvl == 0
                 {
                     continue;
                 }
-                let is_running = rt.persisted.machine_slots.get(&pos).is_some_and(|m| m.progress > 0)
-                    || (rt.live.makers_busy.contains(&pos) && !rt.live.makers_unpowered.contains(&pos))
-                    || (bid == "baf2:collider"
-                        && rt.persisted.colliders.get(&pos).is_some_and(|c| !c.hold && c.star_alloy >= 16 && c.glow_dust >= 4));
-                let base_w: u32 = match bid.as_str() {
-                    "baf2:condenser" | "baf2:water_pump" => 30,
-                    "baf2:centrifuge" => 50,
-                    "baf2:coolant_mixer" => 60,
-                    "baf2:synthesizer" => 20,
-                    "baf2:shatter_mill" | "baf2:deep_drill" => 24,
-                    "baf2:electric_drill" | "baf2:wire_mill" | "baf2:press" | "baf2:assembler" | "baf2:recycler" | "baf2:crop_harvester" => 8,
-                    "baf2:sky_tap" => 6,
-                    "baf2:crystal_vat" => 100,
-                    "baf2:mob_farm" => {
-                        let mob = rt.persisted.mob_farm_mobs.get(&pos).map(String::as_str).unwrap_or("Cow");
-                        horizon_baf2_proto::mob_farm_spec(mob).1 as u32
-                    }
-                    "baf2:collider" => {
-                        let (_, _, ready) = crate::scan_collider_lasers(host, level, pos);
-                        (ready as u32) * 5_000
-                    }
-                    _ => 0,
-                };
-                let draw_w = if clvl > 0 {
-                    let (mult, c_w) = recipes::coupler_divisor_and_power(clvl);
-                    if base_w > 0 { base_w * mult } else { c_w as u32 }
-                } else {
-                    base_w
-                };
+                // Read the budget already charged by the simulation. In particular a
+                // mixer, a burner with a coupler and a reactor line have different costs.
+                let draw_w = rt.live.draw_per_s.get(&pos).copied().unwrap_or_default();
                 let entry = consumers.entry((bid.clone(), clvl)).or_insert((0, 0, 0));
                 entry.0 += 1;
-                if is_running {
+                if draw_w > 0 {
                     entry.1 += 1;
                     entry.2 += draw_w;
                 }
@@ -680,7 +649,7 @@ pub fn build_water_detail_snapshot(
     let mut making = Vec::new();
     let mut storage = Vec::new();
     let mut using = Vec::new();
-    let mut makers_cnt = 0u32;
+    let mut sources = [(0u32, 0u32); 3];
     let mut tanks_cnt = 0u32;
     let mut users_cnt = 0u32;
 
@@ -691,7 +660,23 @@ pub fn build_water_detail_snapshot(
             }
             if let Some(bid) = rt.machines.get(&p) {
                 match bid.as_str() {
-                    "baf2:condenser" | "baf2:water_pump" | "baf2:coolant_mixer" => makers_cnt += 1,
+                    "baf2:condenser" | "baf2:water_pump" | "baf2:coolant_mixer" => {
+                        let mixer = bid == "baf2:coolant_mixer";
+                        if mixer != (kind == 2) {
+                            continue;
+                        }
+                        let level = crate::machine_ops::coupler_level_at(rt, p);
+                        let row = &mut sources[if mixer { 2 } else { usize::from(bid == "baf2:water_pump") }];
+                        row.0 += 1;
+                        row.1 += if mixer {
+                            u32::from(rt.live.mixers_running.contains(&p)) * recipes::MIXER_WATER_PER_S
+                                * horizon_baf2_proto::coupler_multiplier(level)
+                        } else if rt.live.makers_unpowered.contains(&p) {
+                            0
+                        } else {
+                            horizon_baf2_proto::water_maker_rate(bid, rt.watered.contains(&p), level)
+                        };
+                    }
                     "baf2:fluid_tank" => tanks_cnt += 1,
                     "baf2:centrifuge" | "baf2:synthesizer" | "baf2:reactor_port" => users_cnt += 1,
                     _ => {}
@@ -700,12 +685,17 @@ pub fn build_water_detail_snapshot(
         }
     }
     let fname = if kind == 2 { "Cryo" } else { "water" };
-    if makers_cnt > 0 {
+    for ((count, rate), (id, name)) in sources.into_iter().zip([
+        ("baf2:condenser", "Condenser"),
+        ("baf2:water_pump", "Water Pump"),
+        ("baf2:coolant_mixer", "Coolant Mixer"),
+    ]) {
+        if count == 0 { continue; }
         making.push(PowerBreakdownRow {
-            icon_item: if kind == 2 { "baf2:coolant_mixer" } else { "baf2:condenser" }.into(),
-            title: format!("{} x{makers_cnt}", if kind == 2 { "Coolant Mixer" } else { "Condenser" }),
-            subtitle: format!("{makers_cnt} running"),
-            value_text: format!("+{}/s", fi.supply_per_sec),
+            icon_item: id.into(),
+            title: format!("{name} x{count}"),
+            subtitle: format!("Max {rate}/s"),
+            value_text: format!("+{rate}/s"),
             tone: 1,
         });
     }

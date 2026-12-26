@@ -13,7 +13,10 @@
 //! - Zero `"..."` / `"…"` text truncation: panel width adapts dynamically to every row's real
 //!   measured width and wraps cleanly at word boundaries on ultra-narrow viewports.
 
-use crate::world_overlay::format_countdown;
+use crate::world_overlay::{
+    HUD_KEYCAP_BG, HUD_KEYCAP_BORDER, HUD_MON_BG, HUD_MON_BORDER, HUD_MON_INSET, era_monitor_accent,
+    format_countdown,
+};
 use crate::{
     BX_AMBER, BX_DANGER_RED, BX_TEXT_WHITE, draw_item_id, draw_rect_outline, draw_scaled_text,
     scaled_text_width,
@@ -21,7 +24,8 @@ use crate::{
 use horizon_baf2_proto::wilds_map::BiomeMap;
 use horizon_baf2_proto::{
     WILDS_HALF_SIZE, WildsHudSnapshot, WildsMarkerKind, WildsMinimapMarker, WildsWaypointSync,
-    wilds_biome_is_pvp, wilds_biome_key_items, wilds_biome_map_color, wilds_minimap_display_item,
+    tier_short_code, wilds_biome_is_pvp, wilds_biome_key_items, wilds_biome_map_color,
+    wilds_minimap_display_item,
 };
 use mod_api::{ClientHost, DrawContext};
 
@@ -380,7 +384,8 @@ struct FooterExtraRow {
 }
 
 /// Renders the native Wilds minimap (or reduced compact card when `Compact` / disabled in options)
-/// at top-left `(x, y)` directly under the Island Power strip. Returns total height consumed.
+/// at top-left `(x, y)` as the unified Wilds HUD block (absorbing the Core Tier chip so only one
+/// clean industrial monitor sits top-left). Returns `(panel_width, total_height_consumed)`.
 #[allow(clippy::too_many_arguments)]
 pub fn render_wilds_minimap(
     host: &dyn ClientHost,
@@ -389,10 +394,11 @@ pub fn render_wilds_minimap(
     cache: &mut WildsMinimapCache,
     mode: WildsMinimapMode,
     minimap_enabled: bool,
+    core_tier: u32,
     x: f32,
     y: f32,
     tick_counter: u32,
-) -> f32 {
+) -> (f32, f32) {
     let [sw, sh] = draw.size();
     let fr = crate::i18n::client_is_french(host);
     let show_canvas = minimap_enabled && mode != WildsMinimapMode::Compact;
@@ -424,6 +430,10 @@ pub fn render_wilds_minimap(
         ("SAFE", 0xD41B_6E36, 0xFFD9_FFE4)
     };
     let pill_w = scaled_text_width(draw, pill_txt, 0.62, true) + 6.0;
+    let tier_chip = format!("T{}", tier_short_code(core_tier));
+    let tier_accent = era_monitor_accent(core_tier);
+    let tier_chip_w = scaled_text_width(draw, &tier_chip, 0.62, true) + 6.0;
+    let right_pills_w = tier_chip_w + 3.0 + pill_w;
     let biome_scale = 0.74f32;
     let biome_w = scaled_text_width(draw, &biome_lbl, biome_scale, true);
 
@@ -529,7 +539,7 @@ pub fn render_wilds_minimap(
 
     // Compute exact dynamic panel width so NO text is clipped or truncated with `"..."`!
     const ARROW_SLOT_W: f32 = 13.5;
-    let row1_need = 6.5 + biome_w + 6.0 + pill_w + 5.0;
+    let row1_need = 6.5 + biome_w + 6.0 + right_pills_w + 5.0;
     let row2_need = 6.5 + timer_w + if key_w > 0.0 { 6.0 + key_w } else { 0.0 } + 5.0;
     let mut needed_w = 138.0f32.max(map_side + 8.0).max(row1_need).max(row2_need);
     for row in &extras {
@@ -554,7 +564,7 @@ pub fn render_wilds_minimap(
     }
 
     // Wrap biome title ONLY on ultra-narrow viewports where row1 exceeds `panel_w`
-    let biome_avail_w = (panel_w - 6.5 - pill_w - 10.0).max(48.0);
+    let biome_avail_w = (panel_w - 6.5 - right_pills_w - 10.0).max(48.0);
     let biome_lines = wrap_words_no_ellipsis(&biome_lbl, biome_avail_w, |s| {
         scaled_text_width(draw, s, biome_scale, true)
     });
@@ -577,17 +587,17 @@ pub fn render_wilds_minimap(
         footer_h + 2.5
     };
 
-    // Outer unified translucent dark-glass card
-    draw.fill([x, y, panel_w, total_h], 0xBA0B_0F18);
-    draw_rect_outline(draw, [x, y, panel_w, total_h], 1.0, 0x9964_6B7A);
+    // Outer unified #141824 Industrial Monitor card matching Top-Left, WAILA & Quest HUD
+    draw.fill([x, y, panel_w, total_h], HUD_MON_BG);
+    draw_rect_outline(draw, [x, y, panel_w, total_h], 1.0, HUD_MON_BORDER);
     draw.fill([x + 1.0, y + 1.0, 2.5, total_h - 2.0], wh.accent_argb);
 
     let mut fy = y + 2.0;
     if show_canvas {
         let mx = (x + (panel_w - map_side) * 0.5).floor();
         let my = (y + 4.0).floor();
-        draw.fill([mx - 1.0, my - 1.0, map_side + 2.0, map_side + 2.0], 0xFF06_0911);
-        draw_rect_outline(draw, [mx - 1.0, my - 1.0, map_side + 2.0, map_side + 2.0], 1.0, 0xCC4B_566E);
+        draw.fill([mx - 1.0, my - 1.0, map_side + 2.0, map_side + 2.0], HUD_MON_INSET);
+        draw_rect_outline(draw, [mx - 1.0, my - 1.0, map_side + 2.0, map_side + 2.0], 1.0, HUD_MON_BORDER);
 
         let (center_x, center_z, half_span, grid_side) = if mode == WildsMinimapMode::Dezoom {
             cache.ensure_seed(wh.wilds_seed);
@@ -721,6 +731,12 @@ pub fn render_wilds_minimap(
     draw.fill([px, fy + 1.0, pill_w, 9.0], pill_bg);
     draw_scaled_text(draw, pill_txt, [px + 3.0, fy + 2.5], 0.62, pill_fg, true, false);
 
+    // Fused Core Tier chip directly left of CALME/PVP pill (replaces separate top-left power strip)
+    let tx = px - tier_chip_w - 3.0;
+    draw.fill([tx, fy + 1.0, tier_chip_w, 9.0], HUD_KEYCAP_BG);
+    draw_rect_outline(draw, [tx, fy + 1.0, tier_chip_w, 9.0], 0.6, tier_accent);
+    draw_scaled_text(draw, &tier_chip, [tx + 3.0, fy + 2.5], 0.62, tier_accent, true, false);
+
     let row2_y = fy + 12.0 + biome_extra_h;
     let timer_col = if wh.reset_in_secs <= 60 {
         BX_DANGER_RED
@@ -733,8 +749,8 @@ pub fn render_wilds_minimap(
 
     if let Some(ref ktag) = key_tag {
         let kx = x + panel_w - key_w - 4.0;
-        draw.fill([kx, row2_y - 1.0, key_w, 8.5], 0xAA17_2034);
-        draw_rect_outline(draw, [kx, row2_y - 1.0, key_w, 8.5], 0.6, 0x8856_6584);
+        draw.fill([kx, row2_y - 1.0, key_w, 8.5], HUD_KEYCAP_BG);
+        draw_rect_outline(draw, [kx, row2_y - 1.0, key_w, 8.5], 0.6, HUD_KEYCAP_BORDER);
         draw_scaled_text(draw, ktag, [kx + 2.5, row2_y + 0.3], 0.60, 0xFFD6_E2F5, false, false);
     }
 
@@ -763,7 +779,7 @@ pub fn render_wilds_minimap(
         ey += first_h + (row.lines.len().saturating_sub(1)) as f32 * 8.5;
     }
 
-    total_h
+    (panel_w, total_h)
 }
 
 /// Draws a high-contrast, ultra-clear 60 FPS live directional compass arrow inside a crisp dark

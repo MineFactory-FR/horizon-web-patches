@@ -117,9 +117,12 @@ pub fn ensure_machine_block_entity_ready(
     if host.block_entity(level, pos).is_none() {
         // Auto-heal: re-place the exact blockstate (preserving facing/properties) so Horizon instantiates ModBlockEntity.
         let cur_facing = level.block_property(&*host, pos, "facing");
-        let state_str = match cur_facing {
-            Some(f) => format!("{block_id}[facing={f}]"),
-            None => block_id.to_owned(),
+        let activity = level.block_property(&*host, pos, "activity");
+        let state_str = match (cur_facing, activity) {
+            (Some(f), Some(a)) => format!("{block_id}[activity={a},facing={f}]"),
+            (Some(f), None) => format!("{block_id}[facing={f}]"),
+            (None, Some(a)) => format!("{block_id}[activity={a}]"),
+            _ => block_id.to_owned(),
         };
         if let Some(air) = host.block_state_id("minecraft:air")
             && let Some(st) = host

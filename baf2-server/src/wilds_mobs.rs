@@ -287,6 +287,12 @@ impl WildsMobs {
             .is_some_and(|t| matches!(t.role, Role::Boss { .. }))
     }
 
+    /// Returns `(biome, role, has_boss_bar)` if `entity` is a tracked creature of the Wilds.
+    pub fn inspect(&self, entity: u32) -> Option<(u8, Role, bool)> {
+        let t = self.tracked.get(&entity)?;
+        Some((t.biome, t.role, self.bars.contains_key(&entity)))
+    }
+
     /// A living thing died: says what it was when it was a creature of the Wild.
     pub fn on_death(&mut self, host: &mut dyn ServerHost, entity: u32, tick: u64) -> Option<Fallen> {
         let t = self.tracked.remove(&entity)?;

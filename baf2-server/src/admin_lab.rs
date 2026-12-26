@@ -48,7 +48,7 @@ pub const SOLAR_POP_TIMES: &[(&str, i64)] = &[
 ];
 
 /// Complete validated catalog of BAF2 native blocks displayed in Zone 4 QA Showroom.
-/// Every ID is verified against `baf2-mod/assets/baf2/blockstates/*.json`.
+/// Every ID is verified against `baf2-mod/project/assets/baf2/blockstates/*.json`.
 pub const QA_SHOWROOM_BLOCKS: &[&str] = &[
     // Core & Benches
     "baf2:homestead_core",
@@ -140,6 +140,24 @@ pub const QA_SHOWROOM_BLOCKS: &[&str] = &[
     "baf2:diamond_trophy",
     "baf2:moonstone_trophy",
     "baf2:nova_trophy",
+    // Append new displays to keep existing pedestal coordinates stable.
+    "baf2:reactor_slag",
+    "baf2:spawner_block",
+    "baf2:isotope_comet_heart",
+    "baf2:wilds_chest_1",
+    "baf2:wilds_chest_2",
+    "baf2:wilds_chest_3",
+    "baf2:wilds_chest_4",
+    "baf2:wilds_chest_5",
+    "baf2:wilds_tablet",
+    "baf2:workshop_brace",
+    "baf2:workshop_floor",
+    "baf2:workshop_glass",
+    "baf2:workshop_grate",
+    "baf2:workshop_light",
+    "baf2:workshop_pillar",
+    "baf2:workshop_stripes",
+    "baf2:workshop_vent",
 ];
 
 /// Pre-resolved `BlockKey` palette for `AdminLabChunkGenerator`.
@@ -2192,7 +2210,9 @@ mod tests {
 
     #[test]
     fn qa_showroom_catalog_and_solar_pop_presets_are_valid() {
-        assert!(QA_SHOWROOM_BLOCKS.len() >= 80);
+        // Ten columns and at most eleven rows fit on the 49 by 49 floor.
+        assert!(QA_SHOWROOM_BLOCKS.len() <= 110);
+        assert!(QA_SHOWROOM_BLOCKS.contains(&"baf2:workshop_light"));
         assert!(!QA_SHOWROOM_BLOCKS.contains(&"baf2:reactor_casing"));
         assert!(!QA_SHOWROOM_BLOCKS.contains(&"baf2:reactor_rod"));
         assert!(QA_SHOWROOM_BLOCKS.contains(&"baf2:reactor_frame"));

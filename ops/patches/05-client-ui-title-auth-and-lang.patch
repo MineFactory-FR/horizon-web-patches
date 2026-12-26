@@ -1,5 +1,5 @@
 diff --git a/crates/horizon-client/assets/horizon/lang/de_de.json b/crates/horizon-client/assets/horizon/lang/de_de.json
-index 0b72e97..78bc65c 100644
+index 0b72e97..dcee4cc 100644
 --- a/crates/horizon-client/assets/horizon/lang/de_de.json
 +++ b/crates/horizon-client/assets/horizon/lang/de_de.json
 @@ -203,6 +203,7 @@
@@ -18,7 +18,7 @@ index 0b72e97..78bc65c 100644
    "Reduced draws far terrain coarser, for GPUs it slows down.": "Reduziert: fernes Gelände gröber, für GPUs, die sonst bremsen.",
    "Caps frames per second; a cap saves power and heat.": "Begrenzt die Bilder pro Sekunde; spart Strom und Wärme.",
    "Waits for the display's refresh: no tearing, a little latency.": "Wartet auf den Bildaufbau: kein Tearing, etwas Latenz.",
-@@ -999,5 +1001,84 @@
+@@ -999,5 +1001,89 @@
    "horizon.get_the_game.button": "Launcher herunterladen",
    "horizon.options.radial_stick.either": "Oder",
    "horizon.touch.sprint": "Sprinten",
@@ -102,10 +102,15 @@ index 0b72e97..78bc65c 100644
 +  "Keep Fullscreen on Esc": "Vollbild bei Esc behalten",
 +  "Single-tap Esc opens menus in fullscreen; hold Esc or press F11/Alt+Tab to leave.": "Kurzes Esc öffnet Menüs im Vollbild; Esc halten oder F11/Alt+Tab zum Verlassen.",
 +  "Mute in Background": "Im Hintergrund stumm",
-+  "Mutes game audio while this tab is hidden or unfocused.": "Schaltet den Spielton stumm, wenn der Tab verborgen oder inaktiv ist."
++  "Mutes game audio while this tab is hidden or unfocused.": "Schaltet den Spielton stumm, wenn der Tab verborgen oder inaktiv ist.",
++  "horizon.graphics.dynamic_lights.fast": "Schnell",
++  "horizon.graphics.dynamic_lights.fancy": "Vollständig",
++  "horizon.graphics.dynamic_lights.note.off": "Dynamische Beleuchtung deaktiviert.",
++  "horizon.graphics.dynamic_lights.note.fast": "Bis zu 4 nahe Lichtquellen (Spieler zuerst), ohne Farbtöne.",
++  "horizon.graphics.dynamic_lights.note.fancy": "Bis zu 16 nahe Lichtquellen mit dezenten Minefactory-Farbtönen."
  }
 diff --git a/crates/horizon-client/assets/horizon/lang/en_us.json b/crates/horizon-client/assets/horizon/lang/en_us.json
-index 4ff9bcf..8ae52eb 100644
+index 4ff9bcf..18e7413 100644
 --- a/crates/horizon-client/assets/horizon/lang/en_us.json
 +++ b/crates/horizon-client/assets/horizon/lang/en_us.json
 @@ -324,11 +324,63 @@
@@ -189,7 +194,16 @@ index 4ff9bcf..8ae52eb 100644
    "The frame rate Dynamic Resolution keeps.": "The frame rate Dynamic Resolution keeps.",
    "FXAA: softer. TAA: may trail. 4x MSAA: terrain and foliage, more GPU memory.": "FXAA: softer. TAA: may trail. 4x MSAA: terrain and foliage, more GPU memory.",
    "Renders the world smaller and rebuilds it with TAA. Faster, softer.": "Renders the world smaller and rebuilds it with TAA. Faster, softer.",
-@@ -1304,5 +1357,84 @@
+@@ -548,7 +601,7 @@
+   "horizon.extras.wheel_cycles_settings": "Scroll wheel changes settings",
+   "horizon.extras.pack_browser": "Resource pack browser",
+   "horizon.extras.fullbright.tooltip": "Show blocks and entities at full light, even in dark areas.",
+-  "horizon.extras.dynamic_lights.tooltip": "Torches and other light sources held, dropped or on fire light the blocks around them.",
++  "horizon.extras.dynamic_lights.tooltip": "Torches, lanterns and energy items held in either hand, dropped or burning light blocks around them (visual only).",
+   "horizon.extras.own_name_tag.tooltip": "Shows your name above your head in third person, as other players see it. Hidden when the server hides your team's names or you're invisible.",
+   "horizon.extras.hide_block_particles.tooltip": "Hides the debris particles that burst from a broken block and crumble off the one you mine. Other particles stay.",
+   "horizon.extras.auto_reconnect.tooltip": "Rejoins a server after a lost connection or a restart, never after a kick or ban.",
+@@ -1304,5 +1357,89 @@
    "horizon.screenshot.success_hdr": "Saved screenshot as %s and %s",
    "horizon.graphics.os_energy_saver": "The OS's energy saver is on: the system's own switch, which these settings don't set.",
    "horizon.graphics.os_thermal_limit": "The OS is holding the CPU below full speed to stay cool, which slows this game too.",
@@ -273,10 +287,15 @@ index 4ff9bcf..8ae52eb 100644
 +  "Keep Fullscreen on Esc": "Keep Fullscreen on Esc",
 +  "Single-tap Esc opens menus in fullscreen; hold Esc or press F11/Alt+Tab to leave.": "Single-tap Esc opens menus in fullscreen; hold Esc or press F11/Alt+Tab to leave.",
 +  "Mute in Background": "Mute in Background",
-+  "Mutes game audio while this tab is hidden or unfocused.": "Mutes game audio while this tab is hidden or unfocused."
++  "Mutes game audio while this tab is hidden or unfocused.": "Mutes game audio while this tab is hidden or unfocused.",
++  "horizon.graphics.dynamic_lights.fast": "Fast",
++  "horizon.graphics.dynamic_lights.fancy": "Fancy",
++  "horizon.graphics.dynamic_lights.note.off": "Dynamic lighting disabled.",
++  "horizon.graphics.dynamic_lights.note.fast": "Up to 4 nearby lights (player first), no color tints.",
++  "horizon.graphics.dynamic_lights.note.fancy": "Up to 16 nearby lights with subtle Minefactory color tints."
  }
 diff --git a/crates/horizon-client/assets/horizon/lang/fr_fr.json b/crates/horizon-client/assets/horizon/lang/fr_fr.json
-index fca217a..e7c7633 100644
+index fca217a..27ec3bf 100644
 --- a/crates/horizon-client/assets/horizon/lang/fr_fr.json
 +++ b/crates/horizon-client/assets/horizon/lang/fr_fr.json
 @@ -102,6 +102,8 @@
@@ -297,6 +316,15 @@ index fca217a..e7c7633 100644
    "Set up for your display. Leave on Auto unless it looks wrong.": "Configuré pour votre écran. Laissez Auto si tout va bien.",
    "Sets many options at once, as the pack groups them.": "Règle de nombreuses options à la fois, selon le regroupement du pack.",
    "Sets the options below together. Changing one makes it Custom.": "Règle les options ci-dessous. Modifier une : « Personnalisé ».",
+@@ -399,7 +401,7 @@
+   "horizon.extras.discord_presence": "Présence Discord",
+   "horizon.extras.discord_presence.tooltip": "Affiche « Joue à Horizon » sur votre profil Discord tant que Discord fonctionne : menus, solo ou multijoueur, la dimension et le temps de jeu. Jamais le nom d'un monde ni l'adresse d'un serveur.",
+   "horizon.extras.dynamic_lights": "Lumières dynamiques",
+-  "horizon.extras.dynamic_lights.tooltip": "Les torches et autres sources de lumière tenues en main, jetées ou en feu éclairent les blocs autour d'elles.",
++  "horizon.extras.dynamic_lights.tooltip": "Les torches, lanternes et objets énergétiques tenus en main principale ou seconde main, jetés au sol ou en feu éclairent autour d'eux (visuel uniquement).",
+   "horizon.extras.fullbright": "Pleine luminosité",
+   "horizon.extras.fullbright.tooltip": "Affiche les blocs et les entités en pleine lumière, même dans les zones sombres.",
+   "horizon.extras.header.chat": "Chat",
 @@ -490,7 +492,57 @@
    "horizon.mods.switch.worldgen": "change la génération du monde",
    "horizon.mods.unreadable": "Impossible de lire votre liste de mods :\n%s",
@@ -355,7 +383,7 @@ index fca217a..e7c7633 100644
    "horizon.multiplayer.connected_friend_direct": "Connecté directement à votre ami...",
    "horizon.multiplayer.connected_friend_relay": "Connecté à votre ami via le relais...",
    "horizon.multiplayer.finding_friend": "Recherche du monde de votre ami...",
-@@ -997,5 +1049,91 @@
+@@ -997,5 +1049,96 @@
    "horizon.options.block_vibration": "Retour haptique de Bedrock",
    "horizon.options.impulse_triggers": "Gâchettes à impulsion",
    "A tick when you break a block and a short buzz when you split a stack, as in Bedrock.": "Quand vous cassez un bloc, il vibre, et une courte vibration quand vous partagez un tas, comme dans Bedrock.",
@@ -446,7 +474,12 @@ index fca217a..e7c7633 100644
 +  "Keep Fullscreen on Esc": "Garder le plein écran avec Échap",
 +  "Single-tap Esc opens menus in fullscreen; hold Esc or press F11/Alt+Tab to leave.": "Un appui court sur Échap ouvre les menus en plein écran ; maintenez Échap ou utilisez F11 / Alt+Tab pour sortir.",
 +  "Mute in Background": "Couper le son en arrière-plan",
-+  "Mutes game audio while this tab is hidden or unfocused.": "Coupe le son du jeu lorsque l'onglet est caché ou en arrière-plan."
++  "Mutes game audio while this tab is hidden or unfocused.": "Coupe le son du jeu lorsque l'onglet est caché ou en arrière-plan.",
++  "horizon.graphics.dynamic_lights.fast": "Rapide",
++  "horizon.graphics.dynamic_lights.fancy": "Complet",
++  "horizon.graphics.dynamic_lights.note.off": "Éclairage dynamique désactivé.",
++  "horizon.graphics.dynamic_lights.note.fast": "Jusqu'à 4 sources proches (joueur prioritaire), sans teinte colorée.",
++  "horizon.graphics.dynamic_lights.note.fancy": "Jusqu'à 16 sources proches avec teintes subtiles Minefactory."
  }
 diff --git a/crates/horizon-client/src/advancements.rs b/crates/horizon-client/src/advancements.rs
 index 351d628..a81f73c 100644
@@ -3024,6 +3057,488 @@ index 78db646..6776c89 100644
          // Behind a Velocity proxy: `forwarding.secret` in the server folder, like the proxy's own file.
          let forwarding_secret = forwarding_secret(online.is_some())?;
          // `[transfer]` on: a player's only way in must be the proxy, or one who joins this server
+diff --git a/crates/horizon-client/src/game/interface/dynamic_lights.rs b/crates/horizon-client/src/game/interface/dynamic_lights.rs
+index 09d9b39..98d66f0 100644
+--- a/crates/horizon-client/src/game/interface/dynamic_lights.rs
++++ b/crates/horizon-client/src/game/interface/dynamic_lights.rs
+@@ -1,123 +1,405 @@
+-//! Horizon Extras' dynamic lights (`horizon_client::dynamic_light`): the light sources near the
+-//! camera this frame. Nothing is gathered while the extra is off.
++//! Dynamic lights (`horizon_client::dynamic_light`): the light sources near the camera this
++//! frame across main hand, off-hand, remote players, mobs (including naturally glowing species),
++//! dropped items, glowing projectiles, primed TNT and burning entities.
++//!
++//! Nothing is gathered while dynamic lights are off. In Fast mode, at most `FAST_MAX` lights
++//! within `FAST_REACH` are emitted (with the local player's held light guaranteed in slot 0)
++//! and colored tints stay disabled.
+ use super::{Game, shield};
+ use glam::DVec3;
++use horizon_client::blocks::Fluid;
+ use horizon_client::dynamic_light::{self, BURNING, Luminance, Source};
++use horizon_client::graphics::DynamicLightsMode;
++use horizon_client::mobs::Species;
++use horizon_client::projectiles::{Projectile, ProjectileKind};
+ 
+-/// The brighter hand (the second wins ties), or fire if it outshines both. Item names
+-/// borrow the entity's stack; even sources outside the selected MAX need no allocation.
+-fn brighter<'a>(
++/// Origin of a dynamic light source for optional subtle colored tint lookup (`native_visuals.rs`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(in crate::game) enum TintKind<'a> {
++    None,
++    Item(&'a str),
++    Entity(&'static str),
++}
++
++/// Natural glow of a creature even when holding no light source.
++fn inherent_mob_light(species: Species) -> (u8, TintKind<'static>) {
++    match species {
++        Species::Blaze => (12, TintKind::None),
++        Species::MagmaCube => (8, TintKind::None),
++        Species::GlowSquid => (10, TintKind::Entity("minecraft:glow_squid")),
++        Species::Allay => (8, TintKind::Entity("minecraft:allay")),
++        _ => (0, TintKind::None),
++    }
++}
++
++/// Picks the brighter hand (second wins ties, matching upstream), inherent mob glow, or fire
++/// (extinguished underwater). Each hand is filtered for water submersion *before* taking the
++/// maximum so an underwater waterproof off-hand lantern or energy item seamlessly takes over
++/// when a main-hand torch goes out.
++fn resolve_holder_light<'a>(
+     lum: &Luminance,
+     items: [Option<&'a str>; 2],
++    inherent: (u8, TintKind<'a>),
+     on_fire: bool,
+-) -> (u8, Option<&'a str>) {
+-    let (level, item) = items
+-        .into_iter()
+-        .flatten()
+-        .map(|i| (lum.of(i), Some(i)))
+-        .max_by_key(|(level, _)| *level)
+-        .unwrap_or((0, None));
+-    if on_fire && BURNING > level {
+-        (BURNING, None)
++    underwater: bool,
++) -> (u8, TintKind<'a>) {
++    let (mut best_level, mut best_tint) = inherent;
++    for item in items.into_iter().flatten() {
++        let level = lum.of_in_water(item, underwater);
++        if level > 0 && level >= best_level {
++            best_level = level;
++            best_tint = TintKind::Item(item);
++        }
++    }
++    if on_fire && !underwater && BURNING > best_level {
++        (BURNING, TintKind::None)
++    } else if best_level > 0 {
++        (best_level, best_tint)
++    } else {
++        (0, TintKind::None)
++    }
++}
++
++/// Light emitted by an in-flight or stuck projectile (flaming arrows, spectral arrows, fireballs,
++/// dragon fireballs, or thrown glowing items).
++fn resolve_projectile_light<'a>(
++    lum: &Luminance,
++    p: &'a Projectile,
++    underwater: bool,
++) -> (u8, TintKind<'a>) {
++    let burning = p.fire_ticks > 0
++        || p.synced_fire
++        || p.arrow.as_ref().is_some_and(|a| a.on_fire());
++    let (mut level, mut tint) = match &p.kind {
++        ProjectileKind::SmallFireball => {
++            if underwater {
++                (0, TintKind::None)
++            } else {
++                (13, TintKind::None)
++            }
++        }
++        ProjectileKind::LargeFireball { .. } => {
++            if underwater {
++                (0, TintKind::None)
++            } else {
++                (15, TintKind::None)
++            }
++        }
++        ProjectileKind::DragonFireball => (12, TintKind::Entity("minecraft:dragon_fireball")),
++        ProjectileKind::Arrow { .. }
++            if p.arrow.as_ref().is_some_and(|a| a.is_spectral_type()) =>
++        {
++            (10, TintKind::None)
++        }
++        _ => (0, TintKind::None),
++    };
++    if let Some(stack) = p.item.as_ref() {
++        let item_level = lum.of_in_water(&stack.item, underwater);
++        if item_level > level {
++            level = item_level;
++            tint = TintKind::Item(&stack.item);
++        }
++    }
++    if burning && !underwater && BURNING > level {
++        (BURNING, TintKind::None)
++    } else if level > 0 {
++        (level, tint)
+     } else {
+-        (level, item.filter(|_| level > 0))
++        (0, TintKind::None)
+     }
+ }
+ 
+ impl Game<'_> {
++    /// Active dynamic lights mode from device-local `horizon-graphics.txt` (`Off / Fast / Fancy`).
++    /// Deliberately ignores legacy synced `horizon-extras.txt` so a desktop PC setting can never
++    /// force dynamic lights onto a software fallback GPU configured as `Off`.
++    pub(in crate::game) fn effective_dynamic_lights_mode(&self) -> DynamicLightsMode {
++        self.settings.horizon.dynamic_lights
++    }
++
+     /// How brightly each item glows, built on first use.
+     pub(super) fn luminance(&self) -> &Luminance {
+         self.luminance
+             .get_or_init(|| Luminance::new(self.res.facts(), self.pack.assets.registry))
+     }
+-    /// The player's, mobs' and dropped items' sources in their original order, with borrowed
+-    /// item names (none for fire). Nothing, including luminance, is visited while disabled.
+-    pub(super) fn dynamic_light_sources(
++
++    /// Whether a world-space point sits inside water or a waterlogged block.
++    fn is_light_submerged(&self, at: DVec3) -> bool {
++        if !at.is_finite() {
++            return false;
++        }
++        let state = self.world.block(
++            at.x.floor() as i32,
++            at.y.floor() as i32,
++            at.z.floor() as i32,
++        );
++        let facts = self.res.facts().get(state);
++        facts.fluid == Fluid::Water || facts.waterlogged
++    }
++
++    /// The local player's own dynamic light (main hand, off-hand, or burning), prioritized into
++    /// GPU slot 0 so nearby mobs or dropped items can never evict the player's held light.
++    pub(in crate::game) fn local_player_dynamic_light(&self) -> Option<(Source, TintKind<'_>)> {
++        if self.effective_dynamic_lights_mode() == DynamicLightsMode::Off {
++            return None;
++        }
++        let p = self.player.as_ref().filter(|p| !p.spectator)?;
++        let lum = self.luminance();
++        let feet = self
++            .previous_position
++            .lerp(p.position, self.clock.camera_fraction());
++        let at = DVec3::new(feet.x, feet.y + 1.2, feet.z);
++        let underwater = self.is_light_submerged(at);
++        let (level, tint) = resolve_holder_light(
++            lum,
++            [
++                self.stack_in(self.selected).map(|s| &*s.item),
++                self.stack_in(shield::OFFHAND_SLOT).map(|s| &*s.item),
++            ],
++            (0, TintKind::None),
++            p.fire_ticks > 0,
++            underwater,
++        );
++        (level > 0).then_some((Source { at, level }, tint))
++    }
++
++    /// World-side dynamic light sources (other players, mobs, naturally glowing species, dropped
++    /// items, glowing projectiles, primed TNT) excluding the local player.
++    pub(in crate::game) fn world_dynamic_light_sources(
+         &self,
+         alpha: f64,
+-    ) -> impl Iterator<Item = (Source, Option<&str>)> {
+-        let lum = self
+-            .settings
+-            .extras
+-            .dynamic_lights
+-            .then(|| self.luminance());
++    ) -> impl Iterator<Item = (Source, TintKind<'_>)> {
++        let active = self.effective_dynamic_lights_mode() != DynamicLightsMode::Off;
++        let lum = active.then(|| self.luminance());
+         lum.into_iter().flat_map(move |lum| {
+-            let player = self.player.as_ref().filter(|p| !p.spectator).map(move |p| {
+-                let feet = self
+-                    .previous_position
+-                    .lerp(p.position, self.clock.camera_fraction());
+-                let (level, item) = brighter(
+-                    lum,
+-                    [
+-                        self.stack_in(self.selected).map(|s| &*s.item),
+-                        self.stack_in(shield::OFFHAND_SLOT).map(|s| &*s.item),
+-                    ],
+-                    p.fire_ticks > 0,
+-                );
+-                (
+-                    Source {
+-                        at: DVec3::new(feet.x, feet.y + 1.2, feet.z),
+-                        level,
+-                    },
+-                    item,
+-                )
+-            });
+             let mobs = self
+                 .mobs
+                 .iter()
+-                .filter(|m| !m.removed)
++                .filter(|m| !m.removed && !m.extra.spectator)
+                 .filter_map(move |m| {
+-                    let (level, item) = brighter(
++                    let pos = m.previous.lerp(m.position, alpha);
++                    let at = DVec3::new(pos.x, pos.y + f64::from(m.height()) * 0.6, pos.z);
++                    let underwater = self.is_light_submerged(at);
++                    let (level, tint) = resolve_holder_light(
+                         lum,
+                         [m.extra.main_hand_id(), m.extra.off_hand_id()],
++                        inherent_mob_light(m.species()),
+                         m.fire_ticks > 0,
++                        underwater,
+                     );
+-                    if level == 0 {
+-                        return None;
+-                    }
+-                    let at = m.previous.lerp(m.position, alpha);
+-                    Some((
+-                        Source {
+-                            at: DVec3::new(at.x, at.y + f64::from(m.height()) * 0.6, at.z),
+-                            level,
+-                        },
+-                        item,
+-                    ))
++                    (level > 0).then_some((Source { at, level }, tint))
+                 });
+             let dropped = self.dropped.iter().filter_map(move |dropped| {
+-                let (level, item) = brighter(
++                let pos = dropped.previous.lerp(dropped.position, alpha);
++                let at = DVec3::new(pos.x, pos.y + 0.25, pos.z);
++                let underwater = self.is_light_submerged(at);
++                let (level, tint) = resolve_holder_light(
+                     lum,
+                     [Some(&*dropped.stack.item), None],
++                    (0, TintKind::None),
+                     dropped.fire_ticks > 0,
++                    underwater,
+                 );
+-                if level == 0 {
++                (level > 0).then_some((Source { at, level }, tint))
++            });
++            let projectiles = self.creatures.projectiles.iter().filter_map(move |proj| {
++                let pos = proj.previous.lerp(proj.position, alpha);
++                let at = DVec3::new(pos.x, pos.y + proj.kind.eye_height(), pos.z);
++                let underwater = self.is_light_submerged(at);
++                let (level, tint) = resolve_projectile_light(lum, proj, underwater);
++                (level > 0).then_some((Source { at, level }, tint))
++            });
++            let tnts = self.tnts.iter().filter_map(move |t| {
++                let pos = t.previous.lerp(t.position, alpha);
++                let at = DVec3::new(pos.x, pos.y + 0.5, pos.z);
++                if self.is_light_submerged(at) {
+                     return None;
+                 }
+-                let at = dropped.previous.lerp(dropped.position, alpha);
+-                Some((
+-                    Source {
+-                        at: DVec3::new(at.x, at.y + 0.25, at.z),
+-                        level,
+-                    },
+-                    item,
+-                ))
++                let level = if (t.fuse.max(0) / 5) % 2 == 0 { 12 } else { 8 };
++                Some((Source { at, level }, TintKind::None))
+             });
+-            player.into_iter().chain(mobs).chain(dropped)
++            mobs.chain(dropped).chain(projectiles).chain(tnts)
+         })
+     }
+-    /// The nearest MAX sources, without building an intermediate list or owning item names.
++
++    /// The nearest sources within the active mode's GPU budget, without building an intermediate
++    /// list or owning item names. Slot 0 is guaranteed for the local player when active.
+     pub(super) fn gather_dynamic_lights(&mut self, camera: DVec3, alpha: f64) {
+-        if !self.settings.extras.dynamic_lights {
++        let (max_sources, reach) = self.effective_dynamic_lights_mode().budget();
++        if max_sources == 0 {
+             self.dynamic_lights.clear();
+             return;
+         }
+         let _span = horizon_client::spans::guard("pr_light_gather");
+         let mut out = std::mem::take(&mut self.dynamic_lights);
+-        dynamic_light::select_iter(
+-            self.dynamic_light_sources(alpha).map(|(s, _)| s),
++        let priority = self.local_player_dynamic_light().map(|(s, _)| s);
++        dynamic_light::select_iter_with_budget(
++            priority,
++            self.world_dynamic_light_sources(alpha).map(|(s, _)| s),
+             camera,
++            max_sources,
++            reach,
+             &mut out,
+         );
+         self.dynamic_lights = out;
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use horizon_client::arrows::ArrowState;
++    use horizon_client::items::ItemStack;
++    use horizon_core::geometry::Vec3;
++
++    fn test_luminance() -> Luminance {
++        Luminance::curated_defaults()
++    }
++
++    #[test]
++    fn offhand_waterproof_source_takes_over_when_mainhand_flame_extinguishes_underwater() {
++        let lum = test_luminance();
++        // Main hand: blaze_rod (10, water-sensitive); Off-hand: baf2:uranium_fuel_rod (13, waterproof)
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [Some("minecraft:blaze_rod"), Some("baf2:uranium_fuel_rod")],
++                (0, TintKind::None),
++                false,
++                true,
++            ),
++            (13, TintKind::Item("baf2:uranium_fuel_rod"))
++        );
++        // Main hand: fire_charge (10, water-sensitive); Off-hand: glow_ink_sac (8, waterproof)
++        // Dry -> fire_charge wins (10 > 8); Underwater -> fire_charge extinguishes, glow_ink_sac wins (8)
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [Some("minecraft:fire_charge"), Some("minecraft:glow_ink_sac")],
++                (0, TintKind::None),
++                false,
++                false,
++            ),
++            (10, TintKind::Item("minecraft:fire_charge"))
++        );
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [Some("minecraft:fire_charge"), Some("minecraft:glow_ink_sac")],
++                (0, TintKind::None),
++                false,
++                true,
++            ),
++            (8, TintKind::Item("minecraft:glow_ink_sac"))
++        );
++        // Burning entity extinguishes underwater instead of overriding off-hand
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [None, Some("baf2:voltite_cell")],
++                (0, TintKind::None),
++                true,
++                false,
++            ),
++            (BURNING, TintKind::None)
++        );
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [None, Some("baf2:voltite_cell")],
++                (0, TintKind::None),
++                true,
++                true,
++            ),
++            (11, TintKind::Item("baf2:voltite_cell"))
++        );
++    }
++
++    #[test]
++    fn inherent_mob_lights_cover_glowing_species_and_keep_underwater_glow_squid() {
++        let lum = test_luminance();
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [None, None],
++                inherent_mob_light(Species::GlowSquid),
++                false,
++                true,
++            ),
++            (10, TintKind::Entity("minecraft:glow_squid"))
++        );
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [None, None],
++                inherent_mob_light(Species::Blaze),
++                false,
++                false,
++            ),
++            (12, TintKind::None)
++        );
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [None, None],
++                inherent_mob_light(Species::Allay),
++                false,
++                false,
++            ),
++            (8, TintKind::Entity("minecraft:allay"))
++        );
++        assert_eq!(
++            resolve_holder_light(
++                &lum,
++                [None, None],
++                inherent_mob_light(Species::Zombie),
++                false,
++                false,
++            ),
++            (0, TintKind::None)
++        );
++    }
++
++    #[test]
++    fn projectile_lights_cover_fireballs_flaming_and_spectral_arrows() {
++        let lum = test_luminance();
++        let make = |kind: ProjectileKind| Projectile::new(kind, Vec3::ZERO, None);
++        let small = make(ProjectileKind::SmallFireball);
++        assert_eq!(resolve_projectile_light(&lum, &small, false), (13, TintKind::None));
++        assert_eq!(resolve_projectile_light(&lum, &small, true), (0, TintKind::None));
++
++        let dragon = make(ProjectileKind::DragonFireball);
++        assert_eq!(
++            resolve_projectile_light(&lum, &dragon, true),
++            (12, TintKind::Entity("minecraft:dragon_fireball"))
++        );
++
++        let mut spectral = make(ProjectileKind::Arrow {
++            base_damage: 2.0,
++            critical: false,
++            effect: None,
++        });
++        let mut st = ArrowState::default();
++        st.spectral = true;
++        spectral.arrow = Some(Box::new(st));
++        assert_eq!(resolve_projectile_light(&lum, &spectral, true), (10, TintKind::None));
++
++        let mut flaming = make(ProjectileKind::Arrow {
++            base_damage: 2.0,
++            critical: false,
++            effect: None,
++        });
++        let mut fst = ArrowState::default();
++        fst.fire_ticks = 100;
++        flaming.arrow = Some(Box::new(fst));
++        assert_eq!(resolve_projectile_light(&lum, &flaming, false), (BURNING, TintKind::None));
++        assert_eq!(resolve_projectile_light(&lum, &flaming, true), (0, TintKind::None));
++
++        let mut thrown = make(ProjectileKind::Snowball);
++        thrown.item = Some(ItemStack::new("baf2:comet_core", 1));
++        assert_eq!(
++            resolve_projectile_light(&lum, &thrown, true),
++            (13, TintKind::Item("baf2:comet_core"))
++        );
++    }
++}
 diff --git a/crates/horizon-client/src/game/interface/extras.rs b/crates/horizon-client/src/game/interface/extras.rs
 index cccc586..e6f15ec 100644
 --- a/crates/horizon-client/src/game/interface/extras.rs

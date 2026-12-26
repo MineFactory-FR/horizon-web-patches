@@ -518,6 +518,13 @@ fn handle_conn(mut stream: TcpStream, ctx: &RpcContext) {
         {
             ctx.staff.mark_promo_reconnect_pending(uid);
         }
+        let guest_island_ids: Vec<String> = ctx
+            .db
+            .list_player_islands(&req.guest_uuid)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.island.island_id)
+            .collect();
         match ctx.db.merge_guest_into(
             &req.guest_uuid,
             &req.target_uuid,
@@ -534,10 +541,17 @@ fn handle_conn(mut stream: TcpStream, ctx: &RpcContext) {
                     )
                     && let Ok(mut g) = ctx.staff.inner.lock()
                 {
+                    let mut all_ids = guest_island_ids;
+                    if let Some(ref act) = outcome.active_island_id
+                        && !all_ids.contains(act)
+                    {
+                        all_ids.push(act.clone());
+                    }
                     g.pending_rpc_actions.push_back(
                         crate::staff::StaffRpcAction::MergeWildsBooks {
                             guest_uuid: g_uid,
                             target_uuid: t_uid,
+                            island_ids: all_ids,
                         },
                     );
                 }

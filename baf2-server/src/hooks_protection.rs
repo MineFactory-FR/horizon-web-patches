@@ -222,6 +222,14 @@ impl Baf2Engine {
             return Flow::Continue;
         };
         if event.kind.contains("ender_chest") {
+            if self.staff.is_quarantined_staff(event.player) {
+                event.cancelled = true;
+                let _ = player.tell(
+                    host,
+                    Text::literal("[Staff] Ender Chest désactivé en mode /staff ou Admin Lab."),
+                );
+                return Flow::Cancel;
+            }
             let in_combat = self
                 .runtime
                 .lock()

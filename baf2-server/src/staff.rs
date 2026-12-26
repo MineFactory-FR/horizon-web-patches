@@ -157,6 +157,12 @@ pub enum StaffRpcAction {
         role: StaffRole,
         is_guest: bool,
     },
+    SyncPlayerBilling {
+        player_uuid: u128,
+        is_founder: bool,
+        badge_visible: bool,
+        notify_unlock: bool,
+    },
     EnforceSanction {
         player_uuid: u128,
         kind: String,
@@ -203,6 +209,11 @@ pub enum StaffRpcAction {
     MergeWildsBooks {
         guest_uuid: u128,
         target_uuid: u128,
+        island_ids: Vec<String>,
+    },
+    /// Cleanly disconnects an online player before GDPR Art. 17 world erasure.
+    DisconnectForErase {
+        player_uuid: u128,
     },
     /// Broadcasts a high-visibility red/amber HUD alert banner (+ optional countdown) to all online players.
     BroadcastAlertBanner {
@@ -349,6 +360,9 @@ pub struct StaffInner {
     /// Fast entity-id -> player UUID mirror so `living_change_target` can enforce Creative-like
     /// mob immunity for `/staff` without touching `FactoryRuntime`'s mutex!
     pub player_entity_to_uuid: HashMap<u32, u128>,
+    /// Cosmetic Founder entitlement & display toggle (`ADR-0020`, 100% non-P2W).
+    pub founder_entitled: HashSet<u128>,
+    pub founder_badge_visible: HashSet<u128>,
 }
 
 #[derive(Clone, Default)]
@@ -658,6 +672,8 @@ impl StaffRuntime {
         let mut eco_frozen = false;
         let mut admin_preset_id: Option<String> = None;
         let mut admin_vault_flags: Option<u8> = None;
+        let mut founder_entitled = false;
+        let mut founder_badge = false;
 
         for prop in properties.iter() {
             match prop.name.as_str() {
@@ -671,6 +687,8 @@ impl StaffRuntime {
                     }
                 }
                 "mf_eco_frozen" => eco_frozen = prop.value.eq_ignore_ascii_case("true"),
+                "mf_founder_entitled" => founder_entitled = prop.value.eq_ignore_ascii_case("true"),
+                "mf_founder_badge" => founder_badge = prop.value.eq_ignore_ascii_case("true"),
                 "mf_admin_preset_id" => {
                     let t = prop.value.trim();
                     if !t.is_empty() && t.len() <= 48 {
@@ -709,6 +727,17 @@ impl StaffRuntime {
                 g.eco_frozen.insert(uuid);
             } else {
                 g.eco_frozen.remove(&uuid);
+            }
+            if founder_entitled {
+                g.founder_entitled.insert(uuid);
+                if founder_badge {
+                    g.founder_badge_visible.insert(uuid);
+                } else {
+                    g.founder_badge_visible.remove(&uuid);
+                }
+            } else {
+                g.founder_entitled.remove(&uuid);
+                g.founder_badge_visible.remove(&uuid);
             }
             match admin_preset_id {
                 Some(pid) => {
@@ -890,6 +919,35 @@ impl StaffRuntime {
             .is_some_and(|g| g.eco_frozen.contains(&uuid))
     }
 
+    pub fn is_founder_entitled(&self, uuid: u128) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.founder_entitled.contains(&uuid))
+    }
+
+    pub fn has_founder_badge_visible(&self, uuid: u128) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.founder_entitled.contains(&uuid) && g.founder_badge_visible.contains(&uuid))
+    }
+
+    pub fn set_founder_badge_visible(&self, uuid: u128, visible: bool) -> bool {
+        if let Ok(mut g) = self.inner.lock() {
+            if !g.founder_entitled.contains(&uuid) {
+                return false;
+            }
+            if visible {
+                g.founder_badge_visible.insert(uuid);
+            } else {
+                g.founder_badge_visible.remove(&uuid);
+            }
+            return true;
+        }
+        false
+    }
+
     pub fn is_vanished(&self, uuid: u128) -> bool {
         self.inner
             .lock()
@@ -984,6 +1042,7 @@ impl StaffRuntime {
                     slot: idx,
                     item_id: id,
                     count: st.count(),
+                    damage: st.damage(),
                 })
             })
             .collect();
@@ -1010,6 +1069,7 @@ impl StaffRuntime {
         reports_inbox: Vec<StaffReportEntry>,
         islands_list: Vec<StaffIslandEntry>,
         selected_island_id: Option<String>,
+        selected_island_detail: Option<horizon_baf2_proto::StaffIslandDetail>,
         selected_island_snapshots: Vec<StaffSnapshotEntry>,
         lab_slots: Vec<StaffLabSlotEntry>,
         lab_guests: Vec<StaffLabGuestEntry>,
@@ -1067,6 +1127,7 @@ impl StaffRuntime {
             invsee: g.active_invsee.get(&uuid).cloned(),
             islands_list,
             selected_island_id,
+            selected_island_detail,
             selected_island_snapshots,
             lab_slots,
             lab_guests,
@@ -1167,6 +1228,7 @@ impl StaffRuntime {
                     slot,
                     item_id,
                     count: st.count(),
+                    damage: st.damage(),
                 })
             })
             .collect();
@@ -1261,7 +1323,10 @@ impl StaffRuntime {
 
         if let Some(saved) = restored {
             for s in &saved.slots {
-                if let Some(st) = crate::make_stack(&*host, &s.item_id, s.count.clamp(1, 64)) {
+                if let Some(mut st) = crate::make_stack(&*host, &s.item_id, s.count.clamp(1, 64)) {
+                    if s.damage > 0 {
+                        st.set_damage(s.damage);
+                    }
                     let _ = player.set_inventory_slot(host, s.slot, Some(st));
                 }
             }
@@ -1331,7 +1396,10 @@ impl StaffRuntime {
         }
         if let Some(ref saved) = restored {
             for s in &saved.slots {
-                if let Some(st) = crate::make_stack(&*host, &s.item_id, s.count.clamp(1, 64)) {
+                if let Some(mut st) = crate::make_stack(&*host, &s.item_id, s.count.clamp(1, 64)) {
+                    if s.damage > 0 {
+                        st.set_damage(s.damage);
+                    }
                     let _ = player.set_inventory_slot(host, s.slot, Some(st));
                 }
             }
@@ -1788,6 +1856,8 @@ mod tests {
             ProfileProperty::new("mf_is_guest".into(), "false".into(), None),
             ProfileProperty::new("mf_muted_until".into(), "2030-01-01T00:00:00Z".into(), None),
             ProfileProperty::new("mf_eco_frozen".into(), "true".into(), None),
+            ProfileProperty::new("mf_founder_entitled".into(), "true".into(), None),
+            ProfileProperty::new("mf_founder_badge".into(), "true".into(), None),
         ];
         rt.on_login_profile(uid, &mut props);
 
@@ -1797,6 +1867,10 @@ mod tests {
         assert_eq!(rt.effective_role(uid, 0), StaffRole::Admin);
         assert_eq!(rt.effective_permission(uid, 0), 4);
         assert!(rt.is_eco_frozen(uid));
+        assert!(rt.is_founder_entitled(uid));
+        assert!(rt.has_founder_badge_visible(uid));
+        assert!(rt.set_founder_badge_visible(uid, false));
+        assert!(!rt.has_founder_badge_visible(uid));
         assert!(rt.inner.lock().unwrap().muted_until.contains_key(&uid));
     }
 
@@ -1818,6 +1892,7 @@ mod tests {
                 slot: 0,
                 item_id: "baf2:wrench".into(),
                 count: 1,
+                damage: 0,
             }],
             saved_at: unix_now(),
         };

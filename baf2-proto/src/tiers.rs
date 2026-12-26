@@ -179,7 +179,7 @@ pub fn reactor_port_mode_short(mode: u8) -> &'static str {
     match mode % 4 {
         0 => "FUEL",
         1 => "WASTE",
-        2 => "WATER",
+        2 => "WATER/CRYO",
         _ => "PWR",
     }
 }

@@ -310,6 +310,27 @@ pub fn bench_pane_theme(bench_id: &str) -> (u32, u32, &'static str) {
     }
 }
 
+/// Rated flow, before the fitted coupler. A pump needs water touching a face.
+pub const CONDENSER_FLOW: u32 = 6;
+pub const WATER_PUMP_FLOW: u32 = 24;
+pub const WATER_MAKER_POWER: u32 = 30;
+
+pub fn water_maker_rate(id: &str, touches_water: bool, level: u8) -> u32 {
+    let base = match id {
+        "baf2:condenser" => CONDENSER_FLOW,
+        "baf2:water_pump" if touches_water => WATER_PUMP_FLOW,
+        _ => return 0,
+    };
+    base * coupler_multiplier(level)
+}
+
+pub fn coupler_multiplier(level: u8) -> u32 {
+    match level {
+        1..=3 => 1 << level,
+        _ => 1,
+    }
+}
+
 /// Natural-language WAILA description for every Minefactory block.
 pub fn waila_description(block_id: &str) -> &'static str {
     match block_id {
@@ -334,9 +355,10 @@ pub fn waila_description(block_id: &str) -> &'static str {
         "baf2:volt_engine" => "Burns Voltite Cells to generate +100 W/s for your island grid.",
         "baf2:solar_panel" => "Generates clean power (+4/s by day, +2/s at night). Click to open Island power.",
         "baf2:charge_vault" => "Stores +8,000 island electrical power. Click to open Island power.",
-        "baf2:charging_pad" => "Recharges Sky Pack, Jetpack and Barrier while you stand on it. Click to open Island power.",
+        "baf2:charging_pad" => "Recharges Sky Pack, Jetpack, Barrier and repairs worn factory gear using island power while you stand on it. Click to open Island power.",
         "baf2:battery_cell" => "Form a 2x2x2 to 12x12x12 cube for massive grid energy storage.",
-        "baf2:condenser" | "baf2:water_pump" => "Condenses water (+6/s, 30 W/s) into adjacent Fluid Pipes. Couplable.",
+        "baf2:condenser" => "Makes 6 water/s anywhere. Uses 30 W/s on demand, free on a formed reactor coolant line. Accepts couplers.",
+        "baf2:water_pump" => "Pumps 24 water/s with water touching any face. Uses 30 W/s on demand, free on a formed reactor coolant line. Accepts couplers.",
         "baf2:fluid_pipe" => "Carries Water or Cryo Coolant between makers, tanks and users.",
         "baf2:fluid_tank" => "Stores up to 2,000 units of Water or Cryo Coolant on a pipe network.",
         "baf2:centrifuge" => "Enriches Uranium Grit -> Pellet and Spent Pellet -> Plutonium (50 W/s, 2 H2O/s).",
@@ -361,7 +383,7 @@ pub fn waila_description(block_id: &str) -> &'static str {
         "baf2:sorting_gate" => "Routes matching filtered items to the side exit.",
         "baf2:reactor_frame" => "Outer edge casing for a 4x4x4 to 12x12x12 Nuclear Reactor.",
         "baf2:reactor_glass" => "Reinforced transparent wall/cap for a Nuclear Reactor.",
-        "baf2:reactor_port" => "Connects belts & pipes to a Reactor. Wrench cycles Fuel / Water / Waste.",
+        "baf2:reactor_port" => "Connects belts & pipes to a Reactor. Wrench cycles Fuel in / Waste out / Water or Cryo in / Power out.",
         "baf2:reactor_blueprint" => "Interactive Nuclear Reactor controller & build guide.",
         "baf2:fuel_rod" | "baf2:uranium_block" => "Fission Fuel Rod (600 W/s base, +50% per adjacent Rod or Graphite).",
         "baf2:graphite_block" => "Neutron moderator: boosts adjacent Fuel Rods (+50% each) & energy/pellet.",
@@ -377,7 +399,15 @@ pub fn waila_description(block_id: &str) -> &'static str {
         "baf2:recycler" => "Turns Machine Parts into random items, better ones at later tiers. Also takes Deposit Seeds.",
         "baf2:uranium_glass" => "Radiant glowing glass crafted from Uranium.",
         "baf2:glow_lamp" => "High-output industrial atomic lamp.",
-        _ => "Minefactory block.",
+        "baf2:workshop_floor" => "Riveted floor for workshop aisles.",
+        "baf2:workshop_pillar" => "Vertical support with reinforced ends.",
+        "baf2:workshop_brace" => "Cross braces for industrial walls.",
+        "baf2:workshop_grate" => "Solid footing with a view of the line below.",
+        "baf2:workshop_stripes" => "Marks a hazard or a crossing. No sensor.",
+        "baf2:workshop_light" => "Lights the workshop without drawing island power.",
+        "baf2:workshop_vent" => "Decorative vent. Does not cool reactors.",
+        "baf2:workshop_glass" => "Observation glass. Use Reactor Glass for reactor walls.",
+        _ => "",
     }
 }
 
@@ -569,3 +599,31 @@ pub fn modal_kind_for_block(block_id: &str) -> ModalKind {
     }
 }
 
+
+#[cfg(test)]
+mod water_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_pump_needs_adjacent_water_and_couplers_scale_both() {
+        for (level, scale) in [(0, 1), (1, 2), (2, 4), (3, 8), (255, 1)] {
+            assert_eq!(water_maker_rate("baf2:condenser", false, level), 6 * scale);
+            assert_eq!(water_maker_rate("baf2:water_pump", true, level), 24 * scale);
+            assert_eq!(water_maker_rate("baf2:water_pump", false, level), 0);
+            assert_eq!(water_maker_rate("baf2:fluid_tank", true, level), 0);
+        }
+        for (id, flow) in [("baf2:condenser", CONDENSER_FLOW), ("baf2:water_pump", WATER_PUMP_FLOW)] {
+            assert!(waila_description(id).contains(&format!("{flow} water/s")));
+            assert!(waila_description(id).contains(&format!("{WATER_MAKER_POWER} W/s")));
+        }
+    }
+
+    #[test]
+    fn port_rotation_matches_the_four_registered_modes() {
+        for (mode, key) in ["input", "output", "coolant", "power"].into_iter().enumerate() {
+            assert_eq!(crate::reactor_port_mode_key(mode as u8), key);
+            assert_eq!(crate::reactor_port_mode_key(mode as u8 + 4), key);
+        }
+        assert!(waila_description("baf2:reactor_port").contains("Fuel in / Waste out / Water or Cryo in / Power out"));
+    }
+}

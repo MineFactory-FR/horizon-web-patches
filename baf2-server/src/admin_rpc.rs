@@ -31,6 +31,17 @@ struct SyncPlayerReq {
 }
 
 #[derive(Deserialize)]
+struct SyncPlayerBillingReq {
+    player_uuid: String,
+    #[serde(default)]
+    is_founder: bool,
+    #[serde(default)]
+    badge_visible: bool,
+    #[serde(default)]
+    notify_unlock: bool,
+}
+
+#[derive(Deserialize)]
 struct EnforceSanctionReq {
     player_uuid: String,
     kind: String,
@@ -62,6 +73,11 @@ struct RecoveryGrantRpcReq {
     actor: String,
     #[serde(default)]
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct GdprErasePlayerRpcReq {
+    player_uuid: String,
 }
 
 #[derive(Deserialize)]
@@ -321,6 +337,44 @@ pub fn try_handle_admin_rpc(
         return Some((
             200,
             serde_json::json!({ "synced": true, "role": role.as_str(), "permission_level": role.permission_level() }),
+        ));
+    }
+
+    // 1b. POST /internal/billing/sync-player (`ADR-0020` live Founder cosmetic badge sync)
+    if method == "POST" && path == "/internal/billing/sync-player" {
+        let Ok(req) = serde_json::from_slice::<SyncPlayerBillingReq>(body) else {
+            return Some((400, serde_json::json!({"error": "invalid billing sync payload"})));
+        };
+        let Some(uuid) = parse_uuid_u128(&req.player_uuid) else {
+            return Some((400, serde_json::json!({"error": "invalid player_uuid"})));
+        };
+        let eff_visible = req.is_founder && req.badge_visible;
+        if let Ok(mut g) = ctx.staff.inner.lock() {
+            if req.is_founder {
+                g.founder_entitled.insert(uuid);
+                if eff_visible {
+                    g.founder_badge_visible.insert(uuid);
+                } else {
+                    g.founder_badge_visible.remove(&uuid);
+                }
+            } else {
+                g.founder_entitled.remove(&uuid);
+                g.founder_badge_visible.remove(&uuid);
+            }
+            g.pending_rpc_actions.push_back(StaffRpcAction::SyncPlayerBilling {
+                player_uuid: uuid,
+                is_founder: req.is_founder,
+                badge_visible: eff_visible,
+                notify_unlock: req.notify_unlock && req.is_founder,
+            });
+        }
+        return Some((
+            200,
+            serde_json::json!({
+                "synced": true,
+                "is_founder": req.is_founder,
+                "badge_visible": eff_visible
+            }),
         ));
     }
 
@@ -638,6 +692,44 @@ pub fn try_handle_admin_rpc(
                     }),
                 ));
             }
+            Err(e) => return Some((500, serde_json::json!({ "error": e }))),
+        }
+    }
+
+    // 9b. POST /internal/admin/player/erase (GDPR Art. 17 complete world erasure)
+    if method == "POST" && path == "/internal/admin/player/erase" {
+        let Ok(req) = serde_json::from_slice::<GdprErasePlayerRpcReq>(body) else {
+            return Some((400, serde_json::json!({ "error": "invalid erase payload" })));
+        };
+        let raw_uuid = req.player_uuid.trim();
+        let Some(uid) = parse_uuid_u128(raw_uuid) else {
+            return Some((400, serde_json::json!({ "error": "invalid player_uuid" })));
+        };
+        let was_online = ctx
+            .online_players
+            .lock()
+            .map(|m| m.contains_key(&uid))
+            .unwrap_or(false);
+        if was_online {
+            if let Ok(mut g) = ctx.staff.inner.lock() {
+                g.pending_rpc_actions
+                    .push_back(StaffRpcAction::DisconnectForErase { player_uuid: uid });
+            }
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(25));
+                let still_online = ctx
+                    .online_players
+                    .lock()
+                    .map(|m| m.contains_key(&uid))
+                    .unwrap_or(false);
+                if !still_online {
+                    std::thread::sleep(Duration::from_millis(30));
+                    break;
+                }
+            }
+        }
+        match ctx.db.erase_player_gdpr(raw_uuid, Some(&ctx.world_dir)) {
+            Ok(summary) => return Some((200, summary)),
             Err(e) => return Some((500, serde_json::json!({ "error": e }))),
         }
     }

@@ -1,6 +1,7 @@
 //! What the machines of an island do in one half-second step (10 ticks), and what they remember
 //! from one step to the next: outputs waiting for a belt, water asked and granted, fuel passed on.
 
+use horizon_baf2_proto::MachineActivity as Activity;
 use crate::belts::{facing_delta, next_belt_pos};
 use crate::island_store::SlotCoord;
 use crate::{
@@ -24,6 +25,11 @@ const FUEL_LINE_REACH: usize = 64;
 /// What running machines keep in memory only: all of it is worked out again after a restart.
 #[derive(Default)]
 pub(crate) struct MachineLive {
+    /// Last confirmed visual per loaded block. Never written to island logic snapshots.
+    pub visuals: HashMap<[i32; 3], Activity>,
+    /// Actual island power consumed in the last half-second step, expressed per second.
+    pub draw_per_s: HashMap<[i32; 3], u32>,
+    pub forge_deliveries: HashSet<[i32; 3]>,
     /// Machines with items left in their output slots, sent out as fast as the belt takes them.
     pub pending_outputs: HashSet<[i32; 3]>,
     /// The draw of the operation under way in a Recycler or a Sky Tap. It holds until that
@@ -54,6 +60,9 @@ pub(crate) struct MachineLive {
 impl MachineLive {
     /// Forgets the machines that are gone.
     pub fn retain(&mut self, keep: impl Fn(&[i32; 3]) -> bool) {
+        self.draw_per_s.retain(|p, _| keep(p));
+        self.visuals.retain(|p, _| keep(p));
+        self.forge_deliveries.retain(|p| keep(p));
         self.pending_outputs.retain(|p| keep(p));
         self.seeds.retain(|p, _| keep(p));
         self.coil_due.retain(|p| keep(p));
@@ -441,11 +450,11 @@ fn next_op(
     pos: [i32; 3],
     block_id: &str,
     tick: u64,
-) -> Option<MachineOp> {
+) -> Result<MachineOp, Activity> {
     let op = if block_id == "baf2:assembler" {
         let target = rt.persisted.assembler_targets.get(&pos).map(String::as_str);
         let target = target.unwrap_or(horizon_baf2_proto::ASSEMBLER_TARGETS[0]);
-        let recipe = horizon_baf2_proto::BENCH_RECIPES.iter().find(|r| r.output_item == target)?;
+        let recipe = horizon_baf2_proto::BENCH_RECIPES.iter().find(|r| r.output_item == target).ok_or(Activity::NoInput)?;
         let ready = recipe
             .ingredients
             .iter()
@@ -455,20 +464,20 @@ fn next_op(
             base_ticks: 120,
             power_per_op: 48,
             takes: recipe.ingredients.iter().map(|&(item, need)| (item.to_owned(), need)).collect(),
-        })?
+        }).ok_or(Activity::NoInput)?
     } else {
-        let (input, held) = native_slots::first_input_item(host, level, pos, block_id)?;
+        let (input, held) = native_slots::first_input_item(host, level, pos, block_id).ok_or(Activity::NoInput)?;
         let watered = rt.watered.contains(&pos);
-        let (out, count, base_ticks, power_per_op) = product_of(rt, pos, block_id, &input, watered, tick)?;
+        let (out, count, base_ticks, power_per_op) = product_of(rt, pos, block_id, &input, watered, tick).ok_or(Activity::NoInput)?;
         let need = recipes::processor_input_cost(block_id, &input);
         (held >= need).then(|| MachineOp {
             out: (out.to_owned(), count),
             base_ticks,
             power_per_op,
             takes: vec![(input, need)],
-        })?
+        }).ok_or(Activity::NoInput)?
     };
-    native_slots::outputs_can_accept(host, level, pos, block_id, &op.out.0, op.out.1).then_some(op)
+    native_slots::outputs_can_accept(host, level, pos, block_id, &op.out.0, op.out.1).then_some(op).ok_or(Activity::OutputFull)
 }
 
 /// Runs a processor (Crusher, Smelter, Press, Assembler, Recycler...) for one step. Returns the
@@ -483,7 +492,7 @@ pub(crate) fn run_processor(
     out: Option<[i32; 3]>,
     tick: u64,
     island_power: f64,
-) -> f64 {
+) -> (f64, Activity) {
     let coupler = coupler_level_at(rt, pos);
     let (speed, coupler_power) = recipes::coupler_divisor_and_power(coupler);
     let burns = coupler == 0 && matches!(block_id, "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln");
@@ -506,21 +515,24 @@ pub(crate) fn run_processor(
     if block_id == "baf2:recycler" {
         rt.live.seeds.entry(pos).or_insert_with(|| draw_seed(tick, pos, 0));
     }
-    let Some(first) = next_op(&*host, level, rt, pos, block_id, tick) else {
-        rt.live.water_want.remove(&pos);
-        return 0.0;
+    let first = match next_op(&*host, level, rt, pos, block_id, tick) {
+        Ok(op) => op,
+        Err(reason) => {
+            rt.live.water_want.remove(&pos);
+            return (0.0, reason);
+        }
     };
     if matches!(block_id, "baf2:centrifuge" | "baf2:synthesizer") {
         rt.live.water_want.insert(pos, recipes::PROCESS_WATER_PER_S);
         if rt.live.water_short.contains(&pos) {
-            return 0.0;
+            return (0.0, Activity::NoInput);
         }
     }
 
     let mut drawn = 0.0;
     if burns {
         if !burn_step(host, level, rt, pos, block_id) {
-            return 0.0;
+            return (0.0, Activity::NoInput);
         }
     } else {
         drawn = if coupler > 0 {
@@ -529,7 +541,7 @@ pub(crate) fn run_processor(
             recipes::power_per_step(first.power_per_op, first.base_ticks)
         };
         if island_power < drawn {
-            return 0.0;
+            return (0.0, Activity::NoPower);
         }
     }
 
@@ -572,12 +584,12 @@ pub(crate) fn run_processor(
             }
         }
         rt.dirty = true;
-        op = next_op(&*host, level, rt, pos, block_id, tick);
+        op = next_op(&*host, level, rt, pos, block_id, tick).ok();
         if op.is_none() {
             rt.persisted.machine_slots.entry(pos).or_default().progress = 0;
         }
     }
-    drawn
+    (drawn, Activity::Running)
 }
 
 /// Runs a drill for one step and returns the power it drew. A drill with a full output spends
@@ -592,7 +604,7 @@ pub(crate) fn run_drill(
     out: Option<[i32; 3]>,
     island_power: f64,
     always_on: bool,
-) -> f64 {
+) -> (f64, Activity) {
     flush_output(host, level, rt, pos, block_id, out);
     let coupler = coupler_level_at(rt, pos);
     let burns = block_id == "baf2:burner_drill" && coupler == 0;
@@ -604,10 +616,10 @@ pub(crate) fn run_drill(
         .map(|k| k.id(&*host))
         .unwrap_or_default();
     let Some(ore) = recipes::deposit_to_raw_ore(&below) else {
-        return 0.0;
+        return (0.0, Activity::NoInput);
     };
     if !native_slots::outputs_can_accept(&*host, level, pos, block_id, ore, 1) {
-        return 0.0;
+        return (0.0, Activity::OutputFull);
     }
     let (base_ticks, power_per_op) = recipes::drill_spec(block_id);
     let mut interval = base_ticks;
@@ -615,7 +627,7 @@ pub(crate) fn run_drill(
     if burns {
         drawn = 0.0;
         if !burn_step(host, level, rt, pos, block_id) && !always_on {
-            return 0.0;
+            return (0.0, Activity::NoInput);
         }
     } else {
         // Couplers no longer fit a Burner Drill: one fitted before still runs it.
@@ -625,7 +637,7 @@ pub(crate) fn run_drill(
             drawn = coupler_power * 0.5;
         }
         if island_power < drawn {
-            return 0.0;
+            return (0.0, Activity::NoPower);
         }
     }
     // Uranium comes up at the same pace under any drill.
@@ -635,7 +647,7 @@ pub(crate) fn run_drill(
     if advance(rt, pos, interval, STEP_TICKS) && !(burns && keep_as_fuel(host, level, pos, block_id, ore)) {
         give_output(host, level, rt, pos, block_id, out, (ore, 1));
     }
-    drawn
+    (drawn, Activity::Running)
 }
 
 /// Returns `true` when `pos` has unobstructed open sky vertically above it up to `ISLAND_BUILD_MAX_Y`
@@ -690,24 +702,27 @@ pub(crate) fn run_sky_tap(
     out: Option<[i32; 3]>,
     tick: u64,
     island_power: f64,
-) -> f64 {
+) -> (f64, Activity) {
     const ID: &str = "baf2:sky_tap";
     flush_output(host, level, rt, pos, ID, out);
     if sky_tap_misplaced(&*host, level, pos).is_some() {
-        return 0.0;
+        return (0.0, Activity::NoInput);
     }
     let seed = *rt.live.seeds.entry(pos).or_insert_with(|| draw_seed(tick, pos, 0));
     let item = recipes::sky_tap_roll(seed, tier_at(rt, pos));
     let drawn = recipes::power_per_step(recipes::SKY_TAP_POWER_PER_OP, recipes::SKY_TAP_TICKS);
-    if island_power < drawn || !native_slots::outputs_can_accept(&*host, level, pos, ID, item, 1) {
-        return 0.0;
+    if island_power < drawn {
+        return (0.0, Activity::NoPower);
+    }
+    if !native_slots::outputs_can_accept(&*host, level, pos, ID, item, 1) {
+        return (0.0, Activity::OutputFull);
     }
     if advance(rt, pos, recipes::SKY_TAP_TICKS, STEP_TICKS) {
         give_output(host, level, rt, pos, ID, out, (item, 1));
         rt.live.seeds.insert(pos, draw_seed(tick, pos, 1));
         rt.dirty = true;
     }
-    drawn
+    (drawn, Activity::Running)
 }
 
 /// Moves a machine on by `ticks` in an operation of `base_ticks`. True when it ends.
@@ -724,18 +739,25 @@ pub(crate) fn advance(rt: &mut FactoryRuntime, pos: [i32; 3], base_ticks: u32, t
 
 /// Runs a Condenser or a Water Pump for one step: it draws power only while somebody needs its
 /// water, and none at all on a Reactor's line, so that a cold island can start one.
-pub(crate) fn run_water_maker(rt: &mut FactoryRuntime, pos: [i32; 3], island_power: f64) -> f64 {
+pub(crate) fn run_water_maker(rt: &mut FactoryRuntime, pos: [i32; 3], island_power: f64) -> (f64, Activity) {
     let (speed, _) = recipes::coupler_divisor_and_power(coupler_level_at(rt, pos));
-    let drawn = recipes::CONDENSER_POWER_PER_S * 0.5 * f64::from(speed);
+    let drawn = f64::from(horizon_baf2_proto::WATER_MAKER_POWER) * 0.5 * f64::from(speed);
     if !rt.live.makers_busy.contains(&pos) {
         rt.live.makers_unpowered.remove(&pos);
-        0.0
+        let activity = if !rt.watered.contains(&pos) {
+            Activity::NoInput
+        } else if rt.fluid_state.get(&pos).is_some_and(|line| rt.live.reactor_lines.contains(&line.network_id)) {
+            Activity::Running
+        } else {
+            Activity::Idle
+        };
+        (0.0, activity)
     } else if island_power < drawn {
         rt.live.makers_unpowered.insert(pos);
-        0.0
+        (0.0, Activity::NoPower)
     } else {
         rt.live.makers_unpowered.remove(&pos);
-        drawn
+        (drawn, Activity::Running)
     }
 }
 
@@ -747,7 +769,7 @@ pub(crate) fn run_coolant_mixer(
     rt: &mut FactoryRuntime,
     pos: [i32; 3],
     island_power: f64,
-) -> f64 {
+) -> (f64, Activity) {
     const ID: &str = "baf2:coolant_mixer";
     let (speed, _) = recipes::coupler_divisor_and_power(coupler_level_at(rt, pos));
     let line = rt.fluid_state.get(&pos).copied().unwrap_or_default();
@@ -759,20 +781,20 @@ pub(crate) fn run_coolant_mixer(
     if !ready {
         rt.live.water_want.remove(&pos);
         rt.live.mixers_running.remove(&pos);
-        return 0.0;
+        return (0.0, if tanks_full { Activity::OutputFull } else { Activity::NoInput });
     }
     rt.live.water_want.insert(pos, recipes::MIXER_WATER_PER_S * speed);
     let drawn = recipes::MIXER_POWER_PER_S * 0.5 * f64::from(speed);
     if rt.live.water_short.contains(&pos) || island_power < drawn {
         rt.live.mixers_running.remove(&pos);
-        return 0.0;
+        return (0.0, if rt.live.water_short.contains(&pos) { Activity::NoInput } else { Activity::NoPower });
     }
     rt.live.mixers_running.insert(pos);
     if advance(rt, pos, recipes::MIXER_OP_TICKS, STEP_TICKS * speed) {
         let _ = native_slots::consume_from_inputs(host, level, pos, ID, "baf2:biomass", 1);
         rt.dirty = true;
     }
-    drawn
+    (drawn, Activity::Running)
 }
 
 /// The block in front of a machine, when it is on the same island.
@@ -785,6 +807,27 @@ pub(crate) fn front_of(pos: [i32; 3], facing: &str) -> Option<[i32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn water_source_demand_power_and_reactor_drive_the_same_visual_as_the_draw() {
+        let pos = [3, 64, 4];
+        let mut rt = FactoryRuntime::default();
+        assert_eq!(run_water_maker(&mut rt, pos, 100.0), (0.0, Activity::NoInput));
+        rt.watered.insert(pos);
+        assert_eq!(run_water_maker(&mut rt, pos, 0.0), (0.0, Activity::Idle));
+        rt.live.makers_busy.insert(pos);
+        for (lvl, step) in [(0, 15.0), (1, 30.0), (2, 60.0), (3, 120.0)] {
+            rt.persisted.coupler_levels.insert(pos, lvl);
+            assert_eq!(run_water_maker(&mut rt, pos, step - 1.0), (0.0, Activity::NoPower));
+            assert!(rt.live.makers_unpowered.contains(&pos));
+            assert_eq!(run_water_maker(&mut rt, pos, step), (step, Activity::Running));
+            assert!(!rt.live.makers_unpowered.contains(&pos));
+        }
+        rt.live.makers_busy.clear();
+        rt.live.reactor_lines.insert(10);
+        rt.fluid_state.insert(pos, crate::FluidNodeInfo { network_id: 10, ..Default::default() });
+        assert_eq!(run_water_maker(&mut rt, pos, 0.0), (0.0, Activity::Running));
+    }
 
     #[test]
     fn solar_panels_give_half_at_night() {

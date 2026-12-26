@@ -44,8 +44,11 @@ pub fn render_mod_screen(
     sw: f32,
     sh: f32,
 ) -> ([f32; 4], Option<Vec<Text>>) {
-    draw.blur_behind();
-    draw.fill([0.0, 0.0, sw, sh], BX_SCRIM);
+    // Full-height right Quests Sidebar keeps the 3D world crisp and unobstructed on the left (zero blur/scrim).
+    if st.active_modal != ModalKind::Quests {
+        draw.blur_behind();
+        draw.fill([0.0, 0.0, sw, sh], BX_SCRIM);
+    }
     st.modal_clip_rect = None;
     st.reactor_slider_rect = None;
 
@@ -56,7 +59,7 @@ pub fn render_mod_screen(
         ModalKind::Battery => render_battery_modal(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::Bench => render_bench_modal(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::WirelessTerminal => render_terminal_modal(host, draw, st, buttons, mouse, sw, sh),
-        ModalKind::Quests => render_quests_modal(host, draw, st, buttons, mouse, sw, sh),
+        ModalKind::Quests => crate::quest_sidebar::render_quests_sidebar(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::Condenser => render_condenser_modal(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::HomesteadCore => render_core_modal(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::Collider => render_collider_modal(host, draw, st, buttons, mouse, sw, sh),
@@ -71,7 +74,7 @@ pub fn render_mod_screen(
             crate::admin_panel::render_admin_panel_modal(host, draw, st, buttons, mouse, sw, sh)
         }
         ModalKind::AdminPanel | ModalKind::Islands | ModalKind::None => {
-            render_islands_modal(host, draw, st, buttons, mouse, sw, sh)
+            crate::islands_panel::render_islands_panel_modal(host, draw, st, buttons, mouse, sw, sh)
         }
     }
 }
@@ -302,7 +305,7 @@ fn render_reactor_modal(
     if rsnap.plan_mode || !rsnap.valid {
         return render_reactor_plan_mode(host, draw, st, buttons, mouse, rect, &rsnap);
     }
-    render_reactor_running_mode(draw, st, buttons, mouse, rect, &rsnap)
+    render_reactor_running_mode(fr, draw, st, buttons, mouse, rect, &rsnap)
 }
 
 fn render_reactor_plan_mode(
@@ -314,11 +317,13 @@ fn render_reactor_plan_mode(
     rect: [f32; 4],
     r: &ReactorSnapshot,
 ) -> ([f32; 4], Option<Vec<Text>>) {
+    use crate::i18n::tr;
     let [x, y, w, h] = rect;
+    let fr = crate::i18n::client_is_french(host);
     draw_mc_window(draw, rect, "");
     draw_reactor_face_icon(draw, [x + 8.0, y + 5.0, 18.0, 18.0]);
-    draw_scaled_text(draw, "Reactor", [x + 31.0, y + 5.0], 1.00, MC_TEXT_DARK, false, false);
-    let sub = format!("{}×{}×{} · Plan Mode", r.plan_dims[0], r.plan_dims[1], r.plan_dims[2]);
+    draw_scaled_text(draw, tr(fr, "Réacteur", "Reactor"), [x + 31.0, y + 5.0], 1.00, MC_TEXT_DARK, false, false);
+    let sub = format!("{}×{}×{} · {}", r.plan_dims[0], r.plan_dims[1], r.plan_dims[2], tr(fr, "Plan", "Plan Mode"));
     draw_scaled_text(draw, &sub, [x + 31.0, y + 16.0], 0.76, MC_CYAN_DARK, false, false);
     if r.valid {
         draw_bx_button(
@@ -326,7 +331,7 @@ fn render_reactor_plan_mode(
             buttons,
             mouse,
             [x + w - 104.0, y + 5.5, 80.0, 16.0],
-            "Back to Running",
+            tr(fr, "Commandes", "Back to Running"),
             BxButtonStyle::PrimaryGreen,
             false,
             Some(ButtonAction::Send(UiAction::ReactorEnterPlan { pos: r.min_pos })),
@@ -336,7 +341,7 @@ fn render_reactor_plan_mode(
     draw_mc_divider(draw, x + 8.0, y + 27.0, w - 16.0);
 
     // Dimension steppers + native Guide toggle + Fill Shell
-    let axes = [("wide", 0u8, r.plan_dims[0]), ("tall", 1u8, r.plan_dims[1]), ("deep", 2u8, r.plan_dims[2])];
+    let axes = [(tr(fr, "large", "wide"), 0u8, r.plan_dims[0]), (tr(fr, "haut", "tall"), 1u8, r.plan_dims[1]), (tr(fr, "prof.", "deep"), 2u8, r.plan_dims[2])];
     for (i, (lbl, ax, val)) in axes.into_iter().enumerate() {
         let ax_x = x + 10.0 + (i as f32) * 78.0;
         draw_bx_button(
@@ -370,7 +375,7 @@ fn render_reactor_plan_mode(
         buttons,
         mouse,
         [x + 250.0, y + 33.0, 62.0, 17.0],
-        if r.guide_on { "Guide: ON" } else { "Guide: OFF" },
+        if r.guide_on { tr(fr, "Guide actif", "Guide: ON") } else { tr(fr, "Guide inactif", "Guide: OFF") },
         if r.guide_on { BxButtonStyle::PrimaryBlue } else { BxButtonStyle::Secondary },
         false,
         Some(ButtonAction::Send(UiAction::ReactorToggleGuide { pos: r.min_pos })),
@@ -380,7 +385,7 @@ fn render_reactor_plan_mode(
         buttons,
         mouse,
         [x + 316.0, y + 33.0, 70.0, 17.0],
-        "Fill Shell",
+        tr(fr, "Remplir", "Fill Shell"),
         BxButtonStyle::PrimaryGold,
         false,
         Some(ButtonAction::Send(UiAction::ReactorFillShell { pos: r.min_pos })),
@@ -390,9 +395,9 @@ fn render_reactor_plan_mode(
         let alert = [x + 10.0, y + 55.0, w - 20.0, 19.0];
         draw_mc_monitor(draw, alert, Some(BX_DANGER_RED));
         let msg = if r.wrong_count == 1 {
-            "1 block is in the wrong place: break the red one.".to_owned()
+            tr(fr, "Retirez le bloc mal placé, indiqué en rouge.", "1 block is in the wrong place: break the red one.").to_owned()
         } else {
-            format!("{} blocks are in the wrong place: break the red ones.", r.wrong_count)
+            format!("{} {}", r.wrong_count, tr(fr, "blocs mal placés à retirer en rouge.", "misplaced blocks to remove in red."))
         };
         draw_scaled_text(draw, &msg, [alert[0] + 8.0, alert[1] + 5.5], 0.80, 0xFFFFB4B4, true, false);
     }
@@ -403,14 +408,14 @@ fn render_reactor_plan_mode(
     draw_mc_stone_card(draw, fc, None, None, Some(BX_SLIDER_BLUE));
     draw_mc_slot(draw, [fc[0] + 8.0, fc[1] + 10.0, 22.0, 22.0], None);
     draw_item_id(host, draw, "baf2:reactor_frame", [fc[0] + 11.0, fc[1] + 13.0], 16.0);
-    draw_scaled_text(draw, "Reactor Frame", [fc[0] + 36.0, fc[1] + 8.0], 0.86, MC_TEXT_DARK, false, false);
+    draw_scaled_text(draw, tr(fr, "Châssis du réacteur", "Reactor Frame"), [fc[0] + 36.0, fc[1] + 8.0], 0.86, MC_TEXT_DARK, false, false);
     let f_short = r.frame_need.saturating_sub(r.frame_have);
     let f_txt = if r.frame_need == 0 {
-        "Shell edges complete ✓".to_owned()
+        tr(fr, "Arêtes terminées ✓", "Shell edges complete ✓").to_owned()
     } else if f_short > 0 {
-        format!("Need {} · Have {} ({} short)", r.frame_need, r.frame_have, f_short)
+        format!("{}/{} · {} {}", r.frame_have, r.frame_need, f_short, tr(fr, "manquants", "short"))
     } else {
-        format!("Need {} · Have {} ✓ Ready", r.frame_need, r.frame_have)
+        format!("{}/{} ✓ {}", r.frame_have, r.frame_need, tr(fr, "Prêt", "Ready"))
     };
     draw_scaled_text(
         draw,
@@ -421,23 +426,23 @@ fn render_reactor_plan_mode(
         false,
         false,
     );
-    draw_scaled_text(draw, "Edges & bottom floor", [fc[0] + 36.0, fc[1] + 36.0], 0.70, MC_TEXT_SUB, false, false);
+    draw_scaled_text(draw, tr(fr, "Arêtes et plancher", "Edges & bottom floor"), [fc[0] + 36.0, fc[1] + 36.0], 0.70, MC_TEXT_SUB, false, false);
 
     // Glass Card (recessed stone + native `widget/checkbox`!)
     let gc = [x + 202.0, card_y, 184.0, 56.0];
     draw_mc_stone_card(draw, gc, None, None, Some(BX_CYAN));
     draw_mc_slot(draw, [gc[0] + 8.0, gc[1] + 10.0, 22.0, 22.0], None);
     draw_item_id(host, draw, "baf2:reactor_glass", [gc[0] + 11.0, gc[1] + 13.0], 16.0);
-    draw_scaled_text(draw, "Reactor Glass", [gc[0] + 36.0, gc[1] + 8.0], 0.86, MC_TEXT_DARK, false, false);
+    draw_scaled_text(draw, tr(fr, "Vitre du réacteur", "Reactor Glass"), [gc[0] + 36.0, gc[1] + 8.0], 0.86, MC_TEXT_DARK, false, false);
     let g_short = r.glass_need.saturating_sub(r.glass_have);
     let g_txt = if !r.use_glass {
-        "Using Frames for walls".to_owned()
+        tr(fr, "Murs en châssis", "Using Frames for walls").to_owned()
     } else if r.glass_need == 0 {
-        "Wall windows complete ✓".to_owned()
+        tr(fr, "Vitrage terminé ✓", "Wall windows complete ✓").to_owned()
     } else if g_short > 0 {
-        format!("Need {} · Have {} ({} short)", r.glass_need, r.glass_have, g_short)
+        format!("{}/{} · {} {}", r.glass_have, r.glass_need, g_short, tr(fr, "manquants", "short"))
     } else {
-        format!("Need {} · Have {} ✓ Ready", r.glass_need, r.glass_have)
+        format!("{}/{} ✓ {}", r.glass_have, r.glass_need, tr(fr, "Prêt", "Ready"))
     };
     draw_scaled_text(
         draw,
@@ -455,7 +460,7 @@ fn render_reactor_plan_mode(
         [gc[0] + 36.0, gc[1] + 36.0, 96.0, 14.0],
         [gc[0] + 36.0, gc[1] + 36.0],
         r.use_glass,
-        "Use Glass",
+        tr(fr, "Vitrage", "Use Glass"),
         MC_TEXT_DARK,
         ButtonAction::Send(UiAction::ReactorToggleGlass { pos: r.min_pos }),
     );
@@ -463,10 +468,10 @@ fn render_reactor_plan_mode(
     // Build Guide Summary Footer
     let foot_y = y + h - 76.0;
     draw_mc_panel_inset(draw, [x + 10.0, foot_y, w - 20.0, 66.0], None, Some(BX_AMBER));
-    draw_scaled_text(draw, "How to build a Nuclear Reactor", [x + 18.0, foot_y + 6.0], 0.82, MC_AMBER_DARK, false, false);
+    draw_scaled_text(draw, tr(fr, "Construction du réacteur nucléaire", "How to build a Nuclear Reactor"), [x + 18.0, foot_y + 6.0], 0.82, MC_AMBER_DARK, false, false);
     draw_scaled_text(
         draw,
-        "1. Set size (4×4×4 to 12×12×12) & press Fill Shell (pulls from inventory & Silos).",
+        tr(fr, "1. Choisissez la taille (4 à 12) puis Remplir pour utiliser vos stocks et silos.", "1. Set size (4×4×4 to 12×12×12) & press Fill Shell (pulls from inventory & Silos)."),
         [x + 18.0, foot_y + 19.0],
         0.72,
         MC_TEXT_DARK,
@@ -475,7 +480,7 @@ fn render_reactor_plan_mode(
     );
     draw_scaled_text(
         draw,
-        "2. Place Fuel Rods, Graphite (boosts adjacent Rods +50%) & Coolant Channels inside.",
+        tr(fr, "2. Ajoutez barres, graphite (+50 % par barre voisine) et canaux de refroidissement.", "2. Place Fuel Rods, Graphite (boosts adjacent Rods +50%) & Coolant Channels inside."),
         [x + 18.0, foot_y + 31.0],
         0.72,
         MC_TEXT_DARK,
@@ -484,7 +489,9 @@ fn render_reactor_plan_mode(
     );
     draw_scaled_text(
         draw,
-        "3. Replace wall blocks with Reactor Ports (Wrench cycles Fuel / Water / Waste).",
+        tr(fr,
+            "3. Ports · Clé pour alterner combustible / déchets / eau ou cryo / courant.",
+            "3. Wall ports · Wrench cycles fuel / waste / water or cryo / power."),
         [x + 18.0, foot_y + 43.0],
         0.72,
         MC_TEXT_SUB,
@@ -505,6 +512,7 @@ fn render_reactor_plan_mode(
 }
 
 fn render_reactor_running_mode(
+    fr: bool,
     draw: &mut dyn DrawContext,
     st: &mut ClientUiState,
     buttons: &mut Vec<HitButton>,
@@ -512,6 +520,7 @@ fn render_reactor_running_mode(
     rect: [f32; 4],
     r: &ReactorSnapshot,
 ) -> ([f32; 4], Option<Vec<Text>>) {
+    use crate::i18n::tr;
     let [x, y, w, h] = rect;
     let mut tooltip = None;
 
@@ -524,7 +533,7 @@ fn render_reactor_running_mode(
 
     draw_mc_window(draw, rect, "");
     draw_reactor_face_icon(draw, [x + 8.0, y + 5.0, 18.0, 18.0]);
-    draw_scaled_text(draw, "Reactor", [x + 31.0, y + 5.0], 1.00, MC_TEXT_DARK, false, false);
+    draw_scaled_text(draw, tr(fr, "Réacteur", "Reactor"), [x + 31.0, y + 5.0], 1.00, MC_TEXT_DARK, false, false);
 
     // Clickable `10×11×10 ✎ · Running` header badge (click dimensions to enter Plan Mode!)
     let dims_str = format!("{}×{}×{} ✎", r.dims[0], r.dims[1], r.dims[2]);
@@ -544,9 +553,9 @@ fn render_reactor_running_mode(
         kind: ButtonAction::Send(UiAction::ReactorEnterPlan { pos: r.min_pos }),
     });
     if point_in(mouse, dim_rect) {
-        tooltip = Some(vec![Text::literal("Click to open Reactor Plan & Resize Mode")]);
+        tooltip = Some(vec![Text::literal(tr(fr, "Ouvrez le plan pour modifier les dimensions du réacteur", "Click to open Reactor Plan & Resize Mode"))]);
     }
-    let st_lbl = if r.running { " · Running" } else { " · Stopped" };
+    let st_lbl = if r.running { tr(fr, " · En marche", " · Running") } else { tr(fr, " · Arrêté", " · Stopped") };
     draw_scaled_text(
         draw,
         st_lbl,
@@ -558,7 +567,7 @@ fn render_reactor_running_mode(
     );
 
     // Native stone `Take apart` + subtle stone `[×]`
-    let ta_lbl = if st.take_apart_confirm_ticks > 0 { "Confirm?" } else { "Take apart" };
+    let ta_lbl = if st.take_apart_confirm_ticks > 0 { tr(fr, "Confirmer ?", "Confirm?") } else { tr(fr, "Démonter", "Take apart") };
     draw_bx_button(
         draw,
         buttons,
@@ -578,26 +587,26 @@ fn render_reactor_running_mode(
     // Left Column: Fuel & Water recessed dark monitors
     let fuel_card = [x + 10.0, top_y, 92.0, 55.0];
     draw_mc_monitor(draw, fuel_card, Some(BX_LIME));
-    draw_scaled_text(draw, "Fuel", [fuel_card[0] + 8.0, fuel_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
+    draw_scaled_text(draw, tr(fr, "Combustible", "Fuel"), [fuel_card[0] + 8.0, fuel_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
     draw_scaled_text(draw, &fmt_commas(r.fuel_pellets as u64), [fuel_card[0] + 8.0, fuel_card[1] + 18.0], 1.12, BX_TEXT_WHITE, true, true);
-    let fl_sub = if r.fuel_minutes_left >= 999 { "idle".into() } else { format!("{} min left", r.fuel_minutes_left) };
+    let fl_sub = if r.fuel_minutes_left >= 999 { tr(fr, "au repos", "idle").into() } else { format!("{} {}", r.fuel_minutes_left, tr(fr, "min restantes", "min left")) };
     draw_scaled_text(draw, &fl_sub, [fuel_card[0] + 8.0, fuel_card[1] + 36.0], 0.74, BX_TEXT_WHITE, false, false);
     buttons.push(HitButton {
         rect: fuel_card,
         kind: ButtonAction::Send(UiAction::ReactorFeedFuel { pos: r.min_pos }),
     });
     if point_in(mouse, fuel_card) {
-        tooltip = Some(vec![Text::literal("Click to feed Uranium Pellets / Fuel Rods from inventory")]);
+        tooltip = Some(vec![Text::literal(tr(fr, "Ajoutez les pastilles ou les barres de votre inventaire", "Click to feed Uranium Pellets / Fuel Rods from inventory"))]);
     }
 
     let water_card = [x + 10.0, top_y + 59.0, 92.0, 56.0];
     let w_col = if r.coolant_kind == 2 { BX_CRYO } else { BX_CYAN };
     draw_mc_monitor(draw, water_card, Some(w_col));
-    draw_scaled_text(draw, if r.coolant_kind == 2 { "Cryo" } else { "Water" }, [water_card[0] + 8.0, water_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
+    draw_scaled_text(draw, if r.coolant_kind == 2 { "Cryo" } else { tr(fr, "Eau", "Water") }, [water_card[0] + 8.0, water_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
     draw_scaled_text(draw, &format!("{}/s", format_compact_rate(r.water_rate_per_s)), [water_card[0] + 8.0, water_card[1] + 18.0], 1.08, BX_TEXT_WHITE, true, true);
-    let w_sub = format!("{} · {}", if r.water_enough { "enough" } else { "low!" }, format_compact_rate(r.water_stored));
+    let w_sub = format!("{} · {}", if r.water_enough { tr(fr, "suffisant", "enough") } else { tr(fr, "faible !", "low!") }, format_compact_rate(r.water_stored));
     draw_scaled_text(draw, &w_sub, [water_card[0] + 8.0, water_card[1] + 35.0], 0.72, if r.water_enough { BX_TEXT_WHITE } else { BX_DANGER_RED }, false, false);
-    draw_scaled_text(draw, "stored", [water_card[0] + 8.0, water_card[1] + 44.0], 0.70, BX_TEXT_MUTED, false, false);
+    draw_scaled_text(draw, tr(fr, "en réserve", "stored"), [water_card[0] + 8.0, water_card[1] + 44.0], 0.70, BX_TEXT_MUTED, false, false);
 
     // Dark-contrast flux arrows on `#C6C6C6` stone between monitors
     draw_scaled_text(draw, "→", [x + 105.0, top_y + 22.0], 1.05, MC_GREEN_DARK, true, false);
@@ -643,14 +652,14 @@ fn render_reactor_running_mode(
     let ly_row = mid[1] + 68.0;
     draw.fill([mid[0] + 5.0, ly_row, 70.0, 12.0], MC_MONITOR_CARD);
     draw_bx_button(draw, buttons, mouse, [mid[0] + 5.0, ly_row, 12.0, 12.0], "▼", BxButtonStyle::Secondary, st.reactor_layer == 0, Some(ButtonAction::ReactorLayerDelta(-1)));
-    let ltxt = format!("Layer {} of {}", st.reactor_layer + 1, max_layers);
+    let ltxt = format!("{} {}/{}", tr(fr, "Couche", "Layer"), st.reactor_layer + 1, max_layers);
     let lw = scaled_text_width(draw, &ltxt, 0.66, false);
     draw_scaled_text(draw, &ltxt, [mid[0] + 40.0 - lw * 0.5, ly_row + 3.0], 0.66, BX_TEXT_WHITE, false, false);
     draw_bx_button(draw, buttons, mouse, [mid[0] + 63.0, ly_row, 12.0, 12.0], "▲", BxButtonStyle::Secondary, st.reactor_layer >= st.reactor_max_layer, Some(ButtonAction::ReactorLayerDelta(1)));
 
     // Heat Readout + Vertical 4-Band Thermometer (`50 / 90 / 100` + white triangle pointer)
     let hx0 = mid[0] + 79.0;
-    draw_scaled_text(draw, "Heat", [hx0, mid[1] + 6.0], 0.86, BX_TEXT_WHITE, true, false);
+    draw_scaled_text(draw, tr(fr, "Chaleur", "Heat"), [hx0, mid[1] + 6.0], 0.86, BX_TEXT_WHITE, true, false);
     let hcol = match r.heat_pct {
         0..=49 => BX_HEAT_BLUE,
         50..=89 => BX_AMBER,
@@ -658,7 +667,14 @@ fn render_reactor_running_mode(
         _ => BX_HEAT_RED,
     };
     draw_scaled_text(draw, &format!("{}%", r.heat_pct), [hx0, mid[1] + 17.0], 1.05, BX_TEXT_WHITE, true, true);
-    draw_scaled_text(draw, reactor_heat_label(r.heat_pct), [hx0, mid[1] + 31.0], 0.80, hcol, true, false);
+    let heat = match reactor_heat_label(r.heat_pct) {
+        "cold" if fr => "froid",
+        "warm" if fr => "tiède",
+        "hot" if fr => "chaud",
+        "critical" if fr => "critique",
+        label => label,
+    };
+    draw_scaled_text(draw, heat, [hx0, mid[1] + 31.0], 0.80, hcol, true, false);
 
     let tx = mid[0] + 125.0;
     let ty = mid[1] + 6.0;
@@ -684,7 +700,7 @@ fn render_reactor_running_mode(
     // Most it can make + Rods / Cooling / Size bars + per Pellet
     draw_scaled_text(
         draw,
-        &format!("Most it can make: ⚡ {}/s", format_compact_rate(r.max_power_mw.max(0) as u32)),
+        &format!("{} ⚡ {}/s", tr(fr, "Maximum", "Maximum output"), format_compact_rate(r.max_power_mw.max(0) as u32)),
         [mid[0] + 6.0, mid[1] + 83.0],
         0.74,
         BX_TEXT_WHITE,
@@ -692,9 +708,9 @@ fn render_reactor_running_mode(
         false,
     );
     let bars = [
-        ("Rods", r.rods_pct, r.bottleneck == "rods", BX_LIME),
-        ("Cooling", r.cooling_pct, r.bottleneck == "cooling", BX_CYAN),
-        ("Size", r.size_pct, r.bottleneck == "size", BX_AMBER),
+        (tr(fr, "Barres", "Rods"), r.rods_pct, r.bottleneck == "rods", BX_LIME),
+        (tr(fr, "Refroid.", "Cooling"), r.cooling_pct, r.bottleneck == "cooling", BX_CYAN),
+        (tr(fr, "Taille", "Size"), r.size_pct, r.bottleneck == "size", BX_AMBER),
     ];
     for (bi, (blbl, pct, is_bn, bcol)) in bars.into_iter().enumerate() {
         let bx = mid[0] + 6.0 + (bi as f32) * 50.0;
@@ -714,7 +730,7 @@ fn render_reactor_running_mode(
     // Right Column: Power & Waste recessed dark monitors
     let pwr_card = [x + 294.0, top_y, 92.0, 55.0];
     draw_mc_monitor(draw, pwr_card, Some(BX_AMBER));
-    draw_scaled_text(draw, "Power", [pwr_card[0] + 8.0, pwr_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
+    draw_scaled_text(draw, tr(fr, "Puissance", "Power"), [pwr_card[0] + 8.0, pwr_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
     draw_scaled_text(
         draw,
         &format!("⚡ {}/s", format_compact_rate(r.power_mw.max(0) as u32)),
@@ -725,15 +741,15 @@ fn render_reactor_running_mode(
         true,
     );
     if r.power_store_full {
-        draw_scaled_text(draw, "store full: lower", [pwr_card[0] + 8.0, pwr_card[1] + 35.0], 0.66, BX_TEXT_WHITE, false, false);
-        draw_scaled_text(draw, "Power to save fuel", [pwr_card[0] + 8.0, pwr_card[1] + 44.0], 0.66, BX_TEXT_MUTED, false, false);
+        draw_scaled_text(draw, tr(fr, "Stock plein, baissez", "store full: lower"), [pwr_card[0] + 8.0, pwr_card[1] + 35.0], 0.66, BX_TEXT_WHITE, false, false);
+        draw_scaled_text(draw, tr(fr, "la puissance", "Power to save fuel"), [pwr_card[0] + 8.0, pwr_card[1] + 44.0], 0.66, BX_TEXT_MUTED, false, false);
     } else {
-        draw_scaled_text(draw, "feeding island grid", [pwr_card[0] + 8.0, pwr_card[1] + 36.0], 0.68, BX_SURPLUS_GREEN, false, false);
+        draw_scaled_text(draw, tr(fr, "Alimente l’île", "feeding island grid"), [pwr_card[0] + 8.0, pwr_card[1] + 36.0], 0.68, BX_SURPLUS_GREEN, false, false);
     }
 
     let waste_card = [x + 294.0, top_y + 59.0, 92.0, 56.0];
     draw_mc_monitor(draw, waste_card, Some(BX_AMBER));
-    draw_scaled_text(draw, "Waste", [waste_card[0] + 8.0, waste_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
+    draw_scaled_text(draw, tr(fr, "Déchets", "Waste"), [waste_card[0] + 8.0, waste_card[1] + 6.0], 0.78, BX_TEXT_MUTED, false, false);
     draw_scaled_text(
         draw,
         &format!("{}/{}", r.waste_stored, r.waste_cap),
@@ -743,14 +759,14 @@ fn render_reactor_running_mode(
         true,
         true,
     );
-    let ws_sub = if r.waste_minutes_to_full >= 999 { "steady".into() } else { format!("full in {} min", r.waste_minutes_to_full) };
+    let ws_sub = if r.waste_minutes_to_full >= 999 { tr(fr, "stable", "steady").into() } else { format!("{} {} min", tr(fr, "plein dans", "full in"), r.waste_minutes_to_full) };
     draw_scaled_text(draw, &ws_sub, [waste_card[0] + 8.0, waste_card[1] + 36.0], 0.72, BX_TEXT_WHITE, false, false);
     buttons.push(HitButton {
         rect: waste_card,
         kind: ButtonAction::Send(UiAction::ReactorTakeWaste { pos: r.min_pos }),
     });
     if point_in(mouse, waste_card) {
-        tooltip = Some(vec![Text::literal("Click to collect Spent Pellets into inventory")]);
+        tooltip = Some(vec![Text::literal(tr(fr, "Récupérez les pastilles usées", "Click to collect Spent Pellets into inventory"))]);
     }
 
     // Bottleneck Diagnostic Line (shadowless `#404040` on `#C6C6C6`)
@@ -773,7 +789,7 @@ fn render_reactor_running_mode(
     st.reactor_slider_track_w = slider_rect[2] - 8.0;
     st.reactor_slider_rect = Some([slider_rect[0] - 2.0, slider_rect[1] - 2.0, slider_rect[2] + 4.0, slider_rect[3] + 8.0]);
     let s_hov = st.dragging_reactor_slider || point_in(mouse, slider_rect);
-    let s_lbl = format!("Power: {disp_pct}%");
+    let s_lbl = format!("{} {disp_pct}%", tr(fr, "Puissance", "Power"));
     draw_mc_slider(draw, slider_rect, disp_pct as f32 / 100.0, s_hov, Some(&s_lbl));
 
     // Green safe-cap guide bar cleanly tucked directly under the native slider!
@@ -790,7 +806,7 @@ fn render_reactor_running_mode(
         [x + 236.0, ctrl_y + 2.0, 74.0, 15.0],
         [x + 236.0, ctrl_y + 2.5],
         r.overdrive,
-        "Overdrive",
+        tr(fr, "Surrégime", "Overdrive"),
         if r.overdrive { MC_AMBER_DARK } else { MC_TEXT_DARK },
         ButtonAction::Send(UiAction::ReactorToggleOverdrive { pos: r.min_pos }),
     );
@@ -801,7 +817,7 @@ fn render_reactor_running_mode(
         buttons,
         mouse,
         [x + 318.0, ctrl_y + 1.0, 68.0, 18.0],
-        if r.running { "Shut down" } else { "Start" },
+        if r.running { tr(fr, "Arrêter", "Shut down") } else { tr(fr, "Démarrer", "Start") },
         if r.running { BxButtonStyle::DangerRed } else { BxButtonStyle::PrimaryGreen },
         false,
         Some(ButtonAction::Send(UiAction::ReactorTogglePower { pos: r.min_pos })),
@@ -809,12 +825,12 @@ fn render_reactor_running_mode(
 
     // Bottom Telemetry Summary Line
     let foot = format!(
-        "At {}%: ⚡ {}/s · heat {}% · {} water/s · {:.0} pellets/min",
-        disp_pct,
+        "{disp_pct}% · ⚡ {}/s · {} {}% · {} {}/s · {:.0} {}/min",
         format_compact_rate(r.power_mw.max(0) as u32),
-        r.heat_pct,
+        tr(fr, "chaleur", "heat"), r.heat_pct,
         format_compact_rate(r.water_rate_per_s),
-        r.pellets_per_min
+        if r.coolant_kind == 2 { "cryo" } else { tr(fr, "eau", "water") },
+        r.pellets_per_min, tr(fr, "pastilles", "pellets")
     );
     draw_scaled_text(draw, &foot, [x + 12.0, y + h - 18.0], 0.76, MC_TEXT_SUB, false, false);
 
@@ -1538,123 +1554,8 @@ fn render_terminal_modal(
 }
 
 // =========================================================================
-// 6. QUESTS (`#C6C6C6` Advancements / Book Native Styling + 15 Tier Tabs + `widget/checkbox` 3D Guide)
+// 6. QUESTS -> delegated to `crate::quest_sidebar` (full-height right sidebar)
 // =========================================================================
-
-fn render_quests_modal(
-    host: &dyn ClientHost,
-    draw: &mut dyn DrawContext,
-    st: &mut ClientUiState,
-    buttons: &mut Vec<HitButton>,
-    mouse: [f32; 2],
-    sw: f32,
-    sh: f32,
-) -> ([f32; 4], Option<Vec<Text>>) {
-    let fr = crate::i18n::client_is_french(host);
-    let rect = crate::i18n::clamp_modal_rect(sw, sh, 364.0, 232.0);
-    let [x, y, w, h] = rect;
-
-    draw_mc_window(draw, rect, "");
-    draw_scaled_text(draw, crate::i18n::tr(fr, "Quêtes", "Quests"), [x + 10.0, y + 7.5], 0.98, MC_TEXT_DARK, false, false);
-    let done_str = format!(
-        "{}/{} {} · {}/{} {}",
-        st.hud.main_quests_done,
-        st.hud.main_quests_total.max(1),
-        crate::i18n::tr(fr, "Princ.", "Main"),
-        st.hud.side_quests_done,
-        st.hud.side_quests_total.max(1),
-        crate::i18n::tr(fr, "Annexes", "Side")
-    );
-    draw_scaled_text(draw, &done_str, [x + 56.0, y + 8.5], 0.76, MC_GREEN_DARK, false, false);
-
-    // Native Horizon `widget/checkbox` for 3D Quest Guide ON/OFF
-    draw_mc_checkbox(
-        draw,
-        buttons,
-        mouse,
-        [x + w - 98.0, y + 5.5, 72.0, 14.0],
-        [x + w - 98.0, y + 5.5],
-        st.hud.quest_guide_enabled,
-        crate::i18n::tr(fr, "Guide 3D", "3D Guide"),
-        MC_TEXT_DARK,
-        ButtonAction::Send(UiAction::ToggleQuestGuide),
-    );
-    draw_bx_close_btn(draw, buttons, mouse, [x + w - 19.0, y + 5.5, 13.0, 13.0], ButtonAction::CloseModScreen);
-    draw_mc_divider(draw, x + 8.0, y + 23.0, w - 16.0);
-
-    // 15 Native Stone Tier Tabs (`1..5`, `S1..S5`, `A1..A5`)
-    let tab_w = ((w - 20.0 - 14.0) / 15.0).floor().max(16.0);
-    for t in 1u32..=15 {
-        let tx = x + 10.0 + ((t - 1) as f32) * (tab_w + 1.0);
-        let active = st.quest_tier_tab == t;
-        draw_bx_button(
-            draw,
-            buttons,
-            mouse,
-            [tx, y + 27.0, tab_w, 15.0],
-            tier_short_code(t),
-            if active { BxButtonStyle::ActiveTab } else { BxButtonStyle::Secondary },
-            false,
-            Some(ButtonAction::SelectQuestTier(t)),
-        );
-    }
-
-    // Tier Heading + Gold Completion Bar
-    let cur_t = st.quest_tier_tab.clamp(1, 15);
-    let tier_quests: Vec<_> = st.hud.quests.iter().filter(|q| q.phase == cur_t).collect();
-    let t_done = tier_quests.iter().filter(|q| q.completed).count();
-    let t_tot = tier_quests.len().max(1);
-    draw_scaled_text(draw, tier_display_name_i18n(cur_t, fr), [x + 10.0, y + 47.0], 0.84, MC_TEXT_DARK, false, false);
-    draw_bx_bar(draw, [x + 148.0, y + 48.0, (w - 198.0).max(80.0), 7.0], t_done as f32 / t_tot as f32, BX_GOLD);
-    draw_scaled_text(draw, &format!("{t_done}/{t_tot}"), [x + w - 42.0, y + 47.5], 0.76, MC_AMBER_DARK, false, false);
-
-    // Recessed Stone Scroll List
-    let list = [x + 10.0, y + 60.0, w - 20.0, (h - 68.0).max(60.0)];
-    draw_mc_panel_inset(draw, list, Some(0xFFA0A0A0), None);
-    st.modal_clip_rect = Some(list);
-    let card_h = 34.0;
-    let total_h = (tier_quests.len() as f32) * card_h + 8.0;
-    st.modal_max_scroll = (total_h - list[3]).max(0.0);
-    st.modal_scroll = st.modal_scroll.clamp(0.0, st.modal_max_scroll);
-
-    let clip_inner = [list[0] + 1.0, list[1] + 1.0, list[2] - 8.0, list[3] - 2.0];
-    let _ = draw.push_clip(clip_inner);
-    let mut cy = list[1] + 2.0 - st.modal_scroll;
-    for q in &tier_quests {
-        if cy + card_h >= list[1] && cy <= list[1] + list[3] {
-            let cr = [clip_inner[0] + 2.0, cy, clip_inner[2] - 4.0, card_h - 3.0];
-            let rail = if q.completed { BX_SAFE_GREEN } else if q.is_side { BX_CYAN } else { BX_AMBER };
-            draw_mc_stone_card(
-                draw,
-                cr,
-                Some(if q.completed { 0xFFD4E8D8 } else { MC_BG_LIGHT }),
-                if q.completed { Some(MC_GREEN_DARK) } else { None },
-                Some(rail),
-            );
-            let side_tag = crate::i18n::tr(fr, "[Annexe] ", "[Side] ");
-            let prefix = if q.completed { "✓ " } else if q.is_side { side_tag } else { "" };
-            let q_title = if fr && !q.title_fr.is_empty() { q.title_fr.as_str() } else { q.title.as_str() };
-            let q_obj = if fr && !q.objective_fr.is_empty() { q.objective_fr.as_str() } else { q.objective.as_str() };
-            draw_scaled_text(
-                draw,
-                &truncate_str(&format!("{prefix}{q_title}"), 38),
-                [cr[0] + 8.0, cr[1] + 4.0],
-                0.82,
-                if q.completed { MC_GREEN_DARK } else { MC_TEXT_DARK },
-                false,
-                false,
-            );
-            draw_scaled_text(draw, &truncate_str(q_obj, 64), [cr[0] + 8.0, cr[1] + 16.0], 0.68, MC_TEXT_SUB, false, false);
-            let rw = scaled_text_width(draw, &q.reward_label, 0.70, false);
-            draw_scaled_text(draw, &q.reward_label, [cr[0] + cr[2] - rw - 6.0, cr[1] + 4.5], 0.70, MC_AMBER_DARK, false, false);
-        }
-        cy += card_h;
-    }
-    let _ = draw.pop_clip();
-    draw_scrollbar(draw, [list[0] + list[2] - 6.0, list[1] + 1.0, 5.0, list[3] - 2.0], st.modal_scroll, st.modal_max_scroll);
-
-    (rect, None)
-}
 
 // =========================================================================
 // 7. PARTICLE COLLIDER (`#C6C6C6` Stone Frame + `#141824` Industrial Monitors + Native `Take`/`Hold`)
@@ -1985,15 +1886,12 @@ fn render_condenser_modal(
     draw_bx_close_btn(draw, buttons, mouse, [x + w - 19.0, y + 5.5, 13.0, 13.0], ButtonAction::CloseModScreen);
     draw_mc_divider(draw, x + 8.0, y + 23.0, w - 16.0);
 
-    let (mult, w_rate, p_draw) = match snap.coupler_level {
-        3 => (8u32, 48u32, 240u32),
-        2 => (4, 24, 120),
-        1 => (2, 12, 60),
-        _ => (1, 6, 30),
-    };
+    let mult = horizon_baf2_proto::coupler_multiplier(snap.coupler_level);
+    let w_rate = horizon_baf2_proto::water_maker_rate("baf2:condenser", true, snap.coupler_level);
+    let p_draw = snap.power_rate.unsigned_abs();
     draw_scaled_text(
         draw,
-        &format!("⚡ {p_draw} power/s → +{w_rate} water/s ({mult}×)"),
+        &format!("⚡ {p_draw}/s · max +{w_rate} {}/s ({mult}×)", crate::i18n::tr(fr, "eau", "water")),
         [x + 12.0, y + 30.0],
         0.78,
         MC_AMBER_DARK,
@@ -2005,11 +1903,10 @@ fn render_condenser_modal(
     let urect = [x + 12.0, y + 45.0, w - 24.0, 26.0];
     draw_mc_panel_inset(draw, urect, Some(if snap.coupler_level > 0 { 0xFFAEC7D4 } else { MC_BG_INSET }), None);
     draw_dashed_outline(draw, urect, if snap.coupler_level > 0 { MC_CYAN_DARK } else { MC_TEXT_SUB });
-    let ulbl = match snap.coupler_level {
-        3 => "Nova Coupler (8× · +48/s) — Click to remove",
-        2 => "Advanced Coupler (4× · +24/s) — Click to remove",
-        1 => "Power Coupler (2× · +12/s) — Click to remove",
-        _ => "Upgrade: + Click to install Coupler",
+    let ulbl = if snap.coupler_level > 0 {
+        crate::i18n::tr(fr, "Cliquez pour retirer le coupleur", "Click to remove coupler")
+    } else {
+        crate::i18n::tr(fr, "Cliquez pour installer un coupleur", "Click to install coupler")
     };
     draw_scaled_text(draw, ulbl, [urect[0] + 8.0, urect[1] + 9.0], 0.72, MC_TEXT_DARK, false, false);
     buttons.push(HitButton {
@@ -2023,16 +1920,17 @@ fn render_condenser_modal(
 
     // Water bar + Details
     let w_stored = snap.fluid_stored;
-    let w_cap = snap.fluid_cap.max(60);
-    draw_scaled_text(draw, &format!("Water {}/{}", format_compact_rate(w_stored), format_compact_rate(w_cap)), [x + 12.0, y + 81.0], 0.74, MC_CYAN_DARK, false, false);
-    draw_bx_button(draw, buttons, mouse, [x + w - 58.0, y + 78.0, 46.0, 14.0], "Details", BxButtonStyle::Secondary, false, Some(ButtonAction::Send(UiAction::OpenWaterDetails { pos: snap.pos, cryo: false })));
-    draw_bx_bar(draw, [x + 12.0, y + 95.0, w - 24.0, 7.0], (w_stored as f32 / w_cap as f32).clamp(0.0, 1.0), BX_CYAN);
+    let w_cap = snap.fluid_cap;
+    draw_scaled_text(draw, &format!("{} {}/{}", crate::i18n::tr(fr, "Eau", "Water"), format_compact_rate(w_stored), format_compact_rate(w_cap)), [x + 12.0, y + 81.0], 0.74, MC_CYAN_DARK, false, false);
+    draw_bx_button(draw, buttons, mouse, [x + w - 58.0, y + 78.0, 46.0, 14.0], crate::i18n::tr(fr, "Détails", "Details"), BxButtonStyle::Secondary, false, Some(ButtonAction::Send(UiAction::OpenWaterDetails { pos: snap.pos, cryo: false })));
+    draw_bx_bar(draw, [x + 12.0, y + 95.0, w - 24.0, 7.0], (w_stored as f32 / w_cap.max(1) as f32).clamp(0.0, 1.0), BX_CYAN);
 
     // Island power bar + Details
     draw_scaled_text(
         draw,
         &format!(
-            "Island power {}/{}",
+            "{} {}/{}",
+            crate::i18n::tr(fr, "Courant", "Island power"),
             format_compact_rate(st.hud.island_power.round() as u32),
             format_compact_rate(st.hud.island_power_cap.round() as u32)
         ),
@@ -2042,7 +1940,7 @@ fn render_condenser_modal(
         false,
         false,
     );
-    draw_bx_button(draw, buttons, mouse, [x + w - 58.0, y + 108.0, 46.0, 14.0], "Details", BxButtonStyle::Secondary, false, Some(ButtonAction::Send(UiAction::OpenIslandPower)));
+    draw_bx_button(draw, buttons, mouse, [x + w - 58.0, y + 108.0, 46.0, 14.0], crate::i18n::tr(fr, "Détails", "Details"), BxButtonStyle::Secondary, false, Some(ButtonAction::Send(UiAction::OpenIslandPower)));
     let pr = if st.hud.island_power_cap > 0.0 {
         (st.hud.island_power / st.hud.island_power_cap).clamp(0.0, 1.0) as f32
     } else {
@@ -2050,12 +1948,12 @@ fn render_condenser_modal(
     };
     draw_bx_bar(draw, [x + 12.0, y + 125.0, w - 24.0, 7.0], pr, BX_GOLD);
 
-    let (st_txt, st_col) = if !snap.water_connected {
-        ("Pipe its front to a machine or Tank".to_owned(), MC_AMBER_DARK)
-    } else if st.hud.island_power < 1.0 {
-        ("Needs Island power".to_owned(), MC_RED_DARK)
+    let (st_txt, st_col) = if let Some(why) = &snap.stalled_reason {
+        (crate::i18n::said(why, fr), MC_RED_DARK)
+    } else if snap.activity == Some(horizon_baf2_proto::MachineActivity::Running) {
+        (format!("{} · +{w_rate}/s", crate::i18n::tr(fr, "En marche", "Running")), MC_GREEN_DARK)
     } else {
-        (format!("Running — +{w_rate} water/s"), MC_GREEN_DARK)
+        (crate::i18n::tr(fr, "En attente de demande", "Waiting for demand").to_owned(), MC_AMBER_DARK)
     };
     draw_scaled_text(draw, &st_txt, [x + 12.0, y + 144.0], 0.76, st_col, false, false);
     (rect, None)
@@ -2662,126 +2560,6 @@ fn render_drop_pad_modal(
     (rect, tooltip)
 }
 
-fn render_islands_modal(
-    host: &dyn ClientHost,
-    draw: &mut dyn DrawContext,
-    st: &mut ClientUiState,
-    buttons: &mut Vec<HitButton>,
-    mouse: [f32; 2],
-    sw: f32,
-    sh: f32,
-) -> ([f32; 4], Option<Vec<Text>>) {
-    let fr = crate::i18n::client_is_french(host);
-    let island_rows = st.hud.islands.len().clamp(1, 4).div_ceil(2) as f32;
-    let guest_h = if st.hud.is_guest { 18.0 } else { 0.0 };
-    let req_h = (167.0 + island_rows * 39.0 + guest_h).min(232.0);
-    let rect = crate::i18n::clamp_modal_rect(sw, sh, 316.0, req_h);
-    let [x, y, w, h] = rect;
-
-    draw_mc_window(draw, rect, "");
-    draw_scaled_text(draw, crate::i18n::tr(fr, "Mon Île & Voyages", "My Island & Travel"), [x + 10.0, y + 8.0], 0.94, MC_TEXT_DARK, false, false);
-    draw_bx_close_btn(draw, buttons, mouse, [x + w - 19.0, y + 5.5, 13.0, 13.0], ButtonAction::CloseModScreen);
-    draw_mc_divider(draw, x + 8.0, y + 23.0, w - 16.0);
-
-    for (idx, isl) in st.hud.islands.iter().take(4).enumerate() {
-        let col = (idx % 2) as f32;
-        let row = (idx / 2) as f32;
-        let card_w = if st.hud.islands.len() == 1 { w - 20.0 } else { ((w - 24.0) * 0.5).floor() };
-        let cr = [x + 10.0 + col * (card_w + 4.0), y + 29.0 + row * 38.0, card_w, 34.0];
-        let hov = point_in(mouse, cr);
-        let rail = if isl.is_sandbox { BX_SAFE_GREEN } else if isl.active { BX_SLIDER_BLUE } else { MC_TEXT_SUB };
-        draw_mc_stone_card(
-            draw,
-            cr,
-            Some(if isl.active { 0xFFDCE7F5 } else if hov { 0xFFE6E6E6 } else { MC_BG_LIGHT }),
-            if isl.active { Some(MC_BLUE_DARK) } else if hov { Some(MC_CYAN_DARK) } else { None },
-            Some(rail),
-        );
-        draw_scaled_text(draw, &truncate_str(&isl.name, 26), [cr[0] + 8.0, cr[1] + 5.5], 0.84, MC_TEXT_DARK, false, false);
-        let sub = format!(
-            "T{} · {} {} · {} {} · {}",
-            tier_short_code(isl.core_tier),
-            crate::i18n::tr(fr, "Mach.", "Mach."),
-            isl.machines,
-            crate::i18n::tr(fr, "Conv.", "Belts"),
-            isl.belts,
-            if st.hud.current_map == "islands" {
-                crate::i18n::tr(fr, "ICI", "HERE")
-            } else {
-                "/home"
-            }
-        );
-        draw_scaled_text(draw, &sub, [cr[0] + 8.0, cr[1] + 19.0], 0.72, if isl.active { MC_AMBER_DARK } else { MC_TEXT_SUB }, false, false);
-        buttons.push(HitButton { rect: cr, kind: ButtonAction::Send(UiAction::TeleportHome) });
-    }
-
-    // Dynamic vertical offset fixes multi-island overlap cleanly!
-    let mut cur_y = y + 33.0 + island_rows * 38.0;
-    if st.hud.is_guest {
-        let gbox = [x + 10.0, cur_y, w - 20.0, 15.0];
-        draw_mc_stone_card(draw, gbox, Some(0xFFF3E7C6), Some(MC_AMBER_DARK), Some(BX_GOLD));
-        draw_scaled_text(
-            draw,
-            crate::i18n::tr(
-                fr,
-                "Mode Invité — crée un compte au menu titre pour garder ton île",
-                "Guest mode — link an account on the title screen to keep your island",
-            ),
-            [gbox[0] + 6.0, gbox[1] + 4.0],
-            0.62,
-            MC_AMBER_DARK,
-            false,
-            false,
-        );
-        cur_y += 18.0;
-    }
-
-    draw_scaled_text(
-        draw,
-        crate::i18n::tr(fr, "Voyage rapide (Îles · Hub · Le Wild) :", "Quick travel (Islands · Hub · The Wilds):"),
-        [x + 11.0, cur_y],
-        0.72,
-        MC_TEXT_SUB,
-        false,
-        false,
-    );
-    let half = ((w - 26.0) * 0.5).floor();
-    draw_bx_button(draw, buttons, mouse, [x + 10.0, cur_y + 12.0, half, 20.0], crate::i18n::tr(fr, "Hub Communautaire (/hub)", "Community Hub (/hub)"), BxButtonStyle::PrimaryBlue, false, Some(ButtonAction::Send(UiAction::TeleportHub)));
-    draw_bx_button(draw, buttons, mouse, [x + 16.0 + half, cur_y + 12.0, half, 20.0], crate::i18n::tr(fr, "Le Wild (Entrée)", "The Wilds (Drop)"), BxButtonStyle::PrimaryGreen, false, Some(ButtonAction::Send(UiAction::TeleportWilds { biome: 0 })));
-
-    draw_scaled_text(
-        draw,
-        crate::i18n::tr(
-            fr,
-            "Co-op & Visites : /coop · /visit <joueur> · /trade <joueur>",
-            "Co-op & Visits: /coop · /visit <player> · /trade <player>",
-        ),
-        [x + 11.0, cur_y + 38.0],
-        0.70,
-        MC_TEXT_SUB,
-        false,
-        false,
-    );
-
-    let ach_lbl = format!("{} [{}]", crate::i18n::tr(fr, "Succès", "Achievements"), crate::keybinds::key_badge(crate::keybinds::KEY_ACHIEVEMENTS));
-    let quest_lbl = format!("{} [{}]", crate::i18n::tr(fr, "Quêtes", "Quests"), crate::keybinds::key_badge(crate::keybinds::KEY_QUESTS));
-    let notes_lbl = format!("{} [{}]", crate::i18n::tr(fr, "Nouveautés du jeu", "Patch Notes"), crate::keybinds::key_badge(crate::keybinds::KEY_PATCH_NOTES));
-    let row1_y = y + h - 49.0;
-    let row2_y = y + h - 25.0;
-    let third = ((w - 30.0) / 3.0).floor();
-    draw_bx_button(draw, buttons, mouse, [x + 10.0, row1_y, third, 19.0], crate::i18n::tr(fr, "Mon Île (/home)", "My Island"), BxButtonStyle::PrimaryGreen, false, Some(ButtonAction::Send(UiAction::TeleportHome)));
-    draw_bx_button(draw, buttons, mouse, [x + 15.0 + third, row1_y, third, 19.0], &ach_lbl, BxButtonStyle::PrimaryGold, false, Some(ButtonAction::Send(UiAction::OpenAchievements)));
-    draw_bx_button(draw, buttons, mouse, [x + 20.0 + third * 2.0, row1_y, (w - 30.0 - third * 2.0).max(60.0), 19.0], &quest_lbl, BxButtonStyle::PrimaryBlue, false, Some(ButtonAction::Send(UiAction::OpenQuests)));
-    if st.hud.staff.is_some() {
-        let staff_lbl = format!("Staff [{}]", crate::keybinds::key_badge(crate::keybinds::KEY_ADMIN_PANEL));
-        draw_bx_button(draw, buttons, mouse, [x + 10.0, row2_y, w - 98.0, 19.0], &notes_lbl, BxButtonStyle::Secondary, false, Some(ButtonAction::OpenPatchNotes));
-        draw_bx_button(draw, buttons, mouse, [x + w - 84.0, row2_y, 74.0, 19.0], &staff_lbl, BxButtonStyle::PrimaryGold, false, Some(ButtonAction::OpenAdminPanel));
-    } else {
-        draw_bx_button(draw, buttons, mouse, [x + 10.0, row2_y, w - 20.0, 19.0], &notes_lbl, BxButtonStyle::Secondary, false, Some(ButtonAction::OpenPatchNotes));
-    }
-    (rect, None)
-}
-
 fn render_achievements_modal(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
@@ -2888,9 +2666,11 @@ fn render_achievements_modal(
         draw_mc_slot(draw, [cx + 5.0, cy + 7.0, 20.0, 20.0], None);
         draw_item_id(host, draw, ach.icon_item, [cx + 7.0, cy + 9.0], 16.0);
         let badge = if unlocked { "✓ " } else { "" };
+        let ach_title = ach.title_for(fr);
+        let ach_desc = ach.description_for(fr);
         draw_scaled_text(
             draw,
-            &truncate_str(&format!("{badge}{}", ach.title), 19),
+            &truncate_str(&format!("{badge}{ach_title}"), 19),
             [cx + 28.0, cy + 6.0],
             0.76,
             if unlocked { MC_GREEN_DARK } else { MC_TEXT_DARK },
@@ -2899,7 +2679,7 @@ fn render_achievements_modal(
         );
         draw_scaled_text(
             draw,
-            &truncate_str(ach.description, 24),
+            &truncate_str(ach_desc, 24),
             [cx + 28.0, cy + 17.5],
             0.62,
             MC_TEXT_SUB,
@@ -2908,9 +2688,13 @@ fn render_achievements_modal(
         );
         if point_in(mouse, cr) && point_in(mouse, list_rect) {
             tip = Some(vec![
-                Text::literal(format!("{} [{}]", ach.title, ach.category.label())),
-                Text::literal(ach.description),
-                Text::literal(if unlocked { "Statut : Débloqué ✓" } else { "Statut : Verrouillé" }),
+                Text::literal(format!("{ach_title} [{}]", ach.category.label_for(fr))),
+                Text::literal(ach_desc),
+                Text::literal(if unlocked {
+                    crate::i18n::tr(fr, "Statut : Débloqué ✓", "Status: Unlocked ✓")
+                } else {
+                    crate::i18n::tr(fr, "Statut : Verrouillé", "Status: Locked")
+                }),
             ]);
         }
     }

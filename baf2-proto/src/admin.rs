@@ -227,13 +227,59 @@ pub struct StaffInvSeeSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StaffIslandEntry {
     pub island_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon_item: String,
+    #[serde(default)]
+    pub tagline: String,
     pub owner_name: String,
     pub core_tier: u32,
     pub power: f64,
     #[serde(default)]
     pub tick_ms: Option<f32>,
+    #[serde(default)]
+    pub access_mode: crate::IslandAccessMode,
+    #[serde(default)]
+    pub member_count: u8,
     pub quarantined: bool,
     pub loaded: bool,
+    #[serde(default)]
+    pub inspecting: bool,
+}
+
+/// Complete detail view payload for a single opened island inside `(V) → Îles` (`ADR-0021`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StaffIslandDetail {
+    pub island_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub icon_item: String,
+    #[serde(default)]
+    pub tagline: String,
+    pub owner_uuid: String,
+    pub owner_name: String,
+    #[serde(default)]
+    pub access_mode: crate::IslandAccessMode,
+    pub core_tier: u32,
+    pub island_size: u32,
+    pub power: f64,
+    pub power_cap: f64,
+    pub machines: u32,
+    pub belts: u32,
+    pub star_forge_deliveries: u32,
+    pub loaded: bool,
+    pub inspecting: bool,
+    pub quarantined: bool,
+    #[serde(default)]
+    pub quarantine_reason: Option<String>,
+    #[serde(default)]
+    pub slot_xz: Option<[i32; 2]>,
+    #[serde(default)]
+    pub tick_ms: Option<f32>,
+    pub last_active_at: i64,
+    #[serde(default)]
+    pub members: Vec<crate::IslandMemberView>,
 }
 
 /// Snapshot metadata entry for an island selected inside the In-Game Console V2.
@@ -342,6 +388,8 @@ pub struct StaffHudState {
     #[serde(default)]
     pub selected_island_id: Option<String>,
     #[serde(default)]
+    pub selected_island_detail: Option<StaffIslandDetail>,
+    #[serde(default)]
     pub selected_island_snapshots: Vec<StaffSnapshotEntry>,
     #[serde(default)]
     pub lab_slots: Vec<StaffLabSlotEntry>,
@@ -432,6 +480,9 @@ pub enum AdminUiAction {
     /// Auto-pins `pin_pre_reset`, alerts island members in red HUD, and resets the current island to T1 starter.
     ResetCurrentIslandWithBackup { reason: String },
     RequestIslandSnapshots(String),
+    /// Teleports an Admin directly to `island_id`, transparently loading offline islands into
+    /// read-only paused `SlotLifecycle::StaffInspection` mode (`ADR-0021`).
+    IslandTeleportById { island_id: String },
     IslandSnapshotById { island_id: String, reason: String },
     IslandRollbackById {
         island_id: String,

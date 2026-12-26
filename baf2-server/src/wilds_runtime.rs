@@ -20,7 +20,8 @@ pub(crate) const WILDS_HARVEST_SAVE_TICKS: u64 = 1200;
 /// Shows `player`, and nobody else, the node at `pos` as they emptied it. The world keeps the
 /// real block.
 pub(crate) fn show_emptied_node(host: &mut dyn ServerHost, rt: &FactoryRuntime, player: PlayerRef, pos: [i32; 3]) {
-    if let Some(look) = rt.wilds_harvest.emptied_look(player.uuid(), pos)
+    let wuid = islands_hub::wilds_profile_uid(rt, player.uuid());
+    if let Some(look) = rt.wilds_harvest.emptied_look(wuid, pos)
         && let Some(state) = host.block_state_id(look)
     {
         let _ = player.show_block(host, pos, state);
@@ -100,11 +101,12 @@ pub(crate) fn wilds_chest_window(
     rank: u8,
 ) -> Option<(u8, Vec<Option<ItemStack>>)> {
     let uuid = player.uuid();
+    let wuid = islands_hub::wilds_profile_uid(rt, uuid);
     let seed = rt.wilds_seed();
     rt.wilds_chests.begin_cycle(seed);
     rt.wilds_expedition.begin_cycle(seed);
     let biome = wilds_world::wilds_biome_at(pos[0], pos[2], seed);
-    let state = match rt.wilds_chests.state(uuid, pos) {
+    let state = match rt.wilds_chests.state(wuid, pos) {
         Some(state) => state,
         None => {
             let keepers = rt
@@ -124,19 +126,19 @@ pub(crate) fn wilds_chest_window(
             }
             // The streak that was running sets what this chest holds; opening it makes the
             // streak one longer.
-            let streak = rt.wilds_expedition.streak(uuid);
-            rt.wilds_chests.open(uuid, pos, streak);
-            let streak = rt.wilds_expedition.chest_opened(uuid);
+            let streak = rt.wilds_expedition.streak(wuid);
+            rt.wilds_chests.open(wuid, pos, streak);
+            let streak = rt.wilds_expedition.chest_opened(wuid);
             play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.8, 1.1);
             set_toast(rt, uuid, wilds_expedition::chest_message(rank, streak));
             if wilds_plan::Plan::get(seed).site_at(pos[0], pos[2]).is_some_and(|site| site.kind.is_forge_city()) {
                 record_quest_event_by(rt, player, QuestEvent::OldWorksOpened);
             }
             log::info!("baf2 wilds: chest of rank {rank} at {pos:?} (biome {biome}) opened, streak {streak}");
-            rt.wilds_chests.state(uuid, pos).unwrap_or_default()
+            rt.wilds_chests.state(wuid, pos).unwrap_or_default()
         }
     };
-    let lines = wilds_places::chest_lines(seed, pos, uuid, rank, biome, state.streak);
+    let lines = wilds_places::chest_lines(seed, pos, wuid, rank, biome, state.streak);
     if state.emptied(lines.len()) {
         set_toast(rt, uuid, wilds_expedition::MSG_CHEST_EMPTY);
         return None;
@@ -276,10 +278,11 @@ pub(crate) fn tend_wilds_animal(
     post: [i32; 3],
 ) {
     let uuid = player.uuid();
+    let wuid = islands_hub::wilds_profile_uid(rt, uuid);
     let seed = rt.wilds_seed();
     rt.wilds_harvest.begin_cycle(seed);
     let yields = &wilds_expedition::ANIMAL_YIELDS[usize::from(kind).min(wilds_expedition::ANIMAL_YIELDS.len() - 1)];
-    let msg = match rt.wilds_harvest.take(uuid, post, wilds_expedition::ANIMAL_CHARGES) {
+    let msg = match rt.wilds_harvest.take(wuid, post, wilds_expedition::ANIMAL_CHARGES) {
         Some(taken) => {
             let mut gained: Vec<(String, u32)> = Vec::new();
             for (item, count) in yields.drops {
@@ -467,7 +470,8 @@ pub(crate) fn tick_wilds_harvest(host: &mut dyn ServerHost, rt: &mut FactoryRunt
             continue;
         };
         let center = [at[0].floor() as i32, at[1].floor() as i32, at[2].floor() as i32];
-        for (pos, look) in rt.wilds_harvest.emptied_near(player.uuid(), center, WILDS_RESHOW_RADIUS) {
+        let wuid = islands_hub::wilds_profile_uid(rt, player.uuid());
+        for (pos, look) in rt.wilds_harvest.emptied_near(wuid, center, WILDS_RESHOW_RADIUS) {
             let state = match look_cache.get(look) {
                 Some(&st) => Some(st),
                 None => host.block_state_id(look).inspect(|&st| {
@@ -531,6 +535,7 @@ pub(crate) fn harvest_wilds_block(
     is_hit: bool,
 ) -> bool {
     let uuid = player.uuid();
+    let wuid = islands_hub::wilds_profile_uid(rt, uuid);
     let seed = rt.wilds_seed();
     rt.wilds_harvest.begin_cycle(seed);
     let multiplier = multiplier.max(1);
@@ -538,7 +543,7 @@ pub(crate) fn harvest_wilds_block(
     // A deposit standing in the Wild: its raw ore, like on an island, but a set number of times.
     if let Some(raw_ore) = recipes::deposit_to_raw_ore(block_id) {
         let charges = wilds_harvest::DEPOSIT_CHARGES;
-        let Some(taken) = rt.wilds_harvest.take(uuid, pos, charges) else {
+        let Some(taken) = rt.wilds_harvest.take(wuid, pos, charges) else {
             tally.hit_empty |= is_hit;
             return false;
         };
@@ -554,14 +559,14 @@ pub(crate) fn harvest_wilds_block(
     let Some(def) = wilds_harvest::node_def(block_id) else {
         return false;
     };
-    let Some(taken) = rt.wilds_harvest.take(uuid, pos, def.charges) else {
+    let Some(taken) = rt.wilds_harvest.take(wuid, pos, def.charges) else {
         tally.hit_empty |= is_hit;
         // The dig the game refused sent the real block back: show the emptied one again.
         rt.wilds_show_queue.push((rt.tick + WILDS_SHOW_DELAY_TICKS, uuid, pos));
         return false;
     };
     if taken.left == 0 {
-        rt.wilds_harvest.set_emptied(uuid, pos, def.emptied);
+        rt.wilds_harvest.set_emptied(wuid, pos, def.emptied);
         rt.wilds_show_queue.push((rt.tick + WILDS_SHOW_DELAY_TICKS, uuid, pos));
     }
     for (item, count) in def.drops {
@@ -590,7 +595,8 @@ pub(crate) fn harvest_wilds_block(
 
 /// Whether `player` can still harvest the Wild block at `pos` this cycle.
 pub(crate) fn wilds_block_has_harvest_left(rt: &FactoryRuntime, player: u128, pos: [i32; 3], block_id: &str) -> bool {
-    wilds_harvest::charges_of(block_id).is_some_and(|charges| rt.wilds_harvest.left(player, pos, charges) > 0)
+    let wuid = islands_hub::wilds_profile_uid(rt, player);
+    wilds_harvest::charges_of(block_id).is_some_and(|charges| rt.wilds_harvest.left(wuid, pos, charges) > 0)
 }
 
 /// The harvest of a dig finished on the Wild block at `pos`: that block, and with a tool that
@@ -632,8 +638,9 @@ pub(crate) fn harvest_wilds_dig(
     if is_deposit && crouching {
         let seed = rt.wilds_seed();
         rt.wilds_harvest.begin_cycle(seed);
+        let wuid = islands_hub::wilds_profile_uid(rt, uuid);
         let (msg, got) = match recipes::deposit_to_seed(block_id) {
-            Some(seed_item) if rt.wilds_harvest.take_seed(uuid, pos) => {
+            Some(seed_item) if rt.wilds_harvest.take_seed(wuid, pos) => {
                 give_item(host, player, seed_item, 1);
                 play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.7, 1.2);
                 (format!("+1 {}", short_name(seed_item)), true)

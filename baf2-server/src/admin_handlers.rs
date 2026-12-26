@@ -4,11 +4,15 @@
 
 use super::{
     Baf2Engine, FactoryRuntime, HOME_POS, IslandUnloadJob, SHARED_ONLINE_PLAYERS,
-    SHARED_TICK_METRICS, format_uuid_dashed, give_item, open_modal_for_player, player_dim_id,
+    SHARED_TICK_METRICS, apply_dynamic_view_distance, count_machines_and_belts_for_slot,
+    format_uuid_dashed, give_item, open_modal_for_player, player_dim_id, power_capacity_for_slot,
     push_hud_sync, set_toast, shared_admin_lab, shared_history, shared_staff, shared_world_db,
+    slot_power_get,
 };
 use crate::chat_text;
 use crate::community;
+use crate::slot_manager;
+use crate::world_db;
 use crate::gateway_bridge::{
     GatewayVaultEvent, InGameAuditRelay, InGameSanctionRelay, decode_base64_std, encode_base64_std,
     shared_gateway_bridge,
@@ -132,26 +136,96 @@ pub(crate) fn build_staff_hud_for_player(
     let reports_inbox = shared_world_db()
         .and_then(|db| db.list_staff_report_entries(16).ok())
         .unwrap_or_default();
-    let loaded_set: std::collections::HashSet<String> = online_map
-        .values()
-        .map(|(_, isl)| isl.clone())
+    let online_uuids: std::collections::HashSet<String> = online_map
+        .keys()
+        .map(|&uid| format_uuid_dashed(uid))
         .collect();
-    let islands_list: Vec<StaffIslandEntry> = shared_world_db()
-        .and_then(|db| db.list_islands_for_admin(None, 24).ok())
-        .unwrap_or_default()
-        .into_iter()
+    let admin_rows = shared_world_db()
+        .and_then(|db| db.list_islands_for_admin(None, 32).ok())
+        .unwrap_or_default();
+    let islands_list: Vec<StaffIslandEntry> = admin_rows
+        .iter()
         .map(|r| StaffIslandEntry {
             tick_ms: tick_map.get(&r.island_id).copied(),
-            loaded: loaded_set.contains(&r.island_id),
-            island_id: r.island_id,
-            owner_name: r.owner_name.unwrap_or_else(|| "?".to_owned()),
+            loaded: rt.slots.is_slot_loaded_any(&r.island_id),
+            inspecting: rt.slots.is_slot_inspecting(&r.island_id),
+            island_id: r.island_id.clone(),
+            name: r.name.clone(),
+            icon_item: r.icon_item.clone(),
+            tagline: r.tagline.clone(),
+            owner_name: r.owner_name.clone().unwrap_or_else(|| "?".to_owned()),
             core_tier: r.core_tier,
             power: r.power,
+            access_mode: r.access_mode,
+            member_count: r.member_count,
             quarantined: r.quarantined,
         })
         .collect();
 
     let effective_selected = selected_island_id.or_else(|| current_island_id.clone());
+    let selected_island_detail: Option<horizon_baf2_proto::StaffIslandDetail> = if role.is_admin()
+        && let Some(ref sel_id) = effective_selected
+        && let Some(db) = shared_world_db()
+        && let Ok(Some(isl_row)) = db.find_island_by_id(sel_id)
+    {
+        let members_db = db.list_island_members(sel_id).unwrap_or_default();
+        let owner_name = members_db
+            .iter()
+            .find(|m| m.role == world_db::MemberRole::Owner)
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| "?".to_owned());
+        let members: Vec<horizon_baf2_proto::IslandMemberView> = members_db
+            .into_iter()
+            .map(|m| horizon_baf2_proto::IslandMemberView {
+                online: online_uuids.contains(&m.player_uuid),
+                uuid: m.player_uuid,
+                name: m.display_name,
+                is_owner: m.role == world_db::MemberRole::Owner,
+            })
+            .collect();
+        let slot_opt = rt.slots.slot_for_island(sel_id);
+        let (machines, belts, power, power_cap, core_tier) = if let Some(slot) = slot_opt {
+            let (m, b) = count_machines_and_belts_for_slot(rt, slot);
+            let prog = rt.slot_progress(slot);
+            (
+                m,
+                b,
+                slot_power_get(rt, slot),
+                power_capacity_for_slot(rt, slot),
+                prog.core_tier.clamp(1, MAX_CORE_TIER),
+            )
+        } else {
+            (0, 0, isl_row.power, 4_000.0_f64.max(isl_row.power), isl_row.core_tier.clamp(1, MAX_CORE_TIER))
+        };
+        let q_reason = staff.is_island_quarantined(sel_id);
+        Some(horizon_baf2_proto::StaffIslandDetail {
+            island_id: isl_row.island_id,
+            name: isl_row.name,
+            icon_item: isl_row.icon_item,
+            tagline: isl_row.tagline,
+            owner_uuid: isl_row.owner_uuid,
+            owner_name,
+            access_mode: isl_row.access_mode,
+            core_tier,
+            island_size: horizon_baf2_proto::island_diameter_for_tier(core_tier),
+            power,
+            power_cap,
+            machines,
+            belts,
+            star_forge_deliveries: isl_row.star_forge_deliveries,
+            loaded: slot_opt.is_some(),
+            inspecting: rt.slots.is_slot_inspecting(sel_id),
+            quarantined: q_reason.is_some(),
+            quarantine_reason: q_reason,
+            slot_xz: slot_opt.map(|s| [s.x, s.z]),
+            tick_ms: tick_map.get(sel_id).copied(),
+            last_active_at: isl_row.last_active_at,
+            members,
+        })
+    } else {
+        None
+    };
+
     let selected_island_snapshots: Vec<StaffSnapshotEntry> = if role.is_admin()
         && let Some(ref sel_id) = effective_selected
         && let Some(hist) = shared_history()
@@ -195,6 +269,7 @@ pub(crate) fn build_staff_hud_for_player(
         reports_inbox,
         islands_list,
         effective_selected,
+        selected_island_detail,
         selected_island_snapshots,
         lab_slots,
         lab_guests,
@@ -1136,6 +1211,29 @@ impl Baf2Engine {
 
         // 3. Reset SQLite row & blobs cleanly to T1 starter
         let row = db.reset_single_island_to_starter(island_id)?;
+        // Also clear online members' active inventory if their active profile IS the reset island!
+        for p in host.players().server_players() {
+            let puuid = p.uuid();
+            let active_is_reset = self
+                .runtime
+                .lock()
+                .ok()
+                .and_then(|rt| rt.player_home_island.get(&puuid).cloned())
+                .as_deref()
+                == Some(island_id);
+            if active_is_reset
+                && !self.staff.is_quarantined_staff(puuid)
+                && player_dim_id(&*host, p) != horizon_baf2_proto::DIM_ADMIN_LAB
+            {
+                host.close_menu(puuid);
+                crate::islands_hub::restore_player_profile_inventory(host, p, &[]);
+                crate::islands_hub::grant_profile_starter_kit(host, p);
+                let live = crate::islands_hub::capture_player_profile_inventory(&*host, p);
+                let uuid_str = format_uuid_dashed(puuid);
+                let _ = db.save_profile_inventory(&uuid_str, island_id, &live, true);
+                let _ = db.set_meta(&format!("dat_island:{uuid_str}"), island_id);
+            }
+        }
         log::info!(
             target: "minefactory_admin",
             "{}",
@@ -1208,6 +1306,9 @@ impl Baf2Engine {
             rt.fluid_networks.clear();
             rt.last_pipe_visual.clear();
             rt.last_tank_visual.clear();
+            rt.live.draw_per_s.clear();
+            rt.live.visuals.clear();
+            rt.live.forge_deliveries.clear();
             rt.last_silo_visual.clear();
             rt.splitter_rr.clear();
             rt.player_home_island.clear();
@@ -1341,6 +1442,9 @@ impl Baf2Engine {
             rt.fluid_networks.clear();
             rt.last_pipe_visual.clear();
             rt.last_tank_visual.clear();
+            rt.live.draw_per_s.clear();
+            rt.live.visuals.clear();
+            rt.live.forge_deliveries.clear();
             rt.last_silo_visual.clear();
             rt.splitter_rr.clear();
             rt.player_home_island.clear();
@@ -2211,6 +2315,130 @@ impl Baf2Engine {
                 self.staff.set_selected_island(uuid, island_id);
                 push_hud_sync(host, level, rt, player);
             }
+            AdminUiAction::IslandTeleportById { island_id } => {
+                if !role.is_admin() {
+                    set_toast(rt, uuid, "Réservé aux Administrateurs.");
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                }
+                let Some(db) = shared_world_db() else {
+                    set_toast(rt, uuid, "Base monde indisponible.");
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                };
+                let Ok(Some(isl)) = db.find_island_by_id(&island_id) else {
+                    set_toast(rt, uuid, format!("Île introuvable : {island_id}"));
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                };
+                // Leave Admin Lab cleanly if currently in Lab, then auto-enable `/staff` quarantine
+                // so offline inspection is ALWAYS safe, flight-enabled, and read-only unless Edit Override is active!
+                self.admin_lab
+                    .ensure_clean_exit_if_leaving_lab(host, db, &self.staff, player);
+                if !self.staff.is_in_staff_mode(uuid)
+                    && let Err(e) = self.staff.enter_staff_mode(host, db, player)
+                {
+                    set_toast(rt, uuid, format!("Impossible d'activer /staff : {e}"));
+                    push_hud_sync(host, level, rt, player);
+                    return;
+                }
+                self.staff.set_selected_island(uuid, island_id.clone());
+                host.close_menu(uuid);
+                rt.open_modals.remove(&uuid);
+                rt.open_machine_pos.remove(&uuid);
+                rt.extraction_channels.remove(&uuid);
+                let tick_now = rt.tick;
+                if let Some(w) = rt.wilds.as_mut() {
+                    w.remove_transit_player(uuid);
+                    w.grant_sky_drop_immunity(uuid, tick_now);
+                }
+
+                let actor = player.name(&*host).unwrap_or_else(|| "Admin".into());
+                match rt.slots.acquire_for_staff_inspection(&island_id, uuid) {
+                    slot_manager::AcquireOutcome::AlreadyLoaded { slot, ready } => {
+                        let spawn = slot.spawn_pos();
+                        let dest = if ready {
+                            spawn
+                        } else {
+                            [spawn[0], spawn[1] + 2.5, spawn[2]]
+                        };
+                        let _ = EntityRef::from(player).teleport_to_level(
+                            host,
+                            DIM_ISLANDS,
+                            dest,
+                            Some([180.0, 12.0]),
+                        );
+                        let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
+                        rt.player_dims.insert(uuid, DIM_ISLANDS.to_owned());
+                        apply_dynamic_view_distance(host, rt, player, DIM_ISLANDS);
+                        self.staff.enforce_staff_abilities(host, player);
+                        if !ready {
+                            self.staff.rescue_staff_flight(host, player);
+                        }
+                        let mode_lbl = if rt.slots.is_slot_inspecting(&island_id) {
+                            "Inspection hors ligne (sim en pause)"
+                        } else {
+                            "Île en ligne"
+                        };
+                        set_toast(rt, uuid, format!("[Staff TP] {} · {mode_lbl}", isl.name));
+                    }
+                    slot_manager::AcquireOutcome::NeedsLoad { slot } => {
+                        // Offline island -> load in paused `StaffInspection` mode (ZERO offline catchup!)
+                        self.enqueue_island_load_for_inspection(
+                            host,
+                            rt,
+                            &island_id,
+                            slot,
+                            db,
+                            Some(&isl),
+                        );
+                        let spawn = slot.spawn_pos();
+                        let hover = [spawn[0], spawn[1] + 3.0, spawn[2]];
+                        let _ = EntityRef::from(player).teleport_to_level(
+                            host,
+                            DIM_ISLANDS,
+                            hover,
+                            Some([180.0, 15.0]),
+                        );
+                        let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
+                        rt.player_dims.insert(uuid, DIM_ISLANDS.to_owned());
+                        apply_dynamic_view_distance(host, rt, player, DIM_ISLANDS);
+                        self.staff.rescue_staff_flight(host, player);
+                        set_toast(
+                            rt,
+                            uuid,
+                            format!(
+                                "[Staff TP] Chargement hors ligne de {} (sim en pause, /staff actif)…",
+                                isl.name
+                            ),
+                        );
+                    }
+                    slot_manager::AcquireOutcome::WaitForUnload { .. } => {
+                        set_toast(
+                            rt,
+                            uuid,
+                            "Cette île termine son déchargement — réessayez dans 2 s.",
+                        );
+                    }
+                }
+                relay_ingame_audit(
+                    uuid,
+                    &actor,
+                    role,
+                    "island",
+                    "info",
+                    "ISLAND_TELEPORT_INSPECT",
+                    None,
+                    Some(&island_id),
+                    "Inspection TP Console Staff V2",
+                    serde_json::json!({
+                        "island_id": island_id,
+                        "island_name": isl.name,
+                        "offline_inspection": rt.slots.is_slot_inspecting(&island_id),
+                    }),
+                );
+                push_hud_sync(host, level, rt, player);
+            }
             AdminUiAction::IslandSnapshotById { island_id, reason } => {
                 if !role.is_admin() {
                     set_toast(rt, uuid, "Réservé aux Administrateurs.");
@@ -2664,6 +2892,7 @@ impl Baf2Engine {
                             slot,
                             item_id: st.item().id(&*host),
                             count: st.count(),
+                            damage: st.damage(),
                         })
                     })
                     .collect();
@@ -2921,7 +3150,10 @@ impl Baf2Engine {
                 if can_restore_inv {
                     clear_player_inventory(host, p);
                     for s in &slots {
-                        if let Some(st) = crate::make_stack(&*host, &s.item_id, s.count.clamp(1, 64)) {
+                        if let Some(mut st) = crate::make_stack(&*host, &s.item_id, s.count.clamp(1, 64)) {
+                            if s.damage > 0 {
+                                st.set_damage(s.damage);
+                            }
                             let _ = p.set_inventory_slot(host, s.slot, Some(st));
                             inventory_restored_slots += 1;
                         }
@@ -3077,6 +3309,27 @@ impl Baf2Engine {
                         );
                         let mut rt = self.runtime.lock().unwrap();
                         push_hud_sync(host, level, &mut rt, p);
+                    }
+                }
+                StaffRpcAction::SyncPlayerBilling {
+                    player_uuid,
+                    is_founder: _,
+                    badge_visible,
+                    notify_unlock,
+                } => {
+                    if let Some(p) = host.player(player_uuid) {
+                        if let Some(uname) = p.name(&*host) {
+                            chat_text::set_founder_badge_for_name(&uname, badge_visible);
+                        }
+                        if notify_unlock {
+                            let is_fr = self
+                                .runtime
+                                .lock()
+                                .ok()
+                                .and_then(|rt| rt.player_is_french.get(&player_uuid).copied())
+                                .unwrap_or(true);
+                            let _ = p.tell(host, chat_text::founder_unlock_card(is_fr));
+                        }
                     }
                 }
                 StaffRpcAction::EnforceSanction {
@@ -3308,12 +3561,37 @@ impl Baf2Engine {
                 StaffRpcAction::MergeWildsBooks {
                     guest_uuid,
                     target_uuid,
+                    island_ids,
                 } => {
                     let mut rt = self.runtime.lock().unwrap();
                     rt.wilds_harvest.merge_player(guest_uuid, target_uuid);
                     rt.wilds_chests.merge_player(guest_uuid, target_uuid);
                     rt.wilds_expedition.merge_player(guest_uuid, target_uuid);
+                    for isl in &island_ids {
+                        let g_key = crate::islands_hub::wilds_profile_key(guest_uuid, Some(isl.as_str()));
+                        let t_key = crate::islands_hub::wilds_profile_key(target_uuid, Some(isl.as_str()));
+                        rt.wilds_harvest.merge_player(g_key, t_key);
+                        rt.wilds_chests.merge_player(g_key, t_key);
+                        rt.wilds_expedition.merge_player(g_key, t_key);
+                    }
                     crate::wilds_runtime::save_wilds_harvest(&mut rt);
+                }
+                StaffRpcAction::DisconnectForErase { player_uuid } => {
+                    if let Some(p) = host.player(player_uuid) {
+                        host.close_menu(player_uuid);
+                        {
+                            let mut rt = self.runtime.lock().unwrap();
+                            rt.open_modals.remove(&player_uuid);
+                            rt.open_machine_pos.remove(&player_uuid);
+                            let uuid_str = format_uuid_dashed(player_uuid);
+                            let _ = Self::detach_member_from_slots(host, &mut rt, &uuid_str);
+                            rt.player_home_island.remove(&player_uuid);
+                        }
+                        let _ = p.disconnect(
+                            host,
+                            Text::literal("Votre compte Minefactory a été supprimé (RGPD)."),
+                        );
+                    }
                 }
                 StaffRpcAction::BroadcastAlertBanner {
                     id,

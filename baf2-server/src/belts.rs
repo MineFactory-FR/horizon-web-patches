@@ -317,6 +317,12 @@ impl BeltNetwork {
         })
     }
 
+    /// A failed handoff clamps the front to EXIT_LIP, below the transfer threshold.
+    pub(crate) fn held_at_exit(&self, pos: [i32; 3]) -> bool {
+        self.lanes.get(&pos).and_then(|lane| lane.first())
+            .is_some_and(|item| item.progress == EXIT_LIP)
+    }
+
     /// The first item of a tile, once it has reached the end of it.
     pub fn front_at_exit(&self, pos: [i32; 3]) -> Option<String> {
         self.lanes

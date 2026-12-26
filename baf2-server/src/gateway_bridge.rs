@@ -161,6 +161,10 @@ enum BridgeJob {
         player_uuid: u128,
         uuid_dashed: String,
     },
+    BillingBadgeToggle {
+        uuid_dashed: String,
+        visible: bool,
+    },
 }
 
 struct BridgeConfig {
@@ -477,6 +481,23 @@ impl GatewayBridge {
                                 }
                             }
                         }
+                        BridgeJob::BillingBadgeToggle {
+                            uuid_dashed,
+                            visible,
+                        } => {
+                            let body = serde_json::json!({
+                                "player_uuid": uuid_dashed,
+                                "visible": visible,
+                            });
+                            if let Err(e) = request_json(
+                                &cfg,
+                                "POST",
+                                "/internal/billing/player-badge",
+                                Some(&body),
+                            ) {
+                                log::warn!("baf2-gw-bridge billing badge sync failed: {e}");
+                            }
+                        }
                     }
                 }
             });
@@ -511,6 +532,19 @@ impl GatewayBridge {
     pub fn enqueue_sanction(&self, relay: InGameSanctionRelay) -> bool {
         if let Some(ref tx) = self.tx {
             tx.send(BridgeJob::Sanction(relay)).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub fn enqueue_billing_badge_toggle(&self, player_uuid: u128, visible: bool) -> bool {
+        if let Some(ref tx) = self.tx {
+            let uuid_dashed = crate::format_uuid_dashed(player_uuid);
+            tx.send(BridgeJob::BillingBadgeToggle {
+                uuid_dashed,
+                visible,
+            })
+            .is_ok()
         } else {
             false
         }

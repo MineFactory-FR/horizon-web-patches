@@ -89,6 +89,50 @@ impl Baf2Engine {
             );
             return;
         }
+        // Tool Bench simple repair recipes (`repair_*`): repair ONE damaged copy of `recipe.output_item`
+        // in-place for 1 tier ingot/alloy (never wasting materials on already-mint tools!).
+        if recipe.id.starts_with("repair_") {
+            let damaged_slot = player
+                .inventory_slots(&*host)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|(_, st)| {
+                    st.count() > 0 && st.item().id(&*host) == recipe.output_item && gear::is_worn(st)
+                });
+            let Some((slot_idx, mut worn_stack)) = damaged_slot else {
+                set_toast(
+                    rt,
+                    player.uuid(),
+                    format!("Aucun {} endommagé dans votre inventaire.", short_name(recipe.output_item)),
+                );
+                return;
+            };
+            let mat = recipe
+                .ingredients
+                .iter()
+                .copied()
+                .find(|&(id, _)| id != recipe.output_item);
+            if let Some((mat_id, mat_need)) = mat {
+                let have = count_item_in_inventory(&*host, player, mat_id);
+                if have < mat_need {
+                    set_toast(
+                        rt,
+                        player.uuid(),
+                        format!("Manque : {} {have}/{mat_need}", short_name(mat_id)),
+                    );
+                    return;
+                }
+                consume_items_from_inventory(host, player, mat_id, mat_need);
+            }
+            worn_stack.set_damage(0);
+            let _ = player.set_inventory_slot(host, slot_idx, Some(worn_stack));
+            set_toast(
+                rt,
+                player.uuid(),
+                format!("Réparé : {} (100 %)", short_name(recipe.output_item)),
+            );
+            return;
+        }
         let allowed = recipe
             .ingredients
             .iter()
@@ -178,9 +222,9 @@ impl Baf2Engine {
         multiplayer::can_player_edit_in_dimension(db, &rt.slots, &dim_id, &uuid_str, pos)
     }
 
-    /// Authorizes a world-position `UiAction` on `DIM_ISLANDS`: checks player is currently in
-    /// `DIM_ISLANDS`, within `max_dist_sq` of `pos`, holds edit permission on an `Active` slot,
-    /// and returns the real block ID standing at `pos` (`P0-11`).
+    /// Authorizes a world-position `UiAction` on `DIM_ISLANDS` or `DIM_ADMIN_LAB`: checks player is
+    /// in an editable dimension, within `max_dist_sq` of `pos`, holds edit permission, and returns
+    /// the real block ID standing at `pos` on the player's actual level (`P0-11`, `ADR-0021`).
     pub(crate) fn authorize_world_pos(
         &self,
         host: &mut dyn ServerHost,
@@ -191,7 +235,9 @@ impl Baf2Engine {
         max_dist_sq: f64,
     ) -> Option<String> {
         let uuid = player.uuid();
-        if player_dim_id(&*host, player) != DIM_ISLANDS {
+        let p_level = EntityRef::from(player).level(&*host).unwrap_or(level);
+        let dim_id = level_dim_id(&*host, p_level);
+        if dim_id != DIM_ISLANDS && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB {
             set_toast(rt, uuid, "Action impossible hors de votre île.");
             push_hud_sync(host, level, rt, player);
             return None;
@@ -202,12 +248,19 @@ impl Baf2Engine {
             push_hud_sync(host, level, rt, player);
             return None;
         }
-        if let Err(reason) = self.can_edit_pos_with_rt(&*host, level, rt, player, pos) {
+        if let Err(reason) = self.can_edit_pos_with_rt(&*host, p_level, rt, player, pos) {
             set_toast(rt, uuid, reason);
             push_hud_sync(host, level, rt, player);
             return None;
         }
-        let bid = level.block(&*host, pos).map(|k| k.id(&*host)).unwrap_or_default();
+        if dim_id == DIM_ISLANDS
+            && let Some((isl_id, _)) = rt.slots.island_at_world_pos(pos)
+            && rt.slots.is_slot_inspecting(isl_id)
+        {
+            let isl_owned = isl_id.to_owned();
+            rt.slots.mark_inspection_dirty(&isl_owned);
+        }
+        let bid = p_level.block(&*host, pos).map(|k| k.id(&*host)).unwrap_or_default();
         if bid.is_empty() {
             return None;
         }
@@ -351,30 +404,61 @@ impl Baf2Engine {
             return true;
         }
         let uuid = player.uuid();
+        let p_level = EntityRef::from(player).level(&*host).unwrap_or(level);
+        let p_dim = level_dim_id(&*host, p_level);
+        let in_editable_dim = p_dim == DIM_ISLANDS || p_dim == horizon_baf2_proto::DIM_ADMIN_LAB;
         if let Some(m) = rt.open_modals.get(&uuid)
             && m.kind == ModalKind::Bench
             && bench_id_for_block(&m.bench_id) == bid
             && let Some(ppos) = EntityRef::from(player).position(&*host)
-            && player_dim_id(&*host, player) == DIM_ISLANDS
+            && in_editable_dim
             && security::pos_within_dist(ppos, m.pos, security::UI_INTERACT_MAX_DIST_SQ)
-            && self.can_edit_pos_with_rt(&*host, level, rt, player, m.pos).is_ok()
-            && level
+            && self.can_edit_pos_with_rt(&*host, p_level, rt, player, m.pos).is_ok()
+            && p_level
                 .block(&*host, m.pos)
                 .is_some_and(|k| bench_id_for_block(&k.id(&*host)) == bid)
         {
             return true;
         }
-        // Fallback: scan player's nearby machines within 8.5 blocks on an editable slot
-        if player_dim_id(&*host, player) == DIM_ISLANDS
+        // Fallback: scan player's nearby machines within 8.5 blocks on an editable slot (or Admin Lab)
+        if p_dim == DIM_ISLANDS
             && let Some(ppos) = EntityRef::from(player).position(&*host)
         {
             let nearby_ok = rt.machines.iter().any(|(&mpos, mbid)| {
                 bench_id_for_block(mbid) == bid
                     && security::pos_within_dist(ppos, mpos, security::UI_INTERACT_MAX_DIST_SQ)
-                    && self.can_edit_pos_with_rt(&*host, level, rt, player, mpos).is_ok()
+                    && self.can_edit_pos_with_rt(&*host, p_level, rt, player, mpos).is_ok()
             });
             if nearby_ok {
                 return true;
+            }
+        } else if p_dim == horizon_baf2_proto::DIM_ADMIN_LAB
+            && let Some(ppos) = EntityRef::from(player).position(&*host)
+            && self
+                .can_edit_pos_with_rt(
+                    &*host,
+                    p_level,
+                    rt,
+                    player,
+                    [ppos[0].floor() as i32, ppos[1].floor() as i32, ppos[2].floor() as i32],
+                )
+                .is_ok()
+        {
+            let cx = ppos[0].floor() as i32;
+            let cy = ppos[1].floor() as i32;
+            let cz = ppos[2].floor() as i32;
+            for dx in -6..=6 {
+                for dy in -3..=3 {
+                    for dz in -6..=6 {
+                        let bp = [cx + dx, cy + dy, cz + dz];
+                        if p_level
+                            .block(&*host, bp)
+                            .is_some_and(|k| bench_id_for_block(&k.id(&*host)) == bid)
+                        {
+                            return true;
+                        }
+                    }
+                }
             }
         }
         set_toast(rt, uuid, format!("Approchez-vous d'un {} sur votre île.", short_name(bid)));
@@ -393,9 +477,26 @@ impl Baf2Engine {
         let Some(player) = host.player(uuid) else {
             return;
         };
+        let overworld = level;
+        let p_level = EntityRef::from(player).level(&*host).unwrap_or(level);
+        let in_admin_lab = level_dim_id(&*host, p_level) == horizon_baf2_proto::DIM_ADMIN_LAB;
+        // Inside `DIM_ADMIN_LAB`, block-targeted actions (`RotateBlock`, `CycleReactorPortMode`,
+        // `InstallCoupler`, `Reactor*`, `Battery*`, `Silo*`, etc.) operate directly on `p_level`
+        // while world-management actions (`Teleport*`, `Admin`, `SwitchIsland*`) receive `overworld`.
+        let level = if in_admin_lab { p_level } else { overworld };
         match action {
             UiAction::HoverPos { pos } => {
                 rt.hover_pos.insert(uuid, pos);
+                if pos.is_some() {
+                    rt.hover_entity.insert(uuid, None);
+                }
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::HoverEntity { entity_id } => {
+                rt.hover_entity.insert(uuid, entity_id);
+                if entity_id.is_some() {
+                    rt.hover_pos.insert(uuid, None);
+                }
                 push_hud_sync(host, level, rt, player);
             }
             UiAction::InteractBlock { pos } => {
@@ -749,12 +850,15 @@ impl Baf2Engine {
                         });
                     let next_mode = (cur + 1) % 4;
                     rt.persisted.reactor_port_modes.insert(pos, next_mode);
+                    rt.reactor_detect_cache.clear();
                     let facing = level
                         .block_property(&*host, pos, "facing")
                         .unwrap_or_else(|| "north".to_owned());
                     reactor::apply_port_visual_state(host, level, pos, &facing, next_mode);
-                    recompute_fluid_networks(host, level, rt, 0.0);
-                    rt.dirty = true;
+                    if !in_admin_lab {
+                        recompute_fluid_networks(host, level, rt, 0.0);
+                        rt.dirty = true;
+                    }
                     play_oneshot(host, level, rt, player, "baf2:wrench_click", 0.78, 1.08);
                     spawn_particle(
                         host,
@@ -794,20 +898,22 @@ impl Baf2Engine {
                     if !det.valid {
                         set_toast(rt, uuid, det.diagnostic);
                     } else {
-                        let new_running = {
+                        let (new_running, producing, danger) = {
                             let st = rt.persisted.reactors.entry(det.min_pos).or_default();
                             st.running = !st.running;
                             if st.running && st.power_pct == 0 {
                                 st.set_power_pct(100);
                             }
-                            st.last_visual_active = st.running;
-                            st.running
+                            st.last_visual_active = st.running && st.fuel_pellets > 0 && st.waste_stored < det.waste_cap();
+                            st.last_visual_danger = st.running && st.heat_pct >= reactor::HEAT_HOT_PCT;
+                            (st.running, st.last_visual_active, st.last_visual_danger)
                         };
                         reactor::sync_frame_active_visual(
                             host,
                             level,
                             &det.shell_frames,
-                            new_running,
+                            producing,
+                            danger,
                         );
                         rt.dirty = true;
                         if new_running {
@@ -854,8 +960,9 @@ impl Baf2Engine {
                         st.set_power_pct(0);
                         st.overdrive = false;
                         st.last_visual_active = false;
+                        st.last_visual_danger = false;
                     }
-                    reactor::sync_frame_active_visual(host, level, &det.shell_frames, false);
+                    reactor::sync_frame_active_visual(host, level, &det.shell_frames, false, false);
                     rt.dirty = true;
                     play_oneshot(host, level, rt, player, "baf2:reactor_alarm", 0.85, 0.95);
                     set_toast(rt, uuid, "SCRAM ! Arret d'urgence — puissance a 0% !");
@@ -1317,16 +1424,16 @@ impl Baf2Engine {
             UiAction::TeleportHome => {
                 rt.open_modals.remove(&uuid);
                 rt.open_machine_pos.remove(&uuid);
-                self.request_return_home(host, level, rt, player);
+                self.request_return_home(host, overworld, rt, player);
             }
             UiAction::TeleportHub => {
                 rt.open_modals.remove(&uuid);
                 rt.open_machine_pos.remove(&uuid);
-                self.request_teleport_hub(host, level, rt, player);
+                self.request_teleport_hub(host, overworld, rt, player);
             }
             UiAction::SwitchIsland { .. } | UiAction::CreateIsland => {
                 rt.open_modals.remove(&uuid);
-                self.request_return_home(host, level, rt, player);
+                self.request_return_home(host, overworld, rt, player);
             }
             UiAction::SetDynamicRenderDistance { enabled } => {
                 let cur_tick = rt.tick;
@@ -1456,7 +1563,7 @@ impl Baf2Engine {
                 send_patch_notes_once(host, level, rt, player);
             }
             UiAction::Admin(admin_action) => {
-                self.handle_admin_ui_action(host, level, rt, player, admin_action);
+                self.handle_admin_ui_action(host, overworld, rt, player, admin_action);
             }
             UiAction::QuickTakeOutput { pos } => {
                 let Some(block_id) =
@@ -2440,8 +2547,247 @@ impl Baf2Engine {
                 push_hud_sync(host, level, rt, player);
             }
             UiAction::SocialSetIslandPrivacy { public } => {
-                self.social_set_island_privacy(host, level, rt, player, public);
-                push_hud_sync(host, level, rt, player);
+                self.social_set_island_privacy(host, overworld, rt, player, public);
+                push_hud_sync(host, overworld, rt, player);
+            }
+            UiAction::RequestIslandHub => {
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::SwitchIslandById { island_id } => {
+                self.switch_player_active_island(host, overworld, rt, player, &island_id, true);
+            }
+            UiAction::CreateNewIsland {
+                name,
+                access_mode,
+                icon_item,
+                tagline,
+            } => {
+                self.create_new_player_island(
+                    host,
+                    overworld,
+                    rt,
+                    player,
+                    &name,
+                    access_mode,
+                    &icon_item,
+                    &tagline,
+                );
+            }
+            UiAction::UpdateIslandMeta {
+                island_id,
+                name,
+                icon_item,
+                tagline,
+            } => {
+                let uuid_str = format_uuid_dashed(uuid);
+                if let Some(db) = shared_world_db() {
+                    match db.update_island_meta(&island_id, &uuid_str, &name, &icon_item, &tagline) {
+                        Ok(true) => set_toast(rt, uuid, "Identité de l'île mise à jour !"),
+                        Ok(false) => set_toast(rt, uuid, "Seul le propriétaire peut modifier cette île."),
+                        Err(e) => set_toast(rt, uuid, e),
+                    }
+                }
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::SetIslandAccessMode {
+                island_id,
+                access_mode,
+            } => {
+                let uuid_str = format_uuid_dashed(uuid);
+                if let Some(db) = shared_world_db() {
+                    match db.set_island_access_mode(&island_id, &uuid_str, access_mode) {
+                        Ok(true) => {
+                            if !access_mode.allows_visitors() {
+                                let cancelled = rt.social.cancel_visits_for_island(&island_id);
+                                for req in cancelled {
+                                    if let Some(rp) = host.player(req.requester) {
+                                        let _ = rp.tell(
+                                            host,
+                                            Text::literal(format!(
+                                                "[Visite] {} est passée en mode Privé : demande annulée.",
+                                                req.island_name
+                                            )),
+                                        );
+                                    }
+                                }
+                            }
+                            set_toast(
+                                rt,
+                                uuid,
+                                format!("Accès île : {}.", access_mode.label(true)),
+                            );
+                        }
+                        Ok(false) => {
+                            set_toast(rt, uuid, "Seul le propriétaire peut modifier l'accès.");
+                        }
+                        Err(e) => set_toast(rt, uuid, e),
+                    }
+                }
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::DeleteIsland { island_id } => {
+                self.delete_player_island(host, overworld, rt, player, &island_id);
+            }
+            UiAction::ResetIsland { island_id } => {
+                self.reset_player_island(host, overworld, rt, player, &island_id);
+            }
+            UiAction::TransferIslandOwnership {
+                island_id,
+                target_name,
+            } => {
+                let uuid_str = format_uuid_dashed(uuid);
+                if let Some(db) = shared_world_db() {
+                    match db.transfer_island_ownership(&island_id, &uuid_str, &target_name) {
+                        Ok((new_owner_uuid, new_owner_name)) => {
+                            set_toast(
+                                rt,
+                                uuid,
+                                format!("Propriété transférée à {new_owner_name}."),
+                            );
+                            if let Some(nu) = parse_uuid_dashed(&new_owner_uuid)
+                                && let Some(np) = host.player(nu)
+                            {
+                                let _ = np.tell(
+                                    host,
+                                    Text::literal("[Île] Vous êtes désormais propriétaire de l'île Co-op !"),
+                                );
+                            }
+                        }
+                        Err(e) => set_toast(rt, uuid, e),
+                    }
+                }
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::JoinCoopCode { code } => {
+                if let Err(msg) = self.check_profile_switch_allowed(host, overworld, rt, player) {
+                    set_toast(rt, uuid, msg);
+                    self.push_island_hub_sync(host, overworld, rt, player);
+                    return;
+                }
+                let tick = rt.tick;
+                if let Some(retry_secs) = rt.social.coop_join_retry_after_secs(uuid, tick) {
+                    set_toast(
+                        rt,
+                        uuid,
+                        format!("Trop de tentatives invalides — réessayez dans {retry_secs}s."),
+                    );
+                    self.push_island_hub_sync(host, overworld, rt, player);
+                    return;
+                }
+                let uuid_str = format_uuid_dashed(uuid);
+                let pname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
+                let is_guest = self.staff.is_guest(uuid);
+                if let Some(db) = shared_world_db() {
+                    host.close_menu(uuid);
+                    if let Err(e) = self.checkpoint_player_profile_inventory(&*host, rt, player) {
+                        set_toast(rt, uuid, format!("Erreur sauvegarde inventaire : {e}"));
+                        self.push_island_hub_sync(host, overworld, rt, player);
+                        return;
+                    }
+                    match db.join_coop_by_code_with_quota(&code, &uuid_str, &pname, is_guest) {
+                        Ok(isl) => {
+                            grant_modded_achievement(host, overworld, rt, player, "baf2:first_coop");
+                            self.switch_player_active_island(
+                                host,
+                                overworld,
+                                rt,
+                                player,
+                                &isl.island_id,
+                                true,
+                            );
+                            return;
+                        }
+                        Err(e) => {
+                            rt.social.record_coop_join_failure(uuid, tick);
+                            set_toast(rt, uuid, e);
+                        }
+                    }
+                }
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::LeaveCoopIsland { island_id } => {
+                if let Err(msg) = self.check_profile_switch_allowed(host, overworld, rt, player) {
+                    set_toast(rt, uuid, msg);
+                    self.push_island_hub_sync(host, overworld, rt, player);
+                    return;
+                }
+                let uuid_str = format_uuid_dashed(uuid);
+                let pname = player.name(&*host).unwrap_or_else(|| "Engineer".into());
+                let was_active =
+                    rt.player_home_island.get(&uuid).map(String::as_str) == Some(island_id.as_str());
+                if was_active {
+                    host.close_menu(uuid);
+                    let _ = self.checkpoint_player_profile_inventory(&*host, rt, player);
+                }
+                if let Some(db) = shared_world_db() {
+                    match db.leave_coop_island(&island_id, &uuid_str) {
+                        Ok(true) => {
+                            set_toast(rt, uuid, "Vous avez quitté cette île Co-op.");
+                            if was_active
+                                && let Ok((fb, _)) = db.ensure_player_island(&uuid_str, &pname)
+                            {
+                                self.switch_player_active_island(
+                                    host,
+                                    overworld,
+                                    rt,
+                                    player,
+                                    &fb.island_id,
+                                    false,
+                                );
+                                self.push_island_hub_sync(host, overworld, rt, player);
+                                return;
+                            }
+                        }
+                        Ok(false) => {
+                            set_toast(
+                                rt,
+                                uuid,
+                                "Vous êtes propriétaire : transférez d'abord la propriété.",
+                            );
+                        }
+                        Err(e) => set_toast(rt, uuid, e),
+                    }
+                }
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::RevokeCoopInvite { code } => {
+                let uuid_str = format_uuid_dashed(uuid);
+                if let Some(db) = shared_world_db()
+                    && let Some(active_id) = rt.player_home_island.get(&uuid).cloned()
+                {
+                    match db.revoke_coop_invite(&active_id, &uuid_str, &code) {
+                        Ok(true) => set_toast(rt, uuid, format!("Code {code} révoqué.")),
+                        Ok(false) => set_toast(rt, uuid, "Code introuvable."),
+                        Err(e) => set_toast(rt, uuid, e),
+                    }
+                }
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::RespondSocialRequest {
+                kind,
+                requester_name,
+                accept,
+            } => {
+                self.respond_social_request_from_ui(
+                    host,
+                    overworld,
+                    rt,
+                    player,
+                    &kind,
+                    &requester_name,
+                    accept,
+                );
+            }
+            UiAction::KickIslandVisitor { target_name } => {
+                // Drop lock safety: kick_visitor_from_island locks runtime itself; use helper with rt!
+                self.kick_visitor_from_island_with_rt(host, overworld, rt, player, &target_name);
+                self.push_island_hub_sync(host, overworld, rt, player);
+            }
+            UiAction::ClaimRecoveryChest => {
+                self.claim_recovery_chest_from_ui(host, overworld, rt, player);
+            }
+            UiAction::VisitIslandById { island_id } => {
+                self.visit_island_by_id(host, overworld, rt, player, &island_id);
             }
         }
     }
