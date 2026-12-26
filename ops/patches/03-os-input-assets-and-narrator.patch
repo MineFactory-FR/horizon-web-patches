@@ -2473,7 +2473,7 @@ index e97aa3a..71aa58a 100644
                      while pending(&mut state) {
                          state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
 diff --git a/crates/horizon-os/src/web.rs b/crates/horizon-os/src/web.rs
-index 799e6e4..0099ba5 100644
+index 799e6e4..fc3d563 100644
 --- a/crates/horizon-os/src/web.rs
 +++ b/crates/horizon-os/src/web.rs
 @@ -1,7 +1,10 @@
@@ -2763,7 +2763,7 @@ index 799e6e4..0099ba5 100644
          });
      }
      if (hooked !== canvas) {
-@@ -151,42 +369,305 @@ export function horizon_pointer_lock(want) {
+@@ -151,42 +369,333 @@ export function horizon_pointer_lock(want) {
          // Browsers refuse the lock asked with Escape (no user gesture), and for
          // a moment after Escape let it go: the game then waits for the next
          // click or key. The click that takes the lock only takes the lock, so
@@ -3024,8 +3024,8 @@ index 799e6e4..0099ba5 100644
 +        try {
 +            shell.rumbleGamepad(strong, weak, durationMs);
 +        } catch (_) {}
-     }
- }
++    }
++}
 +export function horizon_auth_device_start() {
 +    const shell = globalThis.__minefactory;
 +    if (shell && typeof shell.deviceAuthStart === "function") {
@@ -3040,11 +3040,39 @@ index 799e6e4..0099ba5 100644
 +        try {
 +            shell.deviceAuthCancel();
 +        } catch (_) {}
-+    }
-+}
+     }
+ }
 +export function horizon_auth_device_state_json() {
 +    const shell = globalThis.__minefactory;
 +    return (shell && typeof shell.deviceAuthStateJson === "string") ? shell.deviceAuthStateJson : "";
++}
++export function horizon_tv_cast_start(code) {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.tvCastStart === "function") {
++        try {
++            shell.tvCastStart(code);
++        } catch (_) {}
++    }
++}
++export function horizon_tv_cast_stop() {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.tvCastStop === "function") {
++        try {
++            shell.tvCastStop();
++        } catch (_) {}
++    }
++}
++export function horizon_tv_cast_set_mute_local(muted) {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.tvCastSetMuteLocal === "function") {
++        try {
++            shell.tvCastSetMuteLocal(!!muted);
++        } catch (_) {}
++    }
++}
++export function horizon_tv_cast_state_json() {
++    const shell = globalThis.__minefactory;
++    return (shell && typeof shell.tvCastStateJson === "string") ? shell.tvCastStateJson : "";
 +}
 +export function horizon_install_webgl_lost_hook(cb) {
 +    globalThis.__mfOnWebglContextLost = cb;
@@ -3081,7 +3109,7 @@ index 799e6e4..0099ba5 100644
  }
  export function horizon_function_key_chords() {
      let asked = null;
-@@ -207,6 +688,165 @@ export function horizon_take_picked() {
+@@ -207,6 +716,165 @@ export function horizon_take_picked() {
  export function horizon_picked_kind() {
      return picked ? picked[0] : undefined;
  }
@@ -3247,7 +3275,7 @@ index 799e6e4..0099ba5 100644
  "#)]
  extern "C" {
      fn horizon_download(name: &str, bytes: &[u8]);
-@@ -230,10 +870,72 @@ extern "C" {
+@@ -230,10 +898,76 @@ extern "C" {
      fn horizon_function_key_chords() -> bool;
      fn horizon_take_picked() -> JsValue;
      fn horizon_picked_kind() -> Option<String>;
@@ -3316,11 +3344,15 @@ index 799e6e4..0099ba5 100644
 +    fn horizon_auth_device_start();
 +    fn horizon_auth_device_cancel();
 +    fn horizon_auth_device_state_json() -> String;
++    fn horizon_tv_cast_start(code: &str);
++    fn horizon_tv_cast_stop();
++    fn horizon_tv_cast_set_mute_local(muted: bool);
++    fn horizon_tv_cast_state_json() -> String;
 +    fn horizon_install_webgl_lost_hook(cb: &JsValue);
  }
  
  static START: Mutex<Option<fn()>> = Mutex::new(None);
-@@ -243,7 +945,7 @@ static ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+@@ -243,7 +977,7 @@ static ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
  /// the game itself starts once the page has installed its files and calls
  /// `horizon_start`.
  pub fn on_start(start: fn()) {
@@ -3329,7 +3361,7 @@ index 799e6e4..0099ba5 100644
  }
  
  /// Adds the files of a tar archive under `root` in the virtual filesystem.
-@@ -252,6 +954,15 @@ pub fn horizon_install_tar(root: &str, tar: &[u8]) -> Result<usize, JsValue> {
+@@ -252,6 +986,15 @@ pub fn horizon_install_tar(root: &str, tar: &[u8]) -> Result<usize, JsValue> {
      crate::fs::install_tar(root, tar).map_err(|e| JsValue::from_str(&e.to_string()))
  }
  
@@ -3345,7 +3377,7 @@ index 799e6e4..0099ba5 100644
  /// Lists files under `root` to fetch from `base` when first read (one
  /// `path<TAB>length` per line).
  #[wasm_bindgen]
-@@ -266,6 +977,32 @@ pub fn horizon_install_saved_file(path: &str, data: Vec<u8>, modified: f64) {
+@@ -266,6 +1009,32 @@ pub fn horizon_install_saved_file(path: &str, data: Vec<u8>, modified: f64) {
      crate::fs::install_saved_file(path, data, modified);
  }
  
@@ -3378,7 +3410,7 @@ index 799e6e4..0099ba5 100644
  /// A folder the page kept in the browser's storage.
  #[wasm_bindgen]
  pub fn horizon_install_saved_dir(path: &str) {
-@@ -302,12 +1039,19 @@ pub fn horizon_take_changes() -> js_sys::Array {
+@@ -302,12 +1071,19 @@ pub fn horizon_take_changes() -> js_sys::Array {
  /// native takes on its command line).
  #[wasm_bindgen]
  pub fn horizon_start(args: Vec<String>) {
@@ -3401,7 +3433,7 @@ index 799e6e4..0099ba5 100644
      match start {
          Some(start) => start(),
          None => horizon_console(1, "Horizon: no game registered to start"),
-@@ -316,7 +1060,7 @@ pub fn horizon_start(args: Vec<String>) {
+@@ -316,7 +1092,7 @@ pub fn horizon_start(args: Vec<String>) {
  
  /// The arguments the page passed to [`horizon_start`].
  pub(crate) fn args() -> Vec<String> {
@@ -3410,7 +3442,7 @@ index 799e6e4..0099ba5 100644
  }
  
  /// Whether F then a digit should type a function key: on ChromeOS, whose keyboards have no
-@@ -409,6 +1153,152 @@ pub fn pointer_lock_lost() -> bool {
+@@ -409,6 +1185,152 @@ pub fn pointer_lock_lost() -> bool {
      horizon_pointer_lock_lost()
  }
  
@@ -3563,7 +3595,7 @@ index 799e6e4..0099ba5 100644
  /// Asks the player for a file (`accept`: the file chooser's types). Browsers
  /// open the chooser only during a click or a key press; the file comes later
  /// from [`take_picked_file`], with `kind` to tell requests apart.
-@@ -455,3 +1345,390 @@ pub fn set_status(status: String) {
+@@ -455,3 +1377,406 @@ pub fn set_status(status: String) {
  pub fn horizon_status() -> String {
      STATUS.with(|s| s.borrow().clone())
  }
@@ -3836,6 +3868,22 @@ index 799e6e4..0099ba5 100644
 +
 +pub fn auth_device_state_json() -> String {
 +    horizon_auth_device_state_json()
++}
++
++pub fn tv_cast_start(code: &str) {
++    horizon_tv_cast_start(code);
++}
++
++pub fn tv_cast_stop() {
++    horizon_tv_cast_stop();
++}
++
++pub fn tv_cast_set_mute_local(muted: bool) {
++    horizon_tv_cast_set_mute_local(muted);
++}
++
++pub fn tv_cast_state_json() -> String {
++    horizon_tv_cast_state_json()
 +}
 +
 +// --- ADR-0019 Universal Web Overlay -> WASM Bindgen Exports ---

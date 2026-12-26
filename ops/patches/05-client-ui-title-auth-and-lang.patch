@@ -475,10 +475,10 @@ index 351d628..a81f73c 100644
                  let id = format!("{ns}:{}", file.name);
 diff --git a/crates/horizon-client/src/game/interface/auth_screen.rs b/crates/horizon-client/src/game/interface/auth_screen.rs
 new file mode 100644
-index 0000000..548ea2a
+index 0000000..3d6ddaa
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/auth_screen.rs
-@@ -0,0 +1,1873 @@
+@@ -0,0 +1,2111 @@
 +//! 100% Native Horizon Authentication & Account Screen (`AuthScreen`).
 +//!
 +//! Shared seamlessly between `StartupMenu` (`App::Loading`, during background resource load)
@@ -587,6 +587,22 @@ index 0000000..548ea2a
 +    pub error: String,
 +}
 +
++#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
++pub(crate) struct JsTvCastState {
++    #[serde(default)]
++    pub active: bool,
++    #[serde(default)]
++    pub status: String,
++    #[serde(default)]
++    pub code: String,
++    #[serde(default)]
++    pub mute_local: bool,
++    #[serde(default)]
++    pub remote_gamepad: bool,
++    #[serde(default)]
++    pub error: String,
++}
++
 +#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 +pub(crate) enum AuthTab {
 +    #[default]
@@ -610,6 +626,7 @@ index 0000000..548ea2a
 +    RegPassword,
 +    InviteCode,
 +    AccountUsername,
++    TvCastCode,
 +}
 +
 +#[derive(Clone, Debug)]
@@ -637,6 +654,9 @@ index 0000000..548ea2a
 +    SaveUsername,
 +    AddPasskey,
 +    DeletePasskey(usize),
++    StartTvCast,
++    StopTvCast,
++    ToggleTvCastMute,
 +    SignOut,
 +    Close,
 +}
@@ -648,6 +668,9 @@ index 0000000..548ea2a
 +    pub device_auth: JsDeviceAuthState,
 +    #[allow(dead_code)]
 +    last_device_json: String,
++    pub tv_cast: JsTvCastState,
++    #[allow(dead_code)]
++    last_tv_cast_json: String,
 +    pub tab: AuthTab,
 +    pub in_world: bool,
 +    opened_while_signed_in: bool,
@@ -664,6 +687,7 @@ index 0000000..548ea2a
 +    reg_password: EditBox,
 +    invite_code: EditBox,
 +    account_username: EditBox,
++    tv_cast_code: EditBox,
 +    scroll: Scroll,
 +    local_error: Option<String>,
 +    hits: Vec<HitRect>,
@@ -710,11 +734,18 @@ index 0000000..548ea2a
 +        account_username.focused = false;
 +        account_username.message = "Username".into();
 +
++        let mut tv_cast_code = EditBox::new(0.0, 0.0, 132.0, 20.0);
++        tv_cast_code.max_length = 7;
++        tv_cast_code.focused = false;
++        tv_cast_code.message = "ABC-123".into();
++
 +        Self {
 +            state: JsAuthState::default(),
 +            last_json: String::new(),
 +            device_auth: JsDeviceAuthState::default(),
 +            last_device_json: String::new(),
++            tv_cast: JsTvCastState::default(),
++            last_tv_cast_json: String::new(),
 +            tab: AuthTab::SignIn,
 +            in_world: false,
 +            opened_while_signed_in: false,
@@ -730,6 +761,7 @@ index 0000000..548ea2a
 +            reg_password,
 +            invite_code,
 +            account_username,
++            tv_cast_code,
 +            scroll: Scroll::default(),
 +            local_error: None,
 +            hits: Vec::new(),
@@ -842,6 +874,15 @@ index 0000000..548ea2a
 +                    self.focus_field(None);
 +                }
 +            }
++            let raw_cast = horizon_os::web::tv_cast_state_json();
++            if raw_cast != self.last_tv_cast_json {
++                self.last_tv_cast_json = raw_cast.clone();
++                self.tv_cast = if raw_cast.is_empty() {
++                    JsTvCastState::default()
++                } else {
++                    serde_json::from_str::<JsTvCastState>(&raw_cast).unwrap_or_default()
++                };
++            }
 +            let raw = horizon_os::web::auth_state_json();
 +            if !raw.is_empty() && raw != self.last_json {
 +                self.last_json = raw.clone();
@@ -907,6 +948,7 @@ index 0000000..548ea2a
 +        self.reg_password.focused = target == Some(ActiveField::RegPassword);
 +        self.invite_code.focused = target == Some(ActiveField::InviteCode);
 +        self.account_username.focused = target == Some(ActiveField::AccountUsername);
++        self.tv_cast_code.focused = target == Some(ActiveField::TvCastCode);
 +        if let Some(f) = self.active_edit_mut() {
 +            f.reset_blink();
 +        }
@@ -921,6 +963,7 @@ index 0000000..548ea2a
 +            ActiveField::RegPassword => Some(&mut self.reg_password),
 +            ActiveField::InviteCode => Some(&mut self.invite_code),
 +            ActiveField::AccountUsername => Some(&mut self.account_username),
++            ActiveField::TvCastCode => Some(&mut self.tv_cast_code),
 +        }
 +    }
 +
@@ -933,6 +976,7 @@ index 0000000..548ea2a
 +            ActiveField::RegPassword => &mut self.reg_password,
 +            ActiveField::InviteCode => &mut self.invite_code,
 +            ActiveField::AccountUsername => &mut self.account_username,
++            ActiveField::TvCastCode => &mut self.tv_cast_code,
 +        }
 +    }
 +
@@ -940,10 +984,24 @@ index 0000000..548ea2a
 +        let order: &[ActiveField] = if self.state.invite_needed {
 +            &[ActiveField::InviteCode]
 +        } else if self.state.signed_in {
-+            &[ActiveField::AccountUsername]
++            if self.tv_cast.active {
++                &[ActiveField::AccountUsername]
++            } else {
++                &[ActiveField::AccountUsername, ActiveField::TvCastCode]
++            }
 +        } else {
 +            match self.tab {
-+                AuthTab::SignIn => &[ActiveField::Identifier, ActiveField::Password],
++                AuthTab::SignIn => {
++                    if self.tv_cast.active {
++                        &[ActiveField::Identifier, ActiveField::Password]
++                    } else {
++                        &[
++                            ActiveField::Identifier,
++                            ActiveField::Password,
++                            ActiveField::TvCastCode,
++                        ]
++                    }
++                }
 +                AuthTab::Register => &[
 +                    ActiveField::RegUsername,
 +                    ActiveField::RegEmail,
@@ -967,6 +1025,9 @@ index 0000000..548ea2a
 +            return AuthEvent::None;
 +        }
 +        let fr = is_french();
++        if self.active_field == Some(ActiveField::TvCastCode) {
++            return self.submit_tv_cast();
++        }
 +        if self.state.invite_needed {
 +            let code = self.invite_code.value.trim().to_owned();
 +            if code.is_empty() {
@@ -1067,6 +1128,35 @@ index 0000000..548ea2a
 +        self.focus_field(None);
 +        #[cfg(target_arch = "wasm32")]
 +        horizon_os::web::auth_rename_username(&next);
++        AuthEvent::Click
++    }
++
++    fn submit_tv_cast(&mut self) -> AuthEvent {
++        let fr = is_french();
++        let cleaned: String = self
++            .tv_cast_code
++            .value
++            .trim()
++            .to_ascii_uppercase()
++            .chars()
++            .filter(|c| c.is_ascii_alphanumeric())
++            .collect();
++        if cleaned.len() != 6 {
++            self.local_error = Some(if fr {
++                "Code TV invalide (6 caractères, ex. ABC-123).".into()
++            } else {
++                "Invalid TV code (6 chars, e.g. ABC-123).".into()
++            });
++            return AuthEvent::Click;
++        }
++        let formatted = format!("{}-{}", &cleaned[..3], &cleaned[3..]);
++        self.tv_cast_code.set_value(&formatted);
++        self.local_error = None;
++        self.focus_field(None);
++        #[cfg(target_arch = "wasm32")]
++        horizon_os::web::tv_cast_start(&formatted);
++        #[cfg(not(target_arch = "wasm32"))]
++        let _ = formatted;
 +        AuthEvent::Click
 +    }
 +
@@ -1781,6 +1871,119 @@ index 0000000..548ea2a
 +            }
 +        }
 +
++        // Native LAN WebRTC TV Screen Cast section (`play.minefactory.fr/tv`, works for Guests & Accounts)
++        if !self.device_auth.active && !self.state.invite_needed {
++            y += 4.0;
++            batch.fill(atlas, col_x, y, col_w, 1.0, rgba(255, 255, 255, 42));
++            y += 7.0;
++            let cast_hdr = if fr {
++                "Diffuser sur TV (play.minefactory.fr/tv)"
++            } else {
++                "Cast to TV (play.minefactory.fr/tv)"
++            };
++            batch.text(atlas, cast_hdr, col_x, y, rgba(56, 211, 255, 255), true);
++            y += 12.0;
++
++            if self.tv_cast.active {
++                let status_line = if self.tv_cast.status == "live" {
++                    let gp_tag = if self.tv_cast.remote_gamepad {
++                        if fr { " · Manette TV" } else { " · TV Gamepad" }
++                    } else {
++                        ""
++                    };
++                    if fr {
++                        format!("Diffusion active ({}){}", self.tv_cast.code, gp_tag)
++                    } else {
++                        format!("Live on TV ({}){}", self.tv_cast.code, gp_tag)
++                    }
++                } else if fr {
++                    format!("Connexion à la TV ({})...", self.tv_cast.code)
++                } else {
++                    format!("Connecting to TV ({})...", self.tv_cast.code)
++                };
++                batch.text(
++                    atlas,
++                    &status_line,
++                    col_x,
++                    y,
++                    rgba(116, 235, 152, 255),
++                    true,
++                );
++                y += 12.0;
++
++                let stop_w = 74.0;
++                let mute_w = col_w - stop_w - 4.0;
++                let mute_lbl = if self.tv_cast.mute_local {
++                    if fr { "Son local : OFF" } else { "Local Audio: OFF" }
++                } else if fr {
++                    "Son local : ON"
++                } else {
++                    "Local Audio: ON"
++                };
++                let stop_lbl = if fr { "Arrêter" } else { "Stop" };
++                self.draw_btn(
++                    batch,
++                    atlas,
++                    HitId::ToggleTvCastMute,
++                    [col_x, y, mute_w, 20.0],
++                    mute_lbl,
++                    true,
++                    cursor,
++                    in_body,
++                    Some("auth-tv-cast-mute"),
++                );
++                self.draw_btn(
++                    batch,
++                    atlas,
++                    HitId::StopTvCast,
++                    [col_x + mute_w + 4.0, y, stop_w, 20.0],
++                    stop_lbl,
++                    true,
++                    cursor,
++                    in_body,
++                    Some("auth-tv-cast-stop"),
++                );
++                y += 26.0;
++            } else {
++                let go_w = 78.0;
++                let code_w = col_w - go_w - 4.0;
++                self.draw_field(
++                    batch,
++                    atlas,
++                    ActiveField::TvCastCode,
++                    [col_x, y, code_w, 20.0],
++                    cursor,
++                    in_body,
++                    false,
++                );
++                let cast_lbl = if fr { "Diffuser" } else { "Cast TV" };
++                self.draw_btn(
++                    batch,
++                    atlas,
++                    HitId::StartTvCast,
++                    [col_x + code_w + 4.0, y, go_w, 20.0],
++                    cast_lbl,
++                    true,
++                    cursor,
++                    in_body,
++                    Some("auth-tv-cast-start"),
++                );
++                y += 26.0;
++                if !self.tv_cast.error.is_empty() {
++                    y = draw_wrapped_centered(
++                        batch,
++                        atlas,
++                        &self.tv_cast.error,
++                        cx,
++                        y,
++                        col_w + 48.0,
++                        rgba(255, 85, 85, 255),
++                    );
++                    y += 4.0;
++                }
++            }
++        }
++
 +        // Feedback line (error / notice)
 +        let feedback = if let Some(err) = &self.local_error {
 +            Some((err.as_str(), rgba(255, 85, 85, 255)))
@@ -2114,6 +2317,20 @@ index 0000000..548ea2a
 +                self.submit_active()
 +            }
 +            HitId::SaveUsername => self.submit_rename(),
++            HitId::StartTvCast => self.submit_tv_cast(),
++            HitId::StopTvCast => {
++                self.local_error = None;
++                #[cfg(target_arch = "wasm32")]
++                horizon_os::web::tv_cast_stop();
++                AuthEvent::Click
++            }
++            HitId::ToggleTvCastMute => {
++                let next_mute = !self.tv_cast.mute_local;
++                self.tv_cast.mute_local = next_mute;
++                #[cfg(target_arch = "wasm32")]
++                horizon_os::web::tv_cast_set_mute_local(next_mute);
++                AuthEvent::Click
++            }
 +            HitId::SignOut => {
 +                self.pending_reconnect = None;
 +                self.pending_return_to_menu = true;
@@ -2350,6 +2567,27 @@ index 0000000..548ea2a
 +            screen.key(KeyCode::Escape, None, false, false, None, &mut clip),
 +            AuthEvent::Close
 +        );
++    }
++
++    #[test]
++    fn native_tv_cast_code_validation_and_formatting_work_cleanly() {
++        let mut screen = AuthScreen::default();
++        screen.focus_field(Some(ActiveField::TvCastCode));
++        screen.insert_text("ab12");
++        let mut clip = DummyClipboard;
++        assert_eq!(
++            screen.key(KeyCode::Enter, None, false, false, None, &mut clip),
++            AuthEvent::Click
++        );
++        assert!(screen.local_error.is_some());
++
++        screen.tv_cast_code.set_value("abc234");
++        assert_eq!(
++            screen.key(KeyCode::Enter, None, false, false, None, &mut clip),
++            AuthEvent::Click
++        );
++        assert!(screen.local_error.is_none());
++        assert_eq!(screen.tv_cast_code.value, "ABC-234");
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/chat.rs b/crates/horizon-client/src/game/interface/chat.rs

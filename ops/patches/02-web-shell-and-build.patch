@@ -380,7 +380,7 @@ index 5e1e813..5b0d4c8 100755
 +ls -lh "$dist/pkg"/*.wasm* "$dist/pkg-t2"/*.wasm* 2>/dev/null || true
  echo "Serve it with: python3 web/serve.py, then open http://localhost:8080"
 diff --git a/web/bundle.py b/web/bundle.py
-index 8fe0efa..f7c1988 100755
+index 8fe0efa..9688146 100755
 --- a/web/bundle.py
 +++ b/web/bundle.py
 @@ -1,13 +1,13 @@
@@ -405,7 +405,7 @@ index 8fe0efa..f7c1988 100755
  
  Usage: bundle.py RESOURCES OUT
  """
-@@ -22,13 +22,15 @@ from pathlib import Path
+@@ -22,13 +22,21 @@ from pathlib import Path
  # Fetched when first read instead of downloaded up front.
  LAZY_DIRS = ("worldgen", "biome-parameters")
  LAZY_FILES = ("horizon-sprites.cache",)
@@ -417,6 +417,12 @@ index 8fe0efa..f7c1988 100755
 +KEPT_LANGUAGES = ("en_us.json", "fr_fr.json", "deprecated.json")
  # Lazy folders fetched whole, as <folder>.tar.gz, when one of their files is first read.
  PACKED_DIRS = ("worldgen", "biome-parameters")
++# Subtrees omitted from `mp-boot.tar.gz` that are packed into single lazy tarballs so even an
++# on-demand read never degenerates into thousands of individual synchronous XHR requests.
++MP_PACKED_PREFIXES = (
++    ("data/minecraft/structure", "mp-structures.tar.gz"),
++    ("data/minecraft/advancement", "mp-advancements.tar.gz"),
++)
  
  
 -def lazy(rel: str) -> bool:
@@ -424,21 +430,24 @@ index 8fe0efa..f7c1988 100755
      parts = rel.split("/")
      if parts[0] in LAZY_DIRS or rel in LAZY_FILES:
          return True
-@@ -36,25 +38,101 @@ def lazy(rel: str) -> bool:
+@@ -36,35 +44,109 @@ def lazy(rel: str) -> bool:
          return True
      if parts[:3] == ["assets", "minecraft", "lang"] and len(parts) == 4:
          return parts[3] not in KEPT_LANGUAGES
 +    if multiplayer_lean:
-+        # In lean multiplayer mode (`--mode multiplayer`, ADR-0019), defer large solo/optional
-+        # vanilla tables (advancements, recipes, loot_table, structures, music/credits, unused paintings)
-+        # to on-demand lazy fetch so Tier 2 mobile/TV stays well under the 14 MB network / 380 MB RAM budget.
-+        if parts[0] in ("data", "structures", "loot_tables", "advancements"):
++        # In lean multiplayer mode (`--mode multiplayer`, ADR-0019), defer ONLY verified
++        # solo-only / non-startup subtrees (`data/minecraft/structure` ~2.74 MB gz / 1511 NBT
++        # files, `data/minecraft/advancement` ~1866 JSON files, credits/end texts).
++        # NEVER exclude startup-critical `data/minecraft/*` (`tags`, `worldgen`, `recipe`,
++        # `loot_table`, `damage_type`, `enchantment`, `dimension_type`, ...) or
++        # `assets/minecraft/textures/{trims,painting}` — excluding them forces thousands of
++        # blocking synchronous XHR fetches during `load_core` / `load_world_rest`.
++        if parts[:3] in (
++            ["data", "minecraft", "structure"],
++            ["data", "minecraft", "advancement"],
++        ):
 +            return True
 +        if parts[:3] == ["assets", "minecraft", "texts"] and parts[-1] not in ("splashes.txt",):
-+            return True
-+        if parts[:4] == ["assets", "minecraft", "textures", "painting"]:
-+            return True
-+        if parts[:4] == ["assets", "minecraft", "textures", "trims"]:
 +            return True
      return False
  
@@ -518,6 +527,12 @@ index 8fe0efa..f7c1988 100755
 -    with tarfile.open(out / "boot.tar.gz", "w:gz", format=tarfile.GNU_FORMAT, compresslevel=6) as tar:
 -        for rel, path in boot:
 -            tar.add(path, arcname=rel, recursive=False)
+-    packs = {}
+-    for folder in PACKED_DIRS:
+-        files = [(rel, path) for rel, path in rest if rel.split("/")[0] == folder]
+-        if not files:
+-            continue
+-        name = f"{folder}.tar.gz"
 +
 +    # Remove legacy monolithic boot.tar.gz if present to keep dist lean.
 +    legacy_boot = out / "boot.tar.gz"
@@ -530,21 +545,52 @@ index 8fe0efa..f7c1988 100755
 +    mp_excluded = [(rel, path) for rel, path in world_boot if lazy(rel, multiplayer_lean=True)]
 +    mp_size = write_tar_gz(out / "mp-boot.tar.gz", mp_boot, compresslevel=6)
 +
-     packs = {}
-     for folder in PACKED_DIRS:
-         files = [(rel, path) for rel, path in rest if rel.split("/")[0] == folder]
-@@ -73,16 +151,24 @@ def main() -> None:
++    def write_deterministic_pack(name: str, files: list[tuple[str, Path]]) -> str:
+         # mtime 0 and sorted names: the same files make the same archive, and the same hash.
+         with open(out / name, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=9, mtime=0) as gz:
+             with tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as tar:
+-                for rel, path in files:
++                for rel, path in sorted(files):
+                     info = tar.gettarinfo(path, arcname=rel)
+                     info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+                     with open(path, "rb") as f:
+@@ -72,17 +154,47 @@ def main() -> None:
+         digest = hashlib.sha256((out / name).read_bytes()).hexdigest()[:16]
          # Relative to res/, where the manifest's files are fetched from; the
          # hash lets the service worker keep it until it changes.
-         packs[folder] = f"../{name}?v={digest}"
-+    # Include files omitted from `mp-boot.tar.gz` in `manifest.txt` so Tier 2 / mobile multiplayer
-+    # clients seamlessly lazy-fetch them on demand (`horizon_install_manifest` skips paths already
-+    # installed by `world-boot.tar.gz`).
+-        packs[folder] = f"../{name}?v={digest}"
++        return f"../{name}?v={digest}"
++
++    packs = {}
++    for folder in PACKED_DIRS:
++        files = [(rel, path) for rel, path in rest if rel.split("/")[0] == folder]
++        if files:
++            packs[folder] = write_deterministic_pack(f"{folder}.tar.gz", files)
++
 +    manifest_entries = sorted(set(rest) | set(mp_excluded))
++    prefix_packs: list[tuple[str, str]] = []
++    for prefix, pack_name in MP_PACKED_PREFIXES:
++        files = [(rel, path) for rel, path in manifest_entries if rel.startswith(prefix + "/")]
++        if files:
++            prefix_packs.append((prefix + "/", write_deterministic_pack(pack_name, files)))
++
++    def resolve_pack(rel: str) -> str | None:
++        top = packs.get(rel.split("/")[0])
++        if top:
++            return top
++        for prefix_slash, pack_url in prefix_packs:
++            if rel.startswith(prefix_slash):
++                return pack_url
++        return None
++
++    # Include files omitted from `mp-boot.tar.gz` in `manifest.txt` backed by grouped lazy packs
++    # so Tier 2 / mobile multiplayer clients never trigger synchronous XHR storms (`horizon_install_manifest`
++    # skips paths already installed by `world-boot.tar.gz`).
      with open(out / "manifest.txt", "w") as manifest:
 -        for rel, path in rest:
+-            pack = packs.get(rel.split("/")[0])
 +        for rel, path in manifest_entries:
-             pack = packs.get(rel.split("/")[0])
++            pack = resolve_pack(rel)
              manifest.write(f"{rel}\t{path.stat().st_size}" + (f"\t{pack}" if pack else "") + "\n")
      res = out / "res"
      if res.is_symlink() or res.exists():

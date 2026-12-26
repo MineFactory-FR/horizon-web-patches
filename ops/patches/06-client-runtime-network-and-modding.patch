@@ -2334,10 +2334,10 @@ index 7669e25..7b4052a 100644
      let (pixels, width, height) = atlas.map_or((EMPTY_HUD.as_slice().into(), 1, 1), |a| {
          (a.pixels(), a.width, a.height)
 diff --git a/crates/horizon-client/src/game/runtime/resource_load.rs b/crates/horizon-client/src/game/runtime/resource_load.rs
-index b5d65f4..f92bd64 100644
+index b5d65f4..147e840 100644
 --- a/crates/horizon-client/src/game/runtime/resource_load.rs
 +++ b/crates/horizon-client/src/game/runtime/resource_load.rs
-@@ -214,13 +214,109 @@ pub(super) fn load_core(
+@@ -214,13 +214,108 @@ pub(super) fn load_core(
          Ok(assets) => assets,
          Err(e) => return Ok(Err(e.to_string())),
      };
@@ -2348,13 +2348,14 @@ index b5d65f4..f92bd64 100644
 +            log::warn!("Horizon: block states not kept for joining: {error}");
 +        }
 +        let _ = horizon_os::fs::evict_path_to_remote(root.join("facts.json"));
-+        let _ = horizon_os::fs::evict_path_to_remote(root.join("entity-models.json"));
 +    }
      progress.set(1);
++    // Keep `items.json`, `block-behaviours.json`, `model-states.json`, and `entity-models.json`
++    // in `/.horizon-cache/mod-content/<hash>` until `load_world_rest` / `GameCpuResources::load`
++    // finish (evicted at the end of `load_resources`): `item_defaults::shared(root)` below reads
++    // `items.json`, and `Items::load` inside `load_world_rest` reads `block-behaviours.json`.
      let item_data =
          Arc::new(mods::load_item_data(root, role, load_role.owning).map_err(|e| e.to_string())?);
-+    #[cfg(target_arch = "wasm32")]
-+    let _ = horizon_os::fs::evict_path_to_remote(root.join("items.json"));
      let registry = assets.registry;
      let entity_models_for_render = entity_models.clone();
 -    let (render, gameplay, visibility, biomes, environment, collision) = horizon_os::thread::scope(
@@ -2417,8 +2418,6 @@ index b5d65f4..f92bd64 100644
 +                    }
 +                })
 +                .map_err(|e| e.to_string())?;
-+                #[cfg(target_arch = "wasm32")]
-+                let _ = horizon_os::fs::evict_path_to_remote(root.join("model-states.json"));
 +                let library = render.model_library.clone();
 +                let item_defaults = startup::time("core.item_defaults", || {
 +                    horizon_world::item_defaults::shared(root)
@@ -2449,16 +2448,7 @@ index b5d65f4..f92bd64 100644
              let assets = &assets;
              let item_data = &item_data;
              let render = Step::spawn(scope, parallel, "render", move || {
-@@ -237,6 +333,8 @@ pub(super) fn load_core(
-                     }
-                 })
-                 .map_err(|e| e.to_string())?;
-+                #[cfg(target_arch = "wasm32")]
-+                let _ = horizon_os::fs::evict_path_to_remote(root.join("model-states.json"));
-                 let library = render.model_library.clone();
-                 let item_defaults = startup::time("core.item_defaults", || {
-                     horizon_world::item_defaults::shared(root)
-@@ -315,8 +413,8 @@ pub(super) fn load_core(
+@@ -315,8 +410,8 @@ pub(super) fn load_core(
                  environment.join(),
                  collision.join(),
              )
@@ -2469,12 +2459,15 @@ index b5d65f4..f92bd64 100644
      // The packs' failure first: it rolls back whatever else failed.
      let (render, item_renderer, item_defaults) = match render {
          Ok(render) => render,
-@@ -363,12 +461,21 @@ pub(super) fn gameplay_tables(
-             let behaviour_json: serde_json::Value =
-                 horizon_world::json_file::read(&root.join("block-behaviours.json"))
-                     .map_err(|e| e.to_string())?;
-+            #[cfg(target_arch = "wasm32")]
-+            let _ = horizon_os::fs::evict_path_to_remote(root.join("block-behaviours.json"));
+@@ -355,6 +450,7 @@ pub(super) fn gameplay_tables(
+             // Stamps of the sources before they are read, so the background
+             // snapshot store can skip its write if they change under the
+             // load (metadata only; the hash stays on the store's thread).
++            #[cfg(not(target_arch = "wasm32"))]
+             let stamps_before = horizon_world::level::data::snapshots::source_stamps(root).ok();
+             // Read whole, then parsed from the buffer: `serde_json::from_reader`
+             // pulls through a `BufReader` and is measurably slower on a file this
+@@ -366,6 +462,11 @@ pub(super) fn gameplay_tables(
              let (facts, gameplay_projection) =
                  BlockFacts::load_with_projection(root, assets.registry, &behaviour_json, parallel)
                      .map_err(|e| e.to_string())?;
@@ -2486,12 +2479,7 @@ index b5d65f4..f92bd64 100644
              if let Some(stamps_before) = &stamps_before {
                  facts.store_snapshot(root, assets.registry, stamps_before);
              }
-+            #[cfg(target_arch = "wasm32")]
-+            let _ = &stamps_before;
-             (facts, Some((behaviour_json, gameplay_projection)))
-         }
-     };
-@@ -386,6 +493,8 @@ pub(super) fn gameplay_tables(
+@@ -386,6 +487,8 @@ pub(super) fn gameplay_tables(
              let conditions = horizon_world::conditions::LoadConditions::new(inventory.server_ids());
              let mut motion =
                  MotionResources::load_with_conditions(root, assets, &facts, &conditions)?;
@@ -2500,7 +2488,15 @@ index b5d65f4..f92bd64 100644
              // arismoko/horizon#812: the attribute types mods declare come first, appended
              // after every vanilla attribute in the sorted catalog order, so
              // the rows below may name a mod's own new attribute and the
-@@ -643,26 +752,58 @@ pub(super) fn load_resources(
+@@ -628,6 +731,7 @@ pub(super) fn load_resources(
+     // bundle's core tables from the same root (`load_core`). A pack failure
+     // in either starts both again with the game's own resources
+     // (Minecraft.rollbackResourcePacks).
++    #[cfg(not(target_arch = "wasm32"))]
+     let parallel = threads > 1;
+     let mut offer = |ui: UiResources, root: &std::path::Path| {
+         if menu {
+@@ -643,26 +747,58 @@ pub(super) fn load_resources(
      };
      let mut can_rollback = true;
      let (core, loaded_gui, resolved) = loop {
@@ -2571,7 +2567,7 @@ index b5d65f4..f92bd64 100644
          let failure = match (ui, core) {
              (Ok(gui), Ok(Ok(core))) => break (core, gui, resolved),
              (Err(e), _) if can_rollback => e.to_string(),
-@@ -691,6 +832,12 @@ pub(super) fn load_resources(
+@@ -691,6 +827,12 @@ pub(super) fn load_resources(
      // Every loaded game publishes scalar registry keys, including callers that
      // load a prepared root directly instead of building a mod content overlay.
      crate::game::mods::register_iterated_registries(resolved.prepared())?;
@@ -2584,7 +2580,7 @@ index b5d65f4..f92bd64 100644
      log::info!("load core tables: {:.2}s", started.elapsed().as_secs_f32());
      let CoreTables {
          item_data,
-@@ -861,6 +1008,15 @@ pub(super) fn load_resources(
+@@ -861,6 +1003,15 @@ pub(super) fn load_resources(
              started,
              !headless,
          )?;
@@ -2600,7 +2596,7 @@ index b5d65f4..f92bd64 100644
          resources
              .rest
              .set(rest)
-@@ -872,17 +1028,32 @@ pub(super) fn load_resources(
+@@ -872,17 +1023,32 @@ pub(super) fn load_resources(
      // waits for the tail, so no tail worker outlives its pack-loader generation.
      let prepared_at = Instant::now();
      let (game_cpu, renderer_cpu) = if menu {
@@ -2641,7 +2637,7 @@ index b5d65f4..f92bd64 100644
          let game_cpu = match game_cpu {
              Ok(game_cpu) => game_cpu,
              Err(error) => {
-@@ -896,7 +1067,7 @@ pub(super) fn load_resources(
+@@ -896,7 +1062,7 @@ pub(super) fn load_resources(
              "Horizon: handoff CPU resources prepared on worker in {} ms",
              prepared_at.elapsed().as_millis()
          );
