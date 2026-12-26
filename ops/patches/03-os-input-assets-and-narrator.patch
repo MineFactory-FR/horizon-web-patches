@@ -26,6 +26,101 @@ index e869470..882a761 100644
      let uv = match direction {
          Direction::South => [u0, v0, u1, v1],
          _ => [u1, v0, u0, v1],
+diff --git a/crates/horizon-assets/src/item_model.rs b/crates/horizon-assets/src/item_model.rs
+index 5ac155c..e2d91bd 100644
+--- a/crates/horizon-assets/src/item_model.rs
++++ b/crates/horizon-assets/src/item_model.rs
+@@ -2063,7 +2063,7 @@ impl Resolve<'_> {
+             TimeSource::Daytime => level.sun_angle / 360.0,
+             TimeSource::MoonPhase => level.moon_phase as f32 / 8.0,
+         };
+-        let mut wobblers = state.0.lock().unwrap_or_else(|e| e.into_inner());
++        let mut wobblers = horizon_os::sync::lock(&state.0).unwrap_or_else(|e| e.into_inner());
+         let w = &mut wobblers[0];
+         if w.should_update(wobble, level.game_time) {
+             w.update(wobble, 0.9, level.game_time, target);
+@@ -2113,7 +2113,7 @@ impl Resolve<'_> {
+                 dist.is_nan() || dist >= f64::from(1.0E-5_f32)
+             }
+         });
+-        let mut wobblers = state.0.lock().unwrap_or_else(|e| e.into_inner());
++        let mut wobblers = horizon_os::sync::lock(&state.0).unwrap_or_else(|e| e.into_inner());
+         let game_time = level.game_time;
+         let Some(target) = valid else {
+             // `getRandomlySpinningRotation`
+diff --git a/crates/horizon-assets/src/item_model/mod_properties.rs b/crates/horizon-assets/src/item_model/mod_properties.rs
+index 74a890c..809747a 100644
+--- a/crates/horizon-assets/src/item_model/mod_properties.rs
++++ b/crates/horizon-assets/src/item_model/mod_properties.rs
+@@ -58,7 +58,7 @@ pub fn register_skull_kinds(ids: Vec<String>) -> Vec<String> {
+ /// ids kept, in registration order.
+ pub fn keep_mod_ids(table: &RwLock<BTreeSet<String>>, kind: &str, ids: Vec<String>) -> Vec<String> {
+     let mut kept = Vec::new();
+-    let mut set = table.write().unwrap_or_else(|e| e.into_inner());
++    let mut set = horizon_os::sync::write(table).unwrap_or_else(|e| e.into_inner());
+     for id in ids {
+         if !is_mod_id(&id) {
+             log::warn!("{kind} {id:?} is not <namespace>:<path> in a mod's namespace");
+@@ -79,13 +79,12 @@ pub fn is_mod_id(id: &str) -> bool {
+ 
+ /// Whether a native mod registered `id` as a numeric `range_dispatch` property.
+ pub fn is_range_property(id: &str) -> bool {
+-    RANGE.read().unwrap_or_else(|e| e.into_inner()).contains(id)
++    horizon_os::sync::read(&RANGE).unwrap_or_else(|e| e.into_inner()).contains(id)
+ }
+ 
+ /// Whether a native mod registered `id` as a categorical `select` property.
+ pub fn is_select_property(id: &str) -> bool {
+-    SELECT
+-        .read()
++    horizon_os::sync::read(&SELECT)
+         .unwrap_or_else(|e| e.into_inner())
+         .contains(id)
+ }
+@@ -98,7 +97,7 @@ pub fn register_item_models(ids: Vec<String>) -> Vec<String> {
+ 
+ /// Whether a native mod registered `id` as an item model node type.
+ pub fn is_item_model_type(id: &str) -> bool {
+-    NODE.read().unwrap_or_else(|e| e.into_inner()).contains(id)
++    horizon_os::sync::read(&NODE).unwrap_or_else(|e| e.into_inner()).contains(id)
+ }
+ 
+ /// Keeps the special model types native mods registered (`RegisterSpecialModelRendererEvent`),
+@@ -106,7 +105,7 @@ pub fn is_item_model_type(id: &str) -> bool {
+ /// later registration replaces an earlier one. An id that is not `<namespace>:<path>`, written in
+ /// full, is logged and left out. Returns the ids kept: the slot of each is its index.
+ pub fn register_special_model_types(ids: Vec<String>) -> Vec<String> {
+-    let mut slots = SPECIAL.write().unwrap_or_else(|e| e.into_inner());
++    let mut slots = horizon_os::sync::write(&SPECIAL).unwrap_or_else(|e| e.into_inner());
+     slots.clear();
+     let mut kept = Vec::new();
+     for id in ids {
+@@ -122,8 +121,7 @@ pub fn register_special_model_types(ids: Vec<String>) -> Vec<String> {
+ 
+ /// The slot of the special model type `id`, when a native mod registered it.
+ pub fn special_model_slot(id: &str) -> Option<SpecialModelSlot> {
+-    SPECIAL
+-        .read()
++    horizon_os::sync::read(&SPECIAL)
+         .unwrap_or_else(|e| e.into_inner())
+         .get(id)
+         .copied()
+@@ -131,13 +129,12 @@ pub fn special_model_slot(id: &str) -> Option<SpecialModelSlot> {
+ 
+ /// Whether a native mod registered `id` as an item tint source.
+ pub fn is_tint_source(id: &str) -> bool {
+-    TINT.read().unwrap_or_else(|e| e.into_inner()).contains(id)
++    horizon_os::sync::read(&TINT).unwrap_or_else(|e| e.into_inner()).contains(id)
+ }
+ 
+ /// Whether a native mod registered `kind` as a skull type a `minecraft:head` model may name.
+ pub fn is_skull_kind(kind: &str) -> bool {
+-    SKULL
+-        .read()
++    horizon_os::sync::read(&SKULL)
+         .unwrap_or_else(|e| e.into_inner())
+         .contains(kind)
+ }
 diff --git a/crates/horizon-assets/src/lib.rs b/crates/horizon-assets/src/lib.rs
 index 23ab378..94e41c3 100644
 --- a/crates/horizon-assets/src/lib.rs
@@ -39,6 +134,49 @@ index 23ab378..94e41c3 100644
  pub mod zip;
  
  pub use json::DecodeError;
+diff --git a/crates/horizon-assets/src/resolve.rs b/crates/horizon-assets/src/resolve.rs
+index b6ff183..e22eda9 100644
+--- a/crates/horizon-assets/src/resolve.rs
++++ b/crates/horizon-assets/src/resolve.rs
+@@ -423,9 +423,7 @@ impl ModelLibrary {
+                 self.loader_quads(&names[0], kind, config),
+             )),
+             Some(Loader::Unknown(kind)) => {
+-                let mut logged = self
+-                    .unknown_loaders
+-                    .lock()
++                let mut logged = horizon_os::sync::lock(&self.unknown_loaders)
+                     .unwrap_or_else(|e| e.into_inner());
+                 if logged.insert(names[0].clone()) {
+                     log::error!(
+@@ -511,7 +509,7 @@ impl ModelLibrary {
+         config: &Arc<serde_json::Value>,
+     ) -> Arc<[LoaderQuad]> {
+         let key = (model.to_owned(), Arc::as_ptr(config) as usize);
+-        let cache = self.loader_quads.lock().unwrap_or_else(|e| e.into_inner());
++        let cache = horizon_os::sync::lock(&self.loader_quads).unwrap_or_else(|e| e.into_inner());
+         if let Some(found) = cache.get(&key) {
+             return Arc::clone(found);
+         }
+@@ -520,8 +518,7 @@ impl ModelLibrary {
+             Some(loaders) => loaders.quads(kind, model, config).into(),
+             None => Arc::new([]),
+         };
+-        self.loader_quads
+-            .lock()
++        horizon_os::sync::lock(&self.loader_quads)
+             .unwrap_or_else(|e| e.into_inner())
+             .insert(key, Arc::clone(&quads));
+         quads
+@@ -529,7 +526,7 @@ impl ModelLibrary {
+     /// Parse an obj and its materials once; a failure warns once and yields no geometry.
+     fn load_obj(&self, label: &str, model: &str, mtl: Option<&str>) -> Option<Arc<ObjModel>> {
+         let key = (model.to_owned(), mtl.map(str::to_owned));
+-        let mut cache = self.objs.lock().unwrap_or_else(|e| e.into_inner());
++        let mut cache = horizon_os::sync::lock(&self.objs).unwrap_or_else(|e| e.into_inner());
+         if let Some(found) = cache.get(&key) {
+             return found.clone();
+         }
 diff --git a/crates/horizon-assets/src/resource_source.rs b/crates/horizon-assets/src/resource_source.rs
 index d888f6b..d7a55c6 100644
 --- a/crates/horizon-assets/src/resource_source.rs
@@ -1333,7 +1471,7 @@ index 609aa1f..9f66166 100644
              let next = match pos {
                  SeekFrom::Start(p) => p as i64,
 diff --git a/crates/horizon-os/src/lib.rs b/crates/horizon-os/src/lib.rs
-index 6f37f31..ee65241 100644
+index 6f37f31..c9af175 100644
 --- a/crates/horizon-os/src/lib.rs
 +++ b/crates/horizon-os/src/lib.rs
 @@ -3,30 +3,761 @@
@@ -2103,7 +2241,55 @@ index 6f37f31..ee65241 100644
      {
          use std::task::{Context, Poll, Waker};
          let mut future = std::pin::pin!(future);
-@@ -319,3 +1050,123 @@ pub mod process {
+@@ -186,8 +917,19 @@ pub mod sync {
+         lock.read()
+     }
+ 
+-    /// `rx.recv()`.
++    /// `rx.recv()`. On the browser page's thread, which may not wait, spins on `try_recv()`.
+     pub fn recv<T>(rx: &Receiver<T>) -> Result<T, RecvError> {
++        #[cfg(horizon_browser)]
++        if !can_wait() {
++            use std::sync::mpsc::TryRecvError;
++            loop {
++                match rx.try_recv() {
++                    Ok(v) => return Ok(v),
++                    Err(TryRecvError::Disconnected) => return Err(RecvError),
++                    Err(TryRecvError::Empty) => std::hint::spin_loop(),
++                }
++            }
++        }
+         rx.recv()
+     }
+ 
+@@ -245,7 +987,8 @@ pub mod sync {
+     }
+ 
+     /// `condvar.wait_while(guard, condition)` on `mutex`'s guard, without the
+-    /// poisoning.
++    /// poisoning. On the browser page's thread, which may not wait, releases and
++    /// re-acquires `mutex` in a spin loop until `condition` clears.
+     pub fn wait_while<'a, T, F>(
+         mutex: &'a Mutex<T>,
+         condvar: &Condvar,
+@@ -255,6 +998,16 @@ pub mod sync {
+     where
+         F: FnMut(&mut T) -> bool,
+     {
++        #[cfg(horizon_browser)]
++        if !can_wait() {
++            let (mut guard, mut condition) = (guard, condition);
++            while condition(&mut *guard) {
++                drop(guard);
++                std::hint::spin_loop();
++                guard = lock(mutex).unwrap_or_else(|e| e.into_inner());
++            }
++            return guard;
++        }
+         {
+             let _ = mutex;
+             condvar
+@@ -319,3 +1072,123 @@ pub mod process {
          1
      }
  }

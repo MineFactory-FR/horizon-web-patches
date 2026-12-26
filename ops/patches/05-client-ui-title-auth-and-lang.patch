@@ -2906,6 +2906,19 @@ index f60ae56..705dadd 100644
          // handleTagIcon: the chat-modified icons over the cursor or its message.
          let (tag_tooltip, tag_icons) =
              self.ui
+diff --git a/crates/horizon-client/src/game/interface/debug_keys.rs b/crates/horizon-client/src/game/interface/debug_keys.rs
+index 117aaae..cf987d3 100644
+--- a/crates/horizon-client/src/game/interface/debug_keys.rs
++++ b/crates/horizon-client/src/game/interface/debug_keys.rs
+@@ -239,7 +239,7 @@ impl Game<'_> {
+             }
+             return;
+         };
+-        let received = r.session.counters.lock().unwrap().as_ref().map(|c| {
++        let received = horizon_os::sync::lock(&r.session.counters).unwrap().as_ref().map(|c| {
+             let order = std::sync::atomic::Ordering::Relaxed;
+             [
+                 c.bytes_in.load(order),
 diff --git a/crates/horizon-client/src/game/interface/debug_options.rs b/crates/horizon-client/src/game/interface/debug_options.rs
 index 14941bb..0bcc5ca 100644
 --- a/crates/horizon-client/src/game/interface/debug_options.rs
@@ -5660,6 +5673,19 @@ index 14a94c5..c9ceba7 100644
              });
          }
          self.cursor_icon = effective;
+diff --git a/crates/horizon-client/src/game/interface/profile_capture.rs b/crates/horizon-client/src/game/interface/profile_capture.rs
+index 60c9547..e3b3056 100644
+--- a/crates/horizon-client/src/game/interface/profile_capture.rs
++++ b/crates/horizon-client/src/game/interface/profile_capture.rs
+@@ -995,7 +995,7 @@ impl Game<'_> {
+         let connection = self
+             .remote
+             .as_ref()
+-            .and_then(|r| r.session.counters.lock().unwrap().clone());
++            .and_then(|r| horizon_os::sync::lock(&r.session.counters).unwrap().clone());
+         self.profile.perf.set_connection(connection);
+         let (wanted, renderer) = (self.profile.gpu, self.renderer.as_ref());
+         let entities = self.perf_entity_count() as u32;
 diff --git a/crates/horizon-client/src/game/interface/render_settings.rs b/crates/horizon-client/src/game/interface/render_settings.rs
 index 900b993..5dee067 100644
 --- a/crates/horizon-client/src/game/interface/render_settings.rs

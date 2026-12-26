@@ -128,6 +128,52 @@ index a38a7c4..151bc77 100644
      #[test]
      fn identity_tracks_order_and_properties_not_gameplay_data() {
          let facts = |a: &str, b: &str| {
+diff --git a/crates/horizon-client/src/datapack_net.rs b/crates/horizon-client/src/datapack_net.rs
+index 12d5b87..6ed6ff8 100644
+--- a/crates/horizon-client/src/datapack_net.rs
++++ b/crates/horizon-client/src/datapack_net.rs
+@@ -60,11 +60,11 @@ pub fn next_session() -> u64 {
+ }
+ 
+ fn held(slot: &Held) -> Option<Arc<mod_api::DatapackRegistrySet>> {
+-    slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
++    horizon_os::sync::lock(slot).unwrap_or_else(|e| e.into_inner()).clone()
+ }
+ 
+ fn put(slot: &Held, set: Option<Arc<mod_api::DatapackRegistrySet>>) {
+-    *slot.lock().unwrap_or_else(|e| e.into_inner()) = set;
++    *horizon_os::sync::lock(slot).unwrap_or_else(|e| e.into_inner()) = set;
+ }
+ 
+ /// Keeps the set a server just published, for the clients that join it.
+diff --git a/crates/horizon-client/src/datapack_transport.rs b/crates/horizon-client/src/datapack_transport.rs
+index 7a2cb30..d38f029 100644
+--- a/crates/horizon-client/src/datapack_transport.rs
++++ b/crates/horizon-client/src/datapack_transport.rs
+@@ -63,11 +63,10 @@ impl Assembly {
+ }
+ 
+ pub fn clear_transfer() {
+-    ASSEMBLY.lock().unwrap_or_else(|e| e.into_inner()).pending = None;
++    horizon_os::sync::lock(&ASSEMBLY).unwrap_or_else(|e| e.into_inner()).pending = None;
+ }
+ pub fn finish_transfer() -> Result<(), String> {
+-    if ASSEMBLY
+-        .lock()
++    if horizon_os::sync::lock(&ASSEMBLY)
+         .unwrap_or_else(|e| e.into_inner())
+         .pending
+         .is_some()
+@@ -78,8 +77,7 @@ pub fn finish_transfer() -> Result<(), String> {
+     }
+ }
+ pub fn accept_chunk(packet: &[u8]) -> Result<(), String> {
+-    let complete = ASSEMBLY
+-        .lock()
++    let complete = horizon_os::sync::lock(&ASSEMBLY)
+         .unwrap_or_else(|e| e.into_inner())
+         .push(packet)?;
+     if let Some(bytes) = complete {
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
 index f6568a7..1f45d6d 100644
 --- a/crates/horizon-client/src/game.rs
@@ -2698,6 +2744,19 @@ index 4e749b9..a8ab0d2 100644
                      let ahead = Arc::downgrade(&renderer);
                      let _ = horizon_os::thread::Builder::new()
                          .name("Item models".into())
+diff --git a/crates/horizon-client/src/game/runtime/startup_progress.rs b/crates/horizon-client/src/game/runtime/startup_progress.rs
+index 8a6635f..9e71eb4 100644
+--- a/crates/horizon-client/src/game/runtime/startup_progress.rs
++++ b/crates/horizon-client/src/game/runtime/startup_progress.rs
+@@ -79,7 +79,7 @@ impl ModProgress {
+     }
+ 
+     fn state(&self) -> MutexGuard<'_, State> {
+-        self.state.lock().unwrap_or_else(|p| p.into_inner())
++        horizon_os::sync::lock(&self.state).unwrap_or_else(|p| p.into_inner())
+     }
+ 
+     fn shown(&self, now: Instant) -> (Vec<(String, f32)>, Vec<String>) {
 diff --git a/crates/horizon-client/src/game/runtime/window_handler.rs b/crates/horizon-client/src/game/runtime/window_handler.rs
 index 4232ba9..fc71636 100644
 --- a/crates/horizon-client/src/game/runtime/window_handler.rs
@@ -3053,6 +3112,46 @@ index 31c62cd..464d64f 100644
                  left: Some(source),
                  origin,
                  cause: None,
+diff --git a/crates/horizon-client/src/game/world/world_loading.rs b/crates/horizon-client/src/game/world/world_loading.rs
+index 7a6bde2..25041e0 100644
+--- a/crates/horizon-client/src/game/world/world_loading.rs
++++ b/crates/horizon-client/src/game/world/world_loading.rs
+@@ -522,7 +522,7 @@ pub(super) fn preload_world_data(
+     registry: &'static horizon_world::registry::BlockRegistry,
+     item_data: &Arc<ItemData>,
+ ) {
+-    let mut preload = PRELOAD.lock().unwrap_or_else(|e| e.into_inner());
++    let mut preload = horizon_os::sync::lock(&PRELOAD).unwrap_or_else(|e| e.into_inner());
+     match &mut *preload {
+         Preload::Used => {}
+         Preload::Idle if on_world_screens => {
+@@ -594,7 +594,7 @@ pub(super) fn preload_launch_world(
+     item_data: Arc<ItemData>,
+     additional: &[Arc<horizon_client::datapack::DataPack>],
+ ) {
+-    let mut preload = PRELOAD.lock().unwrap_or_else(|e| e.into_inner());
++    let mut preload = horizon_os::sync::lock(&PRELOAD).unwrap_or_else(|e| e.into_inner());
+     if !matches!(*preload, Preload::Idle) {
+         return;
+     }
+@@ -655,7 +655,7 @@ pub(super) fn preload_launch_world(
+ 
+ /// A world opens: what `preload_world_data` read is the world's from now on.
+ pub(super) fn world_data_used() {
+-    *PRELOAD.lock().unwrap_or_else(|e| e.into_inner()) = Preload::Used;
++    *horizon_os::sync::lock(&PRELOAD).unwrap_or_else(|e| e.into_inner()) = Preload::Used;
+ }
+ 
+ /// A world closed back to the title: the bundle and loot tables were let go
+@@ -664,7 +664,7 @@ pub(super) fn world_data_used() {
+ /// world opened meanwhile reads what it needs (#19332). A preload still
+ /// reading (a world never opened) is left alone.
+ pub(super) fn world_data_released() {
+-    release_preload(&mut PRELOAD.lock().unwrap_or_else(|e| e.into_inner()));
++    release_preload(&mut horizon_os::sync::lock(&PRELOAD).unwrap_or_else(|e| e.into_inner()));
+ }
+ 
+ /// `world_data_released` on a given state, so a test can check it without the shared one.
 diff --git a/crates/horizon-client/src/game/world/world_session.rs b/crates/horizon-client/src/game/world/world_session.rs
 index f69477d..7adddc8 100644
 --- a/crates/horizon-client/src/game/world/world_session.rs
@@ -3096,6 +3195,137 @@ index f69477d..7adddc8 100644
              Action::DataPacks { dir, selected } => {
                  self.keys.clear();
                  self.set_screen(Screen::Options);
+diff --git a/crates/horizon-client/src/join_seq/visibility.rs b/crates/horizon-client/src/join_seq/visibility.rs
+index 165bac4..7662ec5 100644
+--- a/crates/horizon-client/src/join_seq/visibility.rs
++++ b/crates/horizon-client/src/join_seq/visibility.rs
+@@ -48,7 +48,7 @@ impl Visibility {
+     }
+     /// Borrow an owner until this lease drops. Nested borrows are independent.
+     pub fn enter(&self) -> Lease {
+-        let epoch = self.0.lock().unwrap();
++        let epoch = horizon_os::sync::lock(&self.0).unwrap();
+         epoch.0.fetch_add(1, Ordering::Relaxed);
+         Lease {
+             epoch: epoch.clone(),
+@@ -58,7 +58,7 @@ impl Visibility {
+     /// Whether this epoch has no tracked outstanding leases. This describes
+     /// visibility only if callers have not expired a still-borrowed owner.
+     pub fn settled(&self) -> bool {
+-        self.0.lock().unwrap().0.load(Ordering::Relaxed) == 0
++        horizon_os::sync::lock(&self.0).unwrap().0.load(Ordering::Relaxed) == 0
+     }
+     /// Expire abandoned markers at a settled tick/epoch boundary. Returns their
+     /// count for the caller's existing imbalance reporting; this does not restore
+@@ -67,7 +67,7 @@ impl Visibility {
+     /// boundary. Never use expiry as a pre-save imbalance reset: it can report
+     /// settled while an old owner still exists outside resident storage.
+     pub fn expire(&self) -> usize {
+-        let mut epoch = self.0.lock().unwrap();
++        let mut epoch = horizon_os::sync::lock(&self.0).unwrap();
+         let count = epoch.0.load(Ordering::Relaxed);
+         if count != 0 {
+             *epoch = Arc::default();
+diff --git a/crates/horizon-client/src/lod_net/client.rs b/crates/horizon-client/src/lod_net/client.rs
+index 4a5af8b..31a5f02 100644
+--- a/crates/horizon-client/src/lod_net/client.rs
++++ b/crates/horizon-client/src/lod_net/client.rs
+@@ -83,7 +83,7 @@ impl Inbox {
+         let Some(id) = reply_id(&data) else {
+             return;
+         };
+-        let mut state = self.state.lock().unwrap();
++        let mut state = horizon_os::sync::lock(&self.state).unwrap();
+         if let Some((_, Some(tx))) = state.waiting.remove(&id) {
+             let _ = tx.send(data);
+         }
+@@ -93,13 +93,13 @@ impl Inbox {
+     /// The requests to send now, from the game thread: those the sink
+     /// couldn't take (or all of them, with no sink).
+     pub fn requests(&self) -> Vec<Vec<u8>> {
+-        let mut state = self.state.lock().unwrap();
++        let mut state = horizon_os::sync::lock(&self.state).unwrap();
+         state.outbox.drain(..).map(|(_, data)| data).collect()
+     }
+     /// Requests go out through `sink` from now on, from the thread that queues
+     /// each, instead of waiting for the game thread's next tick.
+     pub fn attach(&self, sink: Sink) {
+-        *self.sink.lock().unwrap() = Some(sink);
++        *horizon_os::sync::lock(&self.sink).unwrap() = Some(sink);
+     }
+     /// Sends what is queued through the sink. What it declines stays queued
+     /// for [`Self::requests`].
+@@ -118,11 +118,11 @@ impl Inbox {
+     /// its slot still there), otherwise it is forgotten; one reported gone
+     /// releases its waiter and frees its slot at once.
+     fn flush(&self) {
+-        let Some(sink) = self.sink.lock().unwrap().clone() else {
++        let Some(sink) = horizon_os::sync::lock(&self.sink).unwrap().clone() else {
+             return;
+         };
+         let (batch, epoch) = {
+-            let mut state = self.state.lock().unwrap();
++            let mut state = horizon_os::sync::lock(&self.state).unwrap();
+             let epoch = state.epoch;
+             let batch = std::mem::take(&mut state.outbox);
+             for (id, _) in &batch {
+@@ -145,7 +145,7 @@ impl Inbox {
+         }
+         let mut released = false;
+         {
+-            let mut state = self.state.lock().unwrap();
++            let mut state = horizon_os::sync::lock(&self.state).unwrap();
+             for id in sent {
+                 state.sending.remove(&id);
+             }
+@@ -177,8 +177,8 @@ impl Inbox {
+     /// `flush` then forgets for the stale epoch). The connection's own lock
+     /// (its writer's) is taken inside `send`, under this one.
+     pub fn send_if_current(&self, epoch: u64, send: impl FnOnce() -> SinkOutcome) -> SinkOutcome {
+-        let _accept = self.accept.lock().unwrap();
+-        let current = self.state.lock().unwrap().epoch == epoch;
++        let _accept = horizon_os::sync::lock(&self.accept).unwrap();
++        let current = horizon_os::sync::lock(&self.state).unwrap().epoch == epoch;
+         if !current {
+             return SinkOutcome::Declined;
+         }
+@@ -191,8 +191,8 @@ impl Inbox {
+         // Take the accept lock first, so a sink mid-acceptance finishes (or
+         // is refused) before the epoch bumps: after cancel returns, no
+         // not-yet-accepted request can be sent.
+-        let _accept = self.accept.lock().unwrap();
+-        let mut state = self.state.lock().unwrap();
++        let _accept = horizon_os::sync::lock(&self.accept).unwrap();
++        let mut state = horizon_os::sync::lock(&self.state).unwrap();
+         state.epoch += 1;
+         for (id, _) in std::mem::take(&mut state.outbox) {
+             state.waiting.remove(&id);
+@@ -208,14 +208,14 @@ impl Inbox {
+     /// rate go too. Ids keep increasing, so a late reply matches nothing.
+     pub fn reset(&self) {
+         self.cancel();
+-        let mut state = self.state.lock().unwrap();
++        let mut state = horizon_os::sync::lock(&self.state).unwrap();
+         state.waiting.clear();
+         state.bucket = None;
+         drop(state);
+         self.changed.notify_all();
+     }
+     fn epoch(&self) -> u64 {
+-        self.state.lock().unwrap().epoch
++        horizon_os::sync::lock(&self.state).unwrap().epoch
+     }
+     /// A slot for `request` (its id set), within the offer's limits, once
+     /// there is one, and the request queued; None once the far terrain of
+@@ -226,7 +226,7 @@ impl Inbox {
+         offer: Offer,
+         mut request: Request,
+     ) -> Option<mpsc::Receiver<Vec<u8>>> {
+-        let mut state = self.state.lock().unwrap();
++        let mut state = horizon_os::sync::lock(&self.state).unwrap();
+         loop {
+             if state.epoch != epoch {
+                 return None;
 diff --git a/crates/horizon-client/src/mod_content.rs b/crates/horizon-client/src/mod_content.rs
 index 16ea537..0c10477 100644
 --- a/crates/horizon-client/src/mod_content.rs
@@ -3638,7 +3868,7 @@ index 2a35413..7bf305a 100644
      /// `location_changed` enchantment effects (a server's player too, whose
      /// client does the walking).
 diff --git a/crates/horizon-client/src/multiplayer.rs b/crates/horizon-client/src/multiplayer.rs
-index 28d4f9c..e879402 100644
+index 28d4f9c..17e59af 100644
 --- a/crates/horizon-client/src/multiplayer.rs
 +++ b/crates/horizon-client/src/multiplayer.rs
 @@ -233,6 +233,12 @@ impl DisconnectBack {
@@ -3675,6 +3905,52 @@ index 28d4f9c..e879402 100644
  
  /// A button: x, y, width, label, enabled, id.
  pub type ButtonSpec = (f32, f32, f32, String, bool, u8);
+@@ -421,14 +434,14 @@ fn favicon_bytes(json: &serde_json::Value) -> Option<Vec<u8>> {
+ fn ping_all(servers: &[ServerEntry], pings: &Pings, icons: &Icons, file: &Path) {
+     for s in servers {
+         let address = s.ip.clone();
+-        pings.lock().unwrap().insert(address.clone(), Ping::Pinging);
++        horizon_os::sync::lock(pings).unwrap().insert(address.clone(), Ping::Pinging);
+         let saved = s.icon.clone();
+         if let Some(pixels) = saved
+             .as_deref()
+             .and_then(crate::skins::base64_decode)
+             .and_then(|png| icon_pixels(&png))
+         {
+-            icons.lock().unwrap().insert(address.clone(), pixels);
++            horizon_os::sync::lock(icons).unwrap().insert(address.clone(), pixels);
+         }
+         let (pings, icons, file) = (pings.clone(), icons.clone(), file.to_owned());
+         let _ = horizon_os::thread::Builder::new()
+@@ -463,8 +476,8 @@ fn ping_all(servers: &[ServerEntry], pings: &Pings, icons: &Icons, file: &Path)
+                             let encoded = crate::lan::base64(&png);
+                             let pixels = icon_pixels(&png);
+                             match &pixels {
+-                                Some(p) => icons.lock().unwrap().insert(address.clone(), p.clone()),
+-                                None => icons.lock().unwrap().remove(&address),
++                                Some(p) => horizon_os::sync::lock(&icons).unwrap().insert(address.clone(), p.clone()),
++                                None => horizon_os::sync::lock(&icons).unwrap().remove(&address),
+                             };
+                             // ServerData.validateIcon: up to 1024x1024 is kept,
+                             // though only a 64x64 icon is drawn.
+@@ -517,7 +530,7 @@ fn ping_all(servers: &[ServerEntry], pings: &Pings, icons: &Icons, file: &Path)
+                         Err(_) => Ping::Failed(e.to_string()),
+                     },
+                 };
+-                pings.lock().unwrap().insert(address, result);
++                horizon_os::sync::lock(&pings).unwrap().insert(address, result);
+             });
+     }
+ }
+@@ -908,7 +921,7 @@ impl Screen {
+             bottom,
+             content_height(servers.len(), lan.games().len()),
+         );
+-        let pings = pings.lock().unwrap();
++        let pings = horizon_os::sync::lock(pings).unwrap();
+         let mut lines = match ping_tooltip(servers, &pings, size, scroll.amount, cursor) {
+             Some(text) => vec![text],
+             None => player_list_tooltip(servers, &pings, size, scroll.amount, cursor, |t| {
 @@ -1107,6 +1120,8 @@ impl Screen {
                  ),
              ],
@@ -3922,6 +4198,17 @@ index 28d4f9c..e879402 100644
              // ConfirmScreen: its title and its message, the link.
              Self::ConfirmLink { url, .. } => ScreenInfo::new(
                  "multiplayer/confirm_link",
+@@ -1398,8 +1531,8 @@ impl Screen {
+                 // the rows clipped to the list, separators, scrollbar.
+                 crate::ui::list_background(batch, atlas, top, bottom, false);
+                 let first = batch.vertices.len();
+-                let pings = pings.lock().unwrap();
+-                let icons = icons.lock().unwrap();
++                let pings = horizon_os::sync::lock(pings).unwrap();
++                let icons = horizon_os::sync::lock(icons).unwrap();
+                 // The row under the pointer (`isHovered`).
+                 let hovered = row_at(servers.len(), games.len(), cursor, (w, h), scroll.amount);
+                 // ServerSelectionList: the saved servers, the LAN header, the
 @@ -1810,26 +1943,132 @@ impl Screen {
                  bug_report,
                  ..
@@ -4302,14 +4589,14 @@ index 28d4f9c..e879402 100644
 +
 +pub fn set_web_reconnect_snapshot(snap: WebReconnectSnapshot) {
 +    let lock = WEB_RECONNECT_SNAPSHOT.get_or_init(|| Mutex::new(WebReconnectSnapshot::default()));
-+    if let Ok(mut g) = lock.lock() {
++    if let Ok(mut g) = horizon_os::sync::lock(lock) {
 +        *g = snap;
 +    }
 +}
 +
 +pub fn current_web_reconnect_snapshot() -> WebReconnectSnapshot {
 +    let lock = WEB_RECONNECT_SNAPSHOT.get_or_init(|| Mutex::new(WebReconnectSnapshot::default()));
-+    lock.lock().map(|g| g.clone()).unwrap_or_default()
++    horizon_os::sync::lock(lock).map(|g| g.clone()).unwrap_or_default()
 +}
 +
 +/// Localized, sanitized copy and accent color rendered on the native Horizon web disconnect screen.
@@ -6551,7 +6838,7 @@ index 5602066..8f4b55e 100644
  mod tests {
      #[test]
 diff --git a/crates/horizon-client/src/net/queued_writer.rs b/crates/horizon-client/src/net/queued_writer.rs
-index c6ac27d..1a01b5a 100644
+index c6ac27d..dea0f20 100644
 --- a/crates/horizon-client/src/net/queued_writer.rs
 +++ b/crates/horizon-client/src/net/queued_writer.rs
 @@ -34,6 +34,8 @@ pub(crate) struct Inner {
@@ -6563,6 +6850,24 @@ index c6ac27d..1a01b5a 100644
      framing: Framing,
      closer: Arc<Closer>,
      alive: Arc<AtomicBool>,
+@@ -112,7 +114,7 @@ impl QueuedWriter {
+     /// Queue the ACK and change incarnation under the generic-publication gate.
+     /// Raw publication uses its separate epoch gate; this never acquires it.
+     pub(crate) fn transition_protocol(&self, protocol: Phase, ack: &[u8]) -> Result<()> {
+-        let mut phase = self.phase.lock().unwrap();
++        let mut phase = horizon_os::sync::lock(&self.phase).unwrap();
+         let generation = phase
+             .0
+             .checked_add(1)
+@@ -125,7 +127,7 @@ impl QueuedWriter {
+         &self,
+         body: Vec<u8>,
+     ) -> std::result::Result<PreparedPacket, SendPacketError> {
+-        let (generation, protocol) = *self.phase.lock().unwrap();
++        let (generation, protocol) = *horizon_os::sync::lock(&self.phase).unwrap();
+         if protocol != Phase::Play {
+             return Err(SendPacketError::NotInPlay);
+         }
 @@ -155,6 +157,7 @@ impl QueuedWriter {
              payload,
          })
@@ -6602,13 +6907,13 @@ index c6ac27d..1a01b5a 100644
              retired: AtomicBool::new(false),
              terminal: AtomicBool::new(false),
              framing,
-@@ -223,12 +233,47 @@ impl QueuedWriter {
+@@ -223,15 +233,46 @@ impl QueuedWriter {
              phase: Mutex::new((0, Phase::Configuration)),
          })))
      }
 +    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 +    pub(crate) fn flush_direct(&self) {
-+        let mut slot = self.direct.lock().unwrap();
++        let mut slot = horizon_os::sync::lock(&self.direct).unwrap();
 +        let Some((receiver, writer)) = slot.as_mut() else {
 +            return;
 +        };
@@ -6627,16 +6932,18 @@ index c6ac27d..1a01b5a 100644
 +    }
      /// Stop acceptance, cancel unpublished reservations and drain published writes.
      pub(crate) fn drain_and_take(&self) -> Result<ConnWriter> {
-         let mut sender = self.sender.lock().unwrap();
+-        let mut sender = self.sender.lock().unwrap();
++        let mut sender = horizon_os::sync::lock(&self.sender).unwrap();
          self.retired.store(true, Ordering::Release);
          sender.take();
          drop(sender);
+-        let worker = self
+-            .worker
+-            .lock()
 +        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 +        {
 +            self.flush_direct();
-+            let (_, writer) = self
-+                .direct
-+                .lock()
++            let (_, writer) = horizon_os::sync::lock(&self.direct)
 +                .unwrap()
 +                .take()
 +                .ok_or_else(|| Error::new("writer already taken"))?;
@@ -6647,10 +6954,11 @@ index c6ac27d..1a01b5a 100644
 +        }
 +        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 +        {
-         let worker = self
-             .worker
-             .lock()
-@@ -240,6 +285,7 @@ impl QueuedWriter {
++        let worker = horizon_os::sync::lock(&self.worker)
+             .unwrap()
+             .take()
+             .ok_or_else(|| Error::new("writer already taken"))?;
+@@ -240,6 +281,7 @@ impl QueuedWriter {
              return Err(Error::new("writer disconnected"));
          }
          Ok(writer)
@@ -6658,7 +6966,22 @@ index c6ac27d..1a01b5a 100644
      }
      pub(crate) fn is_terminal(&self) -> bool {
          self.terminal.load(Ordering::Acquire)
-@@ -280,7 +326,11 @@ impl QueuedWriter {
+@@ -267,7 +309,7 @@ impl QueuedWriter {
+         if !self.retired.load(Ordering::Acquire) {
+             self.closer.close();
+         }
+-        self.sender.lock().unwrap().take();
++        horizon_os::sync::lock(&self.sender).unwrap().take();
+     }
+     pub(crate) fn send(&self, body: &[u8]) -> Result<()> {
+         if !self.alive.load(Ordering::Acquire) {
+@@ -275,12 +317,16 @@ impl QueuedWriter {
+         }
+         let owned = body.to_vec();
+         let capacity = owned.capacity();
+-        let sender = self.sender.lock().unwrap();
++        let sender = horizon_os::sync::lock(&self.sender).unwrap();
+         let Some(sender) = sender.as_ref() else {
              return Err(Error::new("writer retired"));
          };
          match sender.try_send(WriteJob::Packet(owned), capacity) {
@@ -6671,7 +6994,16 @@ index c6ac27d..1a01b5a 100644
              Err(TrySendError::Full(_)) => {
                  self.alive.store(false, Ordering::Release);
                  self.closer.close();
-@@ -298,6 +348,9 @@ impl QueuedWriter {
+@@ -290,7 +336,7 @@ impl QueuedWriter {
+         }
+     }
+     pub(crate) fn disconnect(&self, body: Vec<u8>) {
+-        let mut sender = self.sender.lock().unwrap();
++        let mut sender = horizon_os::sync::lock(&self.sender).unwrap();
+         self.terminal.store(true, Ordering::Release);
+         let Some(queue) = sender.take() else {
+             return;
+@@ -298,6 +344,9 @@ impl QueuedWriter {
          let bytes = body.capacity();
          if queue.try_send(WriteJob::Disconnect(body), bytes).is_err() {
              self.closer.close();
@@ -6681,6 +7013,15 @@ index c6ac27d..1a01b5a 100644
          }
      }
      pub(crate) fn prepare_payload(
+@@ -348,7 +397,7 @@ impl QueuedWriter {
+                 bytes.capacity()
+             }
+         };
+-        let sender = self.sender.lock().unwrap();
++        let sender = horizon_os::sync::lock(&self.sender).unwrap();
+         let permit = sender
+             .as_ref()
+             .ok_or(PrepareFailure::Closed)?
 diff --git a/crates/horizon-client/src/perf_overlay.rs b/crates/horizon-client/src/perf_overlay.rs
 index d48532a..b037914 100644
 --- a/crates/horizon-client/src/perf_overlay.rs
@@ -6855,7 +7196,7 @@ index 3c62092..fa969fe 100644
  }
  /// Dropping queued work on cancellation releases the same barrier as executing it.
 diff --git a/crates/horizon-client/src/raw_payloads/connection/payload_queue.rs b/crates/horizon-client/src/raw_payloads/connection/payload_queue.rs
-index 8fce0bf..91a3c2f 100644
+index 8fce0bf..89b2b91 100644
 --- a/crates/horizon-client/src/raw_payloads/connection/payload_queue.rs
 +++ b/crates/horizon-client/src/raw_payloads/connection/payload_queue.rs
 @@ -5,8 +5,9 @@ use std::sync::atomic::Ordering;
@@ -6869,7 +7210,51 @@ index 8fce0bf..91a3c2f 100644
  
  #[derive(Default)]
  pub(super) struct PayloadQueue {
-@@ -95,18 +96,28 @@ impl Connection {
+@@ -23,14 +24,14 @@ pub(in crate::raw_payloads) struct PayloadTurn {
+ impl PayloadTurn {
+     pub(in crate::raw_payloads) fn busy(&self, holder: &mod_api::PayloadBusy) {
+         if let Some(connection) = self.connection.upgrade() {
+-            connection.payloads.lock().unwrap().busy = Some(holder.clone());
++            horizon_os::sync::lock(&connection.payloads).unwrap().busy = Some(holder.clone());
+         }
+     }
+ }
+ impl Drop for PayloadTurn {
+     fn drop(&mut self) {
+         if let Some(connection) = self.connection.upgrade() {
+-            let mut queue = connection.payloads.lock().unwrap();
++            let mut queue = horizon_os::sync::lock(&connection.payloads).unwrap();
+             queue.active = false;
+             if !self.deferred {
+                 queue.busy = None;
+@@ -51,7 +52,7 @@ impl Connection {
+         self: &Arc<Self>,
+         mut incoming: Incoming,
+     ) -> Option<Incoming> {
+-        let mut queue = self.payloads.lock().unwrap();
++        let mut queue = horizon_os::sync::lock(&self.payloads).unwrap();
+         if queue.active || !queue.pending.is_empty() {
+             queue.pending.push_back(incoming);
+             self.payload_pending.store(true, Ordering::Release);
+@@ -67,7 +68,7 @@ impl Connection {
+     }
+ 
+     pub(in crate::raw_payloads) fn next_payload(self: &Arc<Self>) -> Option<Incoming> {
+-        let mut queue = self.payloads.lock().unwrap();
++        let mut queue = horizon_os::sync::lock(&self.payloads).unwrap();
+         if queue.active {
+             return None;
+         }
+@@ -87,7 +88,7 @@ impl Connection {
+         if let Some(turn) = turn.as_mut() {
+             turn.deferred = true;
+         }
+-        let mut queue = self.payloads.lock().unwrap();
++        let mut queue = horizon_os::sync::lock(&self.payloads).unwrap();
+         queue.pending.push_front(incoming);
+         self.payload_pending.store(true, Ordering::Release);
+         drop(queue);
+@@ -95,26 +96,40 @@ impl Connection {
      }
  
      pub(in crate::raw_payloads) fn wait_payloads(&self) -> bool {
@@ -6892,9 +7277,13 @@ index 8fce0bf..91a3c2f 100644
 -        true
 +        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
 +        {
-+            let queue = self.payloads.lock().unwrap();
++            let queue = horizon_os::sync::lock(&self.payloads).unwrap();
 +            if queue.pending.is_empty() && !queue.active {
 +                return false;
++            }
++            #[cfg(target_arch = "wasm32")]
++            if !horizon_os::workers::in_worker() {
++                return true;
 +            }
 +            // Busy guest calls do not notify a connection on exit. This bounded
 +            // wake belongs to its existing receiver, not to a detached retry task.
@@ -6908,6 +7297,83 @@ index 8fce0bf..91a3c2f 100644
      }
  
      pub(in crate::raw_payloads) fn busy_holder(&self) -> Option<mod_api::PayloadBusy> {
+-        self.payloads.lock().unwrap().busy.clone()
++        horizon_os::sync::lock(&self.payloads).unwrap().busy.clone()
+     }
+ 
+     pub(super) fn clear_payloads(&self) {
+-        let mut queue = self.payloads.lock().unwrap();
++        let mut queue = horizon_os::sync::lock(&self.payloads).unwrap();
+         let pending = std::mem::take(&mut queue.pending);
+         self.payload_pending.store(false, Ordering::Release);
+         queue.busy = None;
+diff --git a/crates/horizon-client/src/raw_payloads/main_queue.rs b/crates/horizon-client/src/raw_payloads/main_queue.rs
+index 8aa7754..344e1f3 100644
+--- a/crates/horizon-client/src/raw_payloads/main_queue.rs
++++ b/crates/horizon-client/src/raw_payloads/main_queue.rs
+@@ -99,7 +99,7 @@ impl PreparedMain {
+                 .map_err(|error| FailedMain::Client(Box::new(error))),
+             Self::ClientBundled(bundled) => {
+                 let event = bundled.prepared.defuse();
+-                bundled.batch.lock().unwrap().push(event);
++                horizon_os::sync::lock(&bundled.batch).unwrap().push(event);
+                 Ok(())
+             }
+             Self::Server(prepared) => prepared
+diff --git a/crates/horizon-client/src/save/level_mods.rs b/crates/horizon-client/src/save/level_mods.rs
+index 304d6a5..af6bbc6 100644
+--- a/crates/horizon-client/src/save/level_mods.rs
++++ b/crates/horizon-client/src/save/level_mods.rs
+@@ -31,14 +31,14 @@ static LOADED: RwLock<Option<Vec<ModRecord>>> = RwLock::new(None);
+ /// list it replaced: the list is the whole process's, so a test that sets one puts that back.
+ pub fn set_loaded(mods: Option<Vec<ModRecord>>) -> Option<Vec<ModRecord>> {
+     std::mem::replace(
+-        &mut *LOADED.write().unwrap_or_else(|e| e.into_inner()),
++        &mut *horizon_os::sync::write(&LOADED).unwrap_or_else(|e| e.into_inner()),
+         mods,
+     )
+ }
+ 
+ /// The loaded mods `set_loaded` gave; `None` before it (a tool or a test that didn't say).
+ pub fn loaded() -> Option<Vec<ModRecord>> {
+-    LOADED.read().unwrap_or_else(|e| e.into_inner()).clone()
++    horizon_os::sync::read(&LOADED).unwrap_or_else(|e| e.into_inner()).clone()
+ }
+ 
+ /// The code mods a level.dat's root lists; `None` without the list (vanilla, or saved before
+@@ -163,28 +163,28 @@ static NAMESPACES: RwLock<Option<Vec<String>>> = RwLock::new(None);
+ /// `level.dat` written from here on records. Returns the list it replaced, for a test to put back.
+ pub fn set_content_mods(mods: Option<Vec<ModRecord>>) -> Option<Vec<ModRecord>> {
+     std::mem::replace(
+-        &mut *CONTENT.write().unwrap_or_else(|e| e.into_inner()),
++        &mut *horizon_os::sync::write(&CONTENT).unwrap_or_else(|e| e.into_inner()),
+         mods,
+     )
+ }
+ 
+ /// The content-only mods `set_content_mods` gave; `None` before it.
+ pub fn content_mods() -> Option<Vec<ModRecord>> {
+-    CONTENT.read().unwrap_or_else(|e| e.into_inner()).clone()
++    horizon_os::sync::read(&CONTENT).unwrap_or_else(|e| e.into_inner()).clone()
+ }
+ 
+ /// The block namespaces registered now, from the block names of the live registry; `minecraft`
+ /// is left out. Returns the list it replaced, for a test to put back.
+ pub fn set_block_namespaces(namespaces: Option<Vec<String>>) -> Option<Vec<String>> {
+     std::mem::replace(
+-        &mut *NAMESPACES.write().unwrap_or_else(|e| e.into_inner()),
++        &mut *horizon_os::sync::write(&NAMESPACES).unwrap_or_else(|e| e.into_inner()),
+         namespaces,
+     )
+ }
+ 
+ /// The block namespaces `set_block_namespaces` gave; `None` before it.
+ pub fn block_namespaces() -> Option<Vec<String>> {
+-    NAMESPACES.read().unwrap_or_else(|e| e.into_inner()).clone()
++    horizon_os::sync::read(&NAMESPACES).unwrap_or_else(|e| e.into_inner()).clone()
+ }
+ 
+ /// The sorted, distinct namespaces of `names` other than `minecraft`; a name without one is
 diff --git a/crates/horizon-client/src/server_perf/system.rs b/crates/horizon-client/src/server_perf/system.rs
 index 18406d6..d1f8f7c 100644
 --- a/crates/horizon-client/src/server_perf/system.rs
@@ -8348,6 +8814,19 @@ index d2110f6..4d6001f 100644
      /// The next whole packet among the bytes already read, without reading
      /// more: for a detached reader, after [`Self::read_from`]. Only an older
      /// client's renumbering applies (a server's connection has no other).
+diff --git a/crates/horizon-protocol/src/websocket.rs b/crates/horizon-protocol/src/websocket.rs
+index 05b54a5..7b35ad3 100644
+--- a/crates/horizon-protocol/src/websocket.rs
++++ b/crates/horizon-protocol/src/websocket.rs
+@@ -139,7 +139,7 @@ impl ServerSocket {
+             }
+         }
+         frame.extend_from_slice(data);
+-        let _writing = self.writing.lock().unwrap_or_else(|e| e.into_inner());
++        let _writing = horizon_os::sync::lock(&self.writing).unwrap_or_else(|e| e.into_inner());
+         (&self.stream).write_all(&frame)
+     }
+ 
 diff --git a/crates/horizon-system/src/power.rs b/crates/horizon-system/src/power.rs
 index c8e7b2d..7b074d1 100644
 --- a/crates/horizon-system/src/power.rs

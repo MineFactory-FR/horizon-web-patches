@@ -12,19 +12,32 @@ index a053809..906fa12 100644
  [lints]
  workspace = true
 diff --git a/crates/horizon-client-render/src/assets.rs b/crates/horizon-client-render/src/assets.rs
-index 763accc..2a677a8 100644
+index 763accc..4278086 100644
 --- a/crates/horizon-client-render/src/assets.rs
 +++ b/crates/horizon-client-render/src/assets.rs
-@@ -209,11 +209,19 @@ impl SpritePixels {
+@@ -187,7 +187,7 @@ impl SpritePixels {
+     }
+     /// The pixels as built, uncompressed again once packed.
+     pub fn get(&self) -> Arc<Vec<u8>> {
+-        let raw = self.0.raw.lock().unwrap_or_else(|e| e.into_inner()).clone();
++        let raw = horizon_os::sync::lock(&self.0.raw).unwrap_or_else(|e| e.into_inner()).clone();
+         raw.unwrap_or_else(|| {
+             let packed = self.0.packed.get().map(Vec::as_slice).unwrap_or_default();
+             Arc::new(
+@@ -207,13 +207,21 @@ impl SpritePixels {
+         }
+         let store = self.0.clone();
          let job = move || {
-             let raw = store.raw.lock().unwrap_or_else(|e| e.into_inner()).clone();
+-            let raw = store.raw.lock().unwrap_or_else(|e| e.into_inner()).clone();
++            let raw = horizon_os::sync::lock(&store.raw).unwrap_or_else(|e| e.into_inner()).clone();
              if let Some(raw) = raw {
 -                let _ = store.packed.set(lz4_flex::compress_prepend_size(&raw));
 +                let mut compressed = lz4_flex::compress_prepend_size(&raw);
 +                compressed.shrink_to_fit();
 +                let _ = store.packed.set(compressed);
                  // `get` reads the compressed copy from here on.
-                 *store.raw.lock().unwrap_or_else(|e| e.into_inner()) = None;
+-                *store.raw.lock().unwrap_or_else(|e| e.into_inner()) = None;
++                *horizon_os::sync::lock(&store.raw).unwrap_or_else(|e| e.into_inner()) = None;
              }
          };
 +        #[cfg(target_arch = "wasm32")]
@@ -162,6 +175,143 @@ index a6b680c..0cb65e0 100644
      }
      /// `alSourceStop`: any state becomes stopped, an initial source too (a
      /// sound still decoding then never starts).
+diff --git a/crates/horizon-client-render/src/biome.rs b/crates/horizon-client-render/src/biome.rs
+index 606e216..acccc07 100644
+--- a/crates/horizon-client-render/src/biome.rs
++++ b/crates/horizon-client-render/src/biome.rs
+@@ -531,8 +531,8 @@ impl Biomes {
+         if let Some(&id) = self.index.get(name) {
+             return id;
+         }
+-        let mut placeholders = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
+-        let mut warned = WARNED_MISSING.lock().unwrap_or_else(|e| e.into_inner());
++        let mut placeholders = horizon_os::sync::lock(&self.placeholders).unwrap_or_else(|e| e.into_inner());
++        let mut warned = horizon_os::sync::lock(&WARNED_MISSING).unwrap_or_else(|e| e.into_inner());
+         if warned.insert(name.to_owned()) {
+             log::warn!(
+                 "saved biome {name} is not in this world's biomes; it plays as plains and is saved unchanged"
+@@ -566,15 +566,14 @@ impl Biomes {
+     }
+     /// A world is opening: its missing saved biomes are reported again, once each.
+     pub fn forget_missing_warnings() {
+-        WARNED_MISSING
+-            .lock()
++        horizon_os::sync::lock(&WARNED_MISSING)
+             .unwrap_or_else(|e| e.into_inner())
+             .clear();
+     }
+     /// The name a chunk saves for biome `id`: a placeholder's saved name, else `name`'s.
+     pub fn saved_name(&self, id: u16) -> Cow<'_, str> {
+         let slot = usize::from(id).checked_sub(self.list.len());
+-        let placeholders = self.placeholders.lock().unwrap_or_else(|e| e.into_inner());
++        let placeholders = horizon_os::sync::lock(&self.placeholders).unwrap_or_else(|e| e.into_inner());
+         match slot.and_then(|s| placeholders.get(s)) {
+             Some(name) => Cow::Owned(name.clone()),
+             None => Cow::Borrowed(self.name(id)),
+diff --git a/crates/horizon-client-render/src/block_entity_render.rs b/crates/horizon-client-render/src/block_entity_render.rs
+index b1663f5..aea2051 100644
+--- a/crates/horizon-client-render/src/block_entity_render.rs
++++ b/crates/horizon-client-render/src/block_entity_render.rs
+@@ -1884,7 +1884,7 @@ impl BlockEntityRenderer {
+     }
+     pub fn set_shapes(&self, shapes: Arc<BlockEntityShapes>) {
+         let changed = {
+-            let mut current = self.shapes.write().unwrap_or_else(PoisonError::into_inner);
++            let mut current = horizon_os::sync::write(&self.shapes).unwrap_or_else(PoisonError::into_inner);
+             if Arc::ptr_eq(&current, &shapes) {
+                 false
+             } else {
+@@ -1892,7 +1892,7 @@ impl BlockEntityRenderer {
+                 true
+             }
+         };
+-        if changed && let Ok(mut cache) = self.static_geometry.lock() {
++        if changed && let Ok(mut cache) = horizon_os::sync::lock(&self.static_geometry) {
+             *cache = StaticGeometry::default();
+             if self.static_cache_has_data.swap(false, Ordering::Relaxed) {
+                 let rev = next_static_snapshot_revision();
+@@ -1902,8 +1902,7 @@ impl BlockEntityRenderer {
+         }
+     }
+     fn shapes(&self) -> Arc<BlockEntityShapes> {
+-        self.shapes
+-            .read()
++        horizon_os::sync::read(&self.shapes)
+             .unwrap_or_else(PoisonError::into_inner)
+             .clone()
+     }
+@@ -2180,7 +2179,7 @@ impl BlockEntityRenderer {
+         let shapes = self.shapes();
+         let mut cache_guard = if options.any_model_cache() {
+             self.static_cache_has_data.store(true, Ordering::Relaxed);
+-            self.static_geometry.lock().ok()
++            horizon_os::sync::lock(&self.static_geometry).ok()
+         } else {
+             None
+         };
+@@ -2224,7 +2223,7 @@ impl BlockEntityRenderer {
+         // `static_geometry` locking, `cache.sweep()`, and per-section revision probes.
+         if !options.any_model_cache() {
+             let snapshot_revision = if self.static_cache_has_data.swap(false, Ordering::Relaxed)
+-                && let Ok(mut cache) = self.static_geometry.lock()
++                && let Ok(mut cache) = horizon_os::sync::lock(&self.static_geometry)
+             {
+                 cache.clear_to_empty(options);
+                 self.empty_snapshot_revision
+@@ -2260,7 +2259,7 @@ impl BlockEntityRenderer {
+             );
+         }
+         self.static_cache_has_data.store(true, Ordering::Relaxed);
+-        let mut cache_guard = self.static_geometry.lock().ok();
++        let mut cache_guard = horizon_os::sync::lock(&self.static_geometry).ok();
+         let frame_stamp = if let Some(cache) = cache_guard.as_deref_mut() {
+             cache.frame_stamp = cache.frame_stamp.wrapping_add(1).max(1);
+             cache.frame_stamp
+@@ -2337,7 +2336,7 @@ impl BlockEntityRenderer {
+         let shapes = self.shapes();
+         let mut cache_guard = if options.any_model_cache() {
+             self.static_cache_has_data.store(true, Ordering::Relaxed);
+-            self.static_geometry.lock().ok()
++            horizon_os::sync::lock(&self.static_geometry).ok()
+         } else {
+             None
+         };
+@@ -2381,7 +2380,7 @@ impl BlockEntityRenderer {
+             .sign_cache_enabled
+             .swap(options.signs, Ordering::Relaxed)
+             && !options.signs;
+-        if clear_sign_texts && let Ok(mut sign_cache) = self.sign_texts.lock() {
++        if clear_sign_texts && let Ok(mut sign_cache) = horizon_os::sync::lock(&self.sign_texts) {
+             sign_cache.signs.clear();
+         }
+         if run_housekeeping && let Some(cache) = cache.as_deref_mut() {
+@@ -2481,7 +2480,7 @@ impl BlockEntityRenderer {
+                         }
+                         if options.signs {
+                             if sign_texts_guard.is_none()
+-                                && let Ok(mut locked) = self.sign_texts.lock()
++                                && let Ok(mut locked) = horizon_os::sync::lock(&self.sign_texts)
+                             {
+                                 locked.sweep(scene.game_time);
+                                 sign_texts_guard = Some(locked);
+@@ -2649,7 +2648,7 @@ impl BlockEntityRenderer {
+                     }
+                     if options.signs {
+                         if sign_texts_guard.is_none()
+-                            && let Ok(mut locked) = self.sign_texts.lock()
++                            && let Ok(mut locked) = horizon_os::sync::lock(&self.sign_texts)
+                         {
+                             locked.sweep(scene.game_time);
+                             sign_texts_guard = Some(locked);
+@@ -3118,7 +3117,7 @@ impl BlockEntityRenderer {
+                 let [dx, dy, dz] = d.normal();
+                 let neighbor = world.block(pos[0] + dx, pos[1] + dy, pos[2] + dz);
+                 self.visibility.as_ref().is_none_or(|v| {
+-                    v.lock()
++                    horizon_os::sync::lock(v)
+                         .map(|mut v| {
+                             v.should_render_face(state, neighbor, d, true)
+                                 .unwrap_or(true)
 diff --git a/crates/horizon-client-render/src/chat.rs b/crates/horizon-client-render/src/chat.rs
 index 4100296..ca9a09d 100644
 --- a/crates/horizon-client-render/src/chat.rs
@@ -1580,6 +1730,36 @@ index cda4e42..27b051f 100644
      #[test]
      fn bad_lines_keep_defaults() {
          let e = Extras::parse("zoom:maybe\nzoomLevel:99\nfpsCorner:middle\nzoomKey:z\nnoise");
+diff --git a/crates/horizon-client-render/src/fluid_models.rs b/crates/horizon-client-render/src/fluid_models.rs
+index ac572e7..f9fe018 100644
+--- a/crates/horizon-client-render/src/fluid_models.rs
++++ b/crates/horizon-client-render/src/fluid_models.rs
+@@ -115,7 +115,7 @@ impl FluidData {
+ }
+ 
+ fn data() -> std::sync::RwLockReadGuard<'static, FluidData> {
+-    DATA.read().unwrap_or_else(|e| e.into_inner())
++    horizon_os::sync::read(&DATA).unwrap_or_else(|e| e.into_inner())
+ }
+ 
+ /// The colour a mod fluid's sprites are multiplied by.
+@@ -141,14 +141,14 @@ pub struct ResolvedFluidModel {
+ /// Remembers the mods' fluid looks; every resource load calls this before it reads them. The
+ /// world resolves only the world fluids' ([`resolved`]); an item's fluid layer reads all of them.
+ pub fn set_world_looks<'a>(looks: impl IntoIterator<Item = &'a FluidLook>) {
+-    DATA.write()
++    horizon_os::sync::write(&DATA)
+         .unwrap_or_else(|e| e.into_inner())
+         .set_looks(looks);
+ }
+ 
+ /// Replaces the models recollected before each resource bake, including reloads.
+ pub fn register(models: Vec<FluidModel>) {
+-    DATA.write()
++    horizon_os::sync::write(&DATA)
+         .unwrap_or_else(|e| e.into_inner())
+         .set_registered(models);
+ }
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
 index 0748d47..d5311a9 100644
 --- a/crates/horizon-client-render/src/gfx.rs
@@ -3292,6 +3472,49 @@ index ffcf08f..aa5d632 100644
  
  /// The page's size in texels: two halves side by side, 8.5 MiB of atlas, paid only by a game with
  /// a client mod loaded. Its 1056 rows are 32 more than the atlas's 1024-row slots; the atlas
+diff --git a/crates/horizon-client-render/src/hud/model_reducing.rs b/crates/horizon-client-render/src/hud/model_reducing.rs
+index 6254910..445c3f9 100644
+--- a/crates/horizon-client-render/src/hud/model_reducing.rs
++++ b/crates/horizon-client-render/src/hud/model_reducing.rs
+@@ -11,14 +11,14 @@ static MOD_NAMESPACES: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(V
+ /// loads them); returns the list it replaced, for a test to put back.
+ pub fn set_mod_namespaces(namespaces: Vec<String>) -> Vec<String> {
+     std::mem::replace(
+-        &mut *MOD_NAMESPACES.write().unwrap_or_else(|e| e.into_inner()),
++        &mut *horizon_os::sync::write(&MOD_NAMESPACES).unwrap_or_else(|e| e.into_inner()),
+         namespaces,
+     )
+ }
+ 
+ /// The namespaces `set_mod_namespaces` gave; none before it.
+ pub(super) fn mod_namespaces() -> HashSet<String> {
+-    let names = MOD_NAMESPACES.read().unwrap_or_else(|e| e.into_inner());
++    let names = horizon_os::sync::read(&MOD_NAMESPACES).unwrap_or_else(|e| e.into_inner());
+     names.iter().cloned().collect()
+ }
+ 
+diff --git a/crates/horizon-client-render/src/hud/pictures.rs b/crates/horizon-client-render/src/hud/pictures.rs
+index 3b86cba..c666094 100644
+--- a/crates/horizon-client-render/src/hud/pictures.rs
++++ b/crates/horizon-client-render/src/hud/pictures.rs
+@@ -79,7 +79,7 @@ impl HudBatch {
+         h: f32,
+         tint: u32,
+     ) {
+-        let Some(picture) = atlas.pictures.lock().unwrap().get(name) else {
++        let Some(picture) = horizon_os::sync::lock(&atlas.pictures).unwrap().get(name) else {
+             return;
+         };
+         let start = self.vertices.len();
+@@ -123,7 +123,7 @@ impl HudBatch {
+         if atlas.blit_shader.is_none() || w <= 0.0 || h <= 0.0 {
+             return;
+         }
+-        let Some(picture) = atlas.pictures.lock().unwrap().get(texture) else {
++        let Some(picture) = horizon_os::sync::lock(&atlas.pictures).unwrap().get(texture) else {
+             return;
+         };
+         self.blend_since(start, Blend::PackBlitNative(picture.id));
 diff --git a/crates/horizon-client-render/src/level_loading.rs b/crates/horizon-client-render/src/level_loading.rs
 index 952c1c7..b7261e8 100644
 --- a/crates/horizon-client-render/src/level_loading.rs
@@ -3322,6 +3545,73 @@ index 952c1c7..b7261e8 100644
      assert!(atlas.sprites.contains_key(MOJANG_STUDIOS_LOGO));
  
      let size = [320, 240];
+diff --git a/crates/horizon-client-render/src/mod_animations.rs b/crates/horizon-client-render/src/mod_animations.rs
+index e7786a2..13d03c7 100644
+--- a/crates/horizon-client-render/src/mod_animations.rs
++++ b/crates/horizon-client-render/src/mod_animations.rs
+@@ -45,7 +45,7 @@ fn keep<'a>(
+             log::warn!("{name} {id:?} is not <namespace>:<path> in a mod's namespace");
+             continue;
+         }
+-        match table.write().unwrap_or_else(|e| e.into_inner()).entry(id) {
++        match horizon_os::sync::write(table).unwrap_or_else(|e| e.into_inner()).entry(id) {
+             Entry::Occupied(first) => log::warn!(
+                 "{name} {} is registered twice: by {} and by {owner}",
+                 first.key(),
+@@ -70,7 +70,7 @@ fn type_index(
+     table: &Registered,
+     id: &str,
+ ) -> Result<Option<u16>, String> {
+-    let table = table.read().unwrap_or_else(|e| e.into_inner());
++    let table = horizon_os::sync::read(table).unwrap_or_else(|e| e.into_inner());
+     let Some(registered) = table.get(id) else {
+         return Ok(None);
+     };
+diff --git a/crates/horizon-client-render/src/mod_pipelines.rs b/crates/horizon-client-render/src/mod_pipelines.rs
+index 8eed32d..ad461b7 100644
+--- a/crates/horizon-client-render/src/mod_pipelines.rs
++++ b/crates/horizon-client-render/src/mod_pipelines.rs
+@@ -238,7 +238,7 @@ impl Pipelines {
+ 
+     /// Marks `slot` as one the GPU refused; false when it already was, so it is reported once.
+     pub(crate) fn invalidate(&self, slot: usize) -> bool {
+-        let mut invalid = self.invalid.lock().unwrap_or_else(|e| e.into_inner());
++        let mut invalid = horizon_os::sync::lock(&self.invalid).unwrap_or_else(|e| e.into_inner());
+         let fresh = !invalid.contains(&slot);
+         if fresh {
+             invalid.push(slot);
+@@ -248,8 +248,7 @@ impl Pipelines {
+ 
+     /// Makes `slot` usable again: a renderer that built it took the refusal of another over.
+     pub(crate) fn revalidate(&self, slot: usize) {
+-        self.invalid
+-            .lock()
++        horizon_os::sync::lock(&self.invalid)
+             .unwrap_or_else(|e| e.into_inner())
+             .retain(|&invalid| invalid != slot);
+     }
+@@ -272,9 +271,7 @@ impl Pipelines {
+             .position(|registered| registered == id)
+             .ok_or(RenderPipelineError::Unknown)?;
+         if self.built[slot].is_none()
+-            || self
+-                .invalid
+-                .lock()
++            || horizon_os::sync::lock(&self.invalid)
+                 .unwrap_or_else(|e| e.into_inner())
+                 .contains(&slot)
+         {
+@@ -293,9 +290,7 @@ impl Pipelines {
+         if fields.generation != self.generation {
+             return Err(RenderPipelineError::Stale);
+         }
+-        if self
+-            .invalid
+-            .lock()
++        if horizon_os::sync::lock(&self.invalid)
+             .unwrap_or_else(|e| e.into_inner())
+             .contains(&(fields.slot as usize))
+         {
 diff --git a/crates/horizon-client-render/src/oit_world.wgsl b/crates/horizon-client-render/src/oit_world.wgsl
 index 99e37c5..e147cd2 100644
 --- a/crates/horizon-client-render/src/oit_world.wgsl
@@ -3937,6 +4227,39 @@ index 64de372..da57723 100644
              return;
          };
          let mut out = Vec::new();
+diff --git a/crates/horizon-client-render/src/poi_sections.rs b/crates/horizon-client-render/src/poi_sections.rs
+index 4607427..b3492d4 100644
+--- a/crates/horizon-client-render/src/poi_sections.rs
++++ b/crates/horizon-client-render/src/poi_sections.rs
+@@ -123,7 +123,7 @@ impl<T: Copy> PoiSections<T> {
+         section: &Arc<Section>,
+         mut kind: impl FnMut(u32) -> Option<T>,
+     ) -> SectionPois<T> {
+-        let mut lists = self.sections.lock().unwrap_or_else(|e| e.into_inner());
++        let mut lists = horizon_os::sync::lock(&self.sections).unwrap_or_else(|e| e.into_inner());
+         let s = usize::try_from(key.1).expect("a section index");
+         let (column, len) = lists.column((key.0, key.2), s);
+         list(&mut column[s], len, section, &mut kind).clone()
+@@ -146,7 +146,7 @@ impl<T: Copy> PoiSections<T> {
+         if first > last {
+             return;
+         }
+-        let mut lists = self.sections.lock().unwrap_or_else(|e| e.into_inner());
++        let mut lists = horizon_os::sync::lock(&self.sections).unwrap_or_else(|e| e.into_inner());
+         let (slots, len) = lists.column((chunk.x, chunk.z), last as usize);
+         for s in first as usize..=last as usize {
+             let pois = list(&mut slots[s], len, &chunk.sections[s], &mut kind);
+@@ -160,9 +160,7 @@ impl<T: Copy> PoiSections<T> {
+ impl<T> PoiSections<T> {
+     /// Drop classification compiled against a previous owning resource snapshot.
+     pub fn clear(&self) {
+-        let mut lists = self
+-            .sections
+-            .lock()
++        let mut lists = horizon_os::sync::lock(&self.sections)
+             .unwrap_or_else(std::sync::PoisonError::into_inner);
+         lists.by_column.clear();
+         lists.len = 0;
 diff --git a/crates/horizon-client-render/src/pvp.rs b/crates/horizon-client-render/src/pvp.rs
 index 7cdbc53..24ae159 100644
 --- a/crates/horizon-client-render/src/pvp.rs
@@ -3981,9 +4304,27 @@ index 7cdbc53..24ae159 100644
      /// Whether this client leaves out sound `name` a server sent: under Legacy with its
      /// sounds, the `entity.player.attack.*` family (strong, weak, crit, sweep, knockback,
 diff --git a/crates/horizon-client-render/src/settings.rs b/crates/horizon-client-render/src/settings.rs
-index 8428c55..e974780 100644
+index 8428c55..aad71b6 100644
 --- a/crates/horizon-client-render/src/settings.rs
 +++ b/crates/horizon-client-render/src/settings.rs
+@@ -13,7 +13,7 @@ pub use horizon_client_core::sound_source::SOUND_SOURCES;
+ /// Per-source volumes for the mixer (soundCategory_* except master).
+ static SOURCE_VOLUMES: std::sync::RwLock<[f32; 11]> = std::sync::RwLock::new([1.0; 11]);
+ pub fn set_source_volumes(volumes: [f32; 11]) {
+-    *SOURCE_VOLUMES.write().unwrap_or_else(|e| e.into_inner()) = volumes;
++    *horizon_os::sync::write(&SOURCE_VOLUMES).unwrap_or_else(|e| e.into_inner()) = volumes;
+ }
+ /// The SoundSource an event plays on. Vanilla callers pick the source; this
+ /// follows their conventions by event family.
+@@ -135,7 +135,7 @@ pub fn source_volume(i: usize) -> f32 {
+     if i == 0 {
+         1.0
+     } else {
+-        SOURCE_VOLUMES.read().unwrap_or_else(|e| e.into_inner())[i]
++        horizon_os::sync::read(&SOURCE_VOLUMES).unwrap_or_else(|e| e.into_inner())[i]
+     }
+ }
+ 
 @@ -280,7 +280,7 @@ impl Default for Settings {
              vsync: true,
              fullscreen: false,
@@ -4260,6 +4601,23 @@ index 3e5077c..d1c2672 100644
  }
  
  /// The skin the launcher gives an offline name (`HORIZON_OFFLINE_SKIN`, a
+diff --git a/crates/horizon-client-render/src/sound_engine.rs b/crates/horizon-client-render/src/sound_engine.rs
+index ecd7771..4db5c06 100644
+--- a/crates/horizon-client-render/src/sound_engine.rs
++++ b/crates/horizon-client-render/src/sound_engine.rs
+@@ -76,10 +76,10 @@ impl SoundEntity {
+         }
+     }
+     pub fn state(&self) -> SoundEntityState {
+-        *self.state.read().unwrap()
++        *horizon_os::sync::read(&self.state).unwrap()
+     }
+     pub fn update(&self, state: SoundEntityState) {
+-        *self.state.write().unwrap() = state;
++        *horizon_os::sync::write(&self.state).unwrap() = state;
+     }
+ }
+ 
 diff --git a/crates/horizon-client-render/src/sprites.rs b/crates/horizon-client-render/src/sprites.rs
 index 4444ff2..aaf180d 100644
 --- a/crates/horizon-client-render/src/sprites.rs
@@ -4284,6 +4642,70 @@ index 4444ff2..aaf180d 100644
          mib => u64::from(mib) << 20,
      };
      TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/horizon-client-render/src/streaming/immediate_mesh.rs b/crates/horizon-client-render/src/streaming/immediate_mesh.rs
+index e358963..1c102f3 100644
+--- a/crates/horizon-client-render/src/streaming/immediate_mesh.rs
++++ b/crates/horizon-client-render/src/streaming/immediate_mesh.rs
+@@ -244,7 +244,7 @@ impl Streaming {
+         if player.is_empty() && nearby.is_empty() {
+             return Vec::new();
+         }
+-        let context = self.shared.context.read().unwrap().clone();
++        let context = horizon_os::sync::read(&self.shared.context).unwrap().clone();
+         let settings = self.mesh_settings();
+         let mut uploads = Vec::new();
+         mesh_within_budget(
+diff --git a/crates/horizon-client-render/src/streaming/queue_census.rs b/crates/horizon-client-render/src/streaming/queue_census.rs
+index 1663477..67ca08c 100644
+--- a/crates/horizon-client-render/src/streaming/queue_census.rs
++++ b/crates/horizon-client-render/src/streaming/queue_census.rs
+@@ -16,7 +16,7 @@ impl Streaming {
+         use std::mem::size_of;
+         let table = |capacity: usize, entry: usize| capacity * (entry + 1);
+         let queued = {
+-            let queue = self.shared.queue.lock().unwrap();
++            let queue = horizon_os::sync::lock(&self.shared.queue).unwrap();
+             (queue.len(), queue.capacity() * size_of::<Queued>())
+         };
+         QueueCensus {
+diff --git a/crates/horizon-client-render/src/streaming/viewed_meshing.rs b/crates/horizon-client-render/src/streaming/viewed_meshing.rs
+index 645e88a..f604bb6 100644
+--- a/crates/horizon-client-render/src/streaming/viewed_meshing.rs
++++ b/crates/horizon-client-render/src/streaming/viewed_meshing.rs
+@@ -114,7 +114,7 @@ impl Streaming {
+     /// Viewed levels mesh with the player's mesher and graphics settings, each with its own
+     /// dimension's shading.
+     pub fn viewed_mesh_source(&self) -> MeshSource {
+-        let context = self.shared.context.read().unwrap().clone();
++        let context = horizon_os::sync::read(&self.shared.context).unwrap().clone();
+         let settings = MeshSettings {
+             // These sections draw in the raster view, outside the player's ray scene.
+             looks: self.looks,
+@@ -177,7 +177,7 @@ impl Source for Jobs {
+             return None;
+         }
+         // In the far class: after every queued near job, the player's level's meshing among them.
+-        (!self.queue.lock().unwrap().is_empty()).then_some(Rank::new(Class::Far, 0))
++        (!horizon_os::sync::lock(&self.queue).unwrap().is_empty()).then_some(Rank::new(Class::Far, 0))
+     }
+     fn run(&self, worker: usize) -> bool {
+         if self.running.fetch_add(1, Ordering::SeqCst) >= VIEWED_MESH_WORKERS {
+@@ -185,13 +185,13 @@ impl Source for Jobs {
+             return false;
+         }
+         let _place = Running(&self.running);
+-        let Some(job) = self.queue.lock().unwrap().pop_front() else {
++        let Some(job) = horizon_os::sync::lock(&self.queue).unwrap().pop_front() else {
+             return false;
+         };
+         let mesh = self.locals.with(worker, Default::default, |local| {
+             job.source.mesh(local, &job.region, job.section.1)
+         });
+-        self.done.lock().unwrap().push_back(Meshed {
++        horizon_os::sync::lock(&self.done).unwrap().push_back(Meshed {
+             level: job.level,
+             section: job.section,
+             sequence: job.sequence,
 diff --git a/crates/horizon-client-render/src/terrain.wgsl b/crates/horizon-client-render/src/terrain.wgsl
 index e059ebc..995746c 100644
 --- a/crates/horizon-client-render/src/terrain.wgsl

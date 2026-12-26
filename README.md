@@ -5,7 +5,7 @@ for the WebAssembly client binary (`horizon-client_bg.wasm`) distributed on `htt
 
 - **Upstream project**: [nobuildersnotools/horizon-web](https://github.com/nobuildersnotools/horizon-web) (branch `web`)
 - **Pinned upstream commit**: `fa6cf5b`
-- **Minefactory source revision**: `2901c24edf3a`
+- **Minefactory source revision**: `0854b7fc656c`
 - **Thematic patch series**: 7 patches in `ops/patches/`
 - **License**: All Horizon modifications in `ops/patches/` are licensed under **LGPL-3.0-or-later**
   (full license text: <https://www.gnu.org/licenses/lgpl-3.0.txt>). Original Minefactory crates
