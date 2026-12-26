@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Multijoueur, PvP, Co-op et échanges sécurisés
 ---

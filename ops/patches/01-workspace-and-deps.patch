@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 13f1f4d..3a9af68 100644
+index 13f1f4d..f5d90a3 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -61,6 +61,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -444,7 +444,31 @@ index 13f1f4d..3a9af68 100644
  dependencies = [
   "proc-macro2",
   "quote",
-@@ -8131,7 +8188,7 @@ version = "0.1.11"
+@@ -7977,6 +8034,7 @@ dependencies = [
+  "thiserror 2.0.21",
+  "wgpu-core-deps-apple",
+  "wgpu-core-deps-emscripten",
++ "wgpu-core-deps-wasm",
+  "wgpu-core-deps-windows-linux-android",
+  "wgpu-hal",
+  "wgpu-naga-bridge",
+@@ -8001,6 +8059,15 @@ dependencies = [
+  "wgpu-hal",
+ ]
+ 
++[[package]]
++name = "wgpu-core-deps-wasm"
++version = "30.0.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b20f43aeb9962d05e61e3ccb717e2e27ba1b04e979d4ca7e361384f8ee03db56"
++dependencies = [
++ "wgpu-hal",
++]
++
+ [[package]]
+ name = "wgpu-core-deps-windows-linux-android"
+ version = "30.0.2"
+@@ -8131,7 +8198,7 @@ version = "0.1.11"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
  dependencies = [
@@ -454,7 +478,7 @@ index 13f1f4d..3a9af68 100644
  
  [[package]]
 diff --git a/Cargo.toml b/Cargo.toml
-index a8e2dff..f4ecc06 100644
+index a8e2dff..317d614 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -68,6 +68,9 @@ members = [
@@ -467,3 +491,13 @@ index a8e2dff..f4ecc06 100644
      "crates/horizon-hot-paths-game",
      "crates/horizon-mod-api-macros",
      "crates/horizon-mod-source",
+@@ -94,6 +97,9 @@ rust-version = "1.95"
+ 
+ # Ports mirror vanilla's Java signatures, index loops and nested generic types
+ # one to one so they can be checked against the decompiled sources.
++[workspace.lints.rust]
++unexpected_cfgs = { level = "warn", check-cfg = ['cfg(horizon_web_single_thread)'] }
++
+ [workspace.lints.clippy]
+ too_many_arguments = "allow"
+ type_complexity = "allow"

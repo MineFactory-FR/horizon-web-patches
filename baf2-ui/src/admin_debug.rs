@@ -46,9 +46,7 @@ pub fn register_debug_entries(event: &mut RegisterDebugEntriesEvent<'_>) {
 
 /// Populates lines for an enabled F3 entry when the player holds an active Staff session.
 pub fn fill_debug_lines(state: &Mutex<ClientUiState>, event: &mut DebugEntryLinesEvent<'_>) {
-    let Ok(st) = state.lock() else {
-        return;
-    };
+    let st = crate::lock_sync(state);
     if !st.has_sync {
         return;
     }

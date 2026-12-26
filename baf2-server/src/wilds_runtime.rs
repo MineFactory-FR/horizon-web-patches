@@ -240,8 +240,9 @@ pub(crate) fn tick_wilds_places(
         rt.wilds_gates.remove(&key);
     }
 
+    let staff = shared_staff();
     for (player, at, settled) in players {
-        if !settled {
+        if !settled || staff.is_mob_immune_staff(player.uuid()) {
             continue;
         }
         let (px, pz) = (at[0].floor() as i32, at[2].floor() as i32);
@@ -379,43 +380,41 @@ pub(crate) fn tick_wilds_level_world(
         })
         .collect();
     tick_wilds_places(host, rt, dim, seed, tick, &players);
-    let notes = rt.wilds_events.tick(host, dim, seed, tick, &players);
-    for (uuid, line) in notes {
-        if let Some(player) = host.player(uuid) {
-            let _ = player.tell(host, Text::literal(line));
+    let alerts = rt.wilds_events.tick(host, dim, seed, tick, &players);
+    for alert in alerts {
+        if let Some(player) = host.player(alert.recipient) {
+            let line = chat_text::wilds_waypoint_alert_line(
+                &alert.message,
+                alert.kind,
+                alert.pos,
+                &alert.label,
+            );
+            let _ = player.tell(host, line);
         }
     }
     let woken = rt.wilds_events.take_ambushes();
     for (biome, at) in woken {
         rt.wilds_mobs.ambush(host, dim, seed, biome, at);
     }
+    tick_wilds_mobs(host, rt, dim, seed, tick, &players);
 }
 
 /// The creatures of the Wild, once a second: guards take their posts near players, roaming
-/// creatures come and go with theirs.
-pub(crate) fn tick_wilds_mobs(host: &mut dyn ServerHost, rt: &mut FactoryRuntime, tick: u64) {
-    if !tick.is_multiple_of(wilds_mobs::DIRECTOR_TICKS) {
-        return;
-    }
-    let Some(dim) = rt.wilds.as_ref().map(|w| w.active_dim()) else {
-        return;
-    };
-    let seed = rt.wilds_seed();
-    let players: Vec<(PlayerRef, [f64; 3], bool)> = host
-        .players()
-        .server_players()
-        .into_iter()
-        .filter(|p| player_dim_id(&*host, *p) == dim)
-        .filter_map(|p| {
-            let at = EntityRef::from(p).position(&*host)?;
-            let settled = rt.wilds.as_ref().is_none_or(|w| !w.has_sky_drop_immunity(p.uuid(), tick));
-            Some((p, at, settled))
-        })
-        .collect();
-    let dim = dim.to_owned();
+/// creatures come and go with theirs. The engine creates and finds an entity only in the level
+/// it is ticking, and says nothing when it refuses: this belongs to the tick of the Wild itself,
+/// never to `server_tick`, where the level in place is the one of the islands as soon as
+/// somebody is at home.
+fn tick_wilds_mobs(
+    host: &mut dyn ServerHost,
+    rt: &mut FactoryRuntime,
+    dim: &str,
+    seed: i64,
+    tick: u64,
+    players: &[(PlayerRef, [f64; 3], bool)],
+) {
     let restless = rt.wilds_events.storming();
     let started = std::time::Instant::now();
-    rt.wilds_mobs.tick(host, &dim, seed, tick, &players, restless);
+    rt.wilds_mobs.tick(host, dim, seed, tick, players, restless);
     let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
     let mobs_total = rt.wilds_mobs.tracked_count();
     if let Ok(mut g) = shared_staff().inner.lock() {
@@ -595,7 +594,8 @@ pub(crate) fn wilds_block_has_harvest_left(rt: &FactoryRuntime, player: u128, po
 }
 
 /// The harvest of a dig finished on the Wild block at `pos`: that block, and with a tool that
-/// reaches further, the blocks of the same kind around it. Tells the player what they got.
+/// reaches further, the blocks of the same kind around it. Tells the player what they got. True when
+/// it gave something: the dig wears the tool.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn harvest_wilds_dig(
     host: &mut dyn ServerHost,
@@ -606,43 +606,43 @@ pub(crate) fn harvest_wilds_dig(
     block_id: &str,
     held_id: &str,
     crouching: bool,
-) {
+) -> bool {
     let uuid = player.uuid();
     // A chest is opened with a click: a hit says so.
     if horizon_baf2_proto::wilds_chest_rank(block_id).is_some() {
         set_toast(rt, uuid, horizon_baf2_proto::WILDS_CHEST_CLICK_HINT);
         push_hud_sync(host, level, rt, player);
-        return;
+        return false;
     }
     // An ore gives nothing to a tool too weak for it (docs/WORLDS.md, D-24).
     if let Some(need) = wilds_harvest::tool_missing(block_id, held_id) {
         play_oneshot(host, level, rt, player, "minecraft:block.anvil.land", 0.25, 1.6);
         set_toast(rt, uuid, wilds_harvest::tool_missing_message(need));
         push_hud_sync(host, level, rt, player);
-        return;
+        return false;
     }
     let is_deposit = recipes::is_deposit_block(block_id);
     if !is_deposit && wilds_harvest::node_def(block_id).is_none() {
         set_toast(rt, uuid, multiplayer::WILDS_NO_EDIT_REASON);
         push_hud_sync(host, level, rt, player);
-        return;
+        return false;
     }
 
     // Crouching on a deposit takes its Deposit Seed, once per cycle, and leaves the deposit.
     if is_deposit && crouching {
         let seed = rt.wilds_seed();
         rt.wilds_harvest.begin_cycle(seed);
-        let msg = match recipes::deposit_to_seed(block_id) {
+        let (msg, got) = match recipes::deposit_to_seed(block_id) {
             Some(seed_item) if rt.wilds_harvest.take_seed(uuid, pos) => {
                 give_item(host, player, seed_item, 1);
                 play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.7, 1.2);
-                format!("+1 {}", short_name(seed_item))
+                (format!("+1 {}", short_name(seed_item)), true)
             }
-            _ => wilds_harvest::MSG_SEED_TAKEN.to_owned(),
+            _ => (wilds_harvest::MSG_SEED_TAKEN.to_owned(), false),
         };
         set_toast(rt, uuid, msg);
         push_hud_sync(host, level, rt, player);
-        return;
+        return got;
     }
 
     let multiplier = wilds_harvest::tool_multiplier(held_id);
@@ -710,5 +710,6 @@ pub(crate) fn harvest_wilds_dig(
         set_toast(rt, uuid, msg);
     }
     push_hud_sync(host, level, rt, player);
+    tally.blocks > 0
 }
 

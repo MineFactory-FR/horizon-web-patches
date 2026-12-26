@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Textures fidèles à Minecraft, coffres et recettes verrouillées
 ---

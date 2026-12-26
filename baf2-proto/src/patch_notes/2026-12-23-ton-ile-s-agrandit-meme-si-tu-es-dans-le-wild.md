@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Ton île s'agrandit même si tu es dans le Wild
 ---

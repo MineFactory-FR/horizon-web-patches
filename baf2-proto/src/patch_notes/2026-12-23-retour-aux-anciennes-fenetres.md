@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Retour aux anciennes fenêtres
 ---

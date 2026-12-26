@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Blocs et items de Minecraft : textures d'origine
 ---

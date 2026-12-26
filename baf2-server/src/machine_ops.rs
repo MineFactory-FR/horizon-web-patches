@@ -13,6 +13,11 @@ use std::collections::{HashMap, HashSet};
 /// Ticks between two runs of the machine loop.
 pub(crate) const STEP_TICKS: u32 = 10;
 
+/// Items a machine empties into a chest or a Silo in one step.
+const STORAGE_FLUSH: u32 = 16;
+
+const SIDES: [&str; 4] = ["north", "east", "south", "west"];
+
 /// Belts a machine looks along for another one to hand spare fuel to.
 const FUEL_LINE_REACH: usize = 64;
 
@@ -26,6 +31,8 @@ pub(crate) struct MachineLive {
     pub seeds: HashMap<[i32; 3], u64>,
     /// Recyclers whose last Machine Parts gave no Relay Coil.
     pub coil_due: HashSet<[i32; 3]>,
+    /// What each burner burns at the moment, given back when a Coupler takes the fire over.
+    pub burning: HashMap<[i32; 3], String>,
     /// Items each Belt Loader may still move, a fraction carried from step to step.
     pub loader_credit: HashMap<[i32; 3], f32>,
     /// Water a second each working machine asks of its line.
@@ -50,6 +57,7 @@ impl MachineLive {
         self.pending_outputs.retain(|p| keep(p));
         self.seeds.retain(|p, _| keep(p));
         self.coil_due.retain(|p| keep(p));
+        self.burning.retain(|p, _| keep(p));
         self.loader_credit.retain(|p, _| keep(p));
         self.water_want.retain(|p, _| keep(p));
         self.water_short.retain(|p| keep(p));
@@ -112,8 +120,9 @@ fn draw_seed(tick: u64, pos: [i32; 3], rank: u32) -> u64 {
     tick.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (x << 40) ^ (z << 16) ^ (y << 8) ^ u64::from(rank)
 }
 
-/// Sends out one item left in the output slots of a machine, and keeps the machine on the list as
-/// long as some are left. `out` is the block in front, when it is on the same island.
+/// Sends out what is left in the output slots of a machine, and keeps the machine on the list as
+/// long as some are left: one item a step onto a belt, up to [`STORAGE_FLUSH`] into a chest or a
+/// Silo. `out` is the block in front, when it is on the same island.
 pub(crate) fn flush_output(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -122,17 +131,97 @@ pub(crate) fn flush_output(
     block_id: &str,
     out: Option<[i32; 3]>,
 ) {
-    let waiting = native_slots::peek_first_output(&*host, level, pos, block_id);
-    let (Some(out), Some((item, count))) = (out, waiting) else {
-        rt.live.pending_outputs.remove(&pos);
-        return;
-    };
-    let sent = emit_from_machine(host, level, rt, out, &item)
-        && native_slots::try_pull_one_output(host, level, pos, block_id).is_some();
-    if sent && count == 1 {
-        rt.live.pending_outputs.remove(&pos);
-    } else {
+    let into_storage = out
+        .and_then(|out| level.block(&*host, out))
+        .is_some_and(|block| recipes::is_storage_block(&block.id(&*host)));
+    for _ in 0..if into_storage { STORAGE_FLUSH } else { 1 } {
+        let waiting = native_slots::peek_first_output(&*host, level, pos, block_id);
+        let (Some(out), Some((item, _))) = (out, waiting) else {
+            break;
+        };
+        if !emit_from_machine(host, level, rt, out, &item)
+            || native_slots::try_pull_one_output(host, level, pos, block_id).is_none()
+        {
+            break;
+        }
+    }
+    if out.is_some() && native_slots::peek_first_output(&*host, level, pos, block_id).is_some() {
         rt.live.pending_outputs.insert(pos);
+    } else {
+        rt.live.pending_outputs.remove(&pos);
+    }
+}
+
+/// True when the block at `pos` is a machine that hands its products to `to`: it has output slots
+/// and faces that way.
+fn unloads_into(host: &dyn Host, level: LevelRef, pos: [i32; 3], to: [i32; 3]) -> bool {
+    level.block(host, pos).is_some_and(|block| {
+        native_slots::slot_layout(&block.id(host)).is_some_and(|slots| !slots.outputs.is_empty())
+    }) && level
+        .block_property(host, pos, "facing")
+        .and_then(|facing| front_of(pos, &facing))
+        == Some(to)
+}
+
+/// True when a Loader at `from` can hand items to the block at `pos`: a belt that does not come
+/// back at it, a storage block, or a machine that is not unloading into it.
+fn takes_from_loader(host: &dyn Host, level: LevelRef, pos: [i32; 3], from: [i32; 3]) -> bool {
+    let Some(id) = level.block(host, pos).map(|block| block.id(host)) else {
+        return false;
+    };
+    if recipes::is_belt_block(&id) {
+        return level
+            .block_property(host, pos, "facing")
+            .is_none_or(|facing| front_of(pos, &facing) != Some(from));
+    }
+    let is_fed = native_slots::slot_layout(&id)
+        .is_some_and(|slots| !slots.inputs.is_empty() || slots.fuel.is_some());
+    recipes::is_storage_block(&id)
+        || matches!(
+            id.as_str(),
+            "baf2:homestead_core"
+                | "baf2:star_forge"
+                | "baf2:forge_hopper"
+                | "baf2:collider"
+                | "baf2:reactor_port"
+        )
+        || (is_fed && !unloads_into(host, level, pos, from))
+}
+
+/// The way a Loader against the output of a machine must face to carry its products away, or `None`
+/// when it already does. It may be put down any way round: `unloads` and `takes` say what the
+/// neighbour in a direction does.
+pub(crate) fn loader_turn(
+    facing: &str,
+    unloads: impl Fn(&str) -> bool,
+    takes: impl Fn(&str) -> bool,
+) -> Option<&'static str> {
+    let away_from_a_source = |side: &str| !unloads(side) && unloads(crate::opposite_facing(side));
+    let source = SIDES.into_iter().find(|side| unloads(side))?;
+    if away_from_a_source(facing) || (!unloads(facing) && takes(facing)) {
+        return None;
+    }
+    let away = crate::opposite_facing(source);
+    let ways = [away, crate::left_facing(away), crate::right_facing(away)];
+    ways.into_iter()
+        .find(|side| !unloads(side) && takes(side))
+        .or_else(|| ways.into_iter().find(|side| unloads(facing) && !unloads(side)))
+}
+
+/// Turns the Loader at `pos` round when it stands against the output of a machine the wrong way.
+pub(crate) fn settle_loader(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], block_id: &str) {
+    let turn = {
+        let host: &dyn Host = &*host;
+        let facing = level.block_property(host, pos, "facing").unwrap_or_else(|| "east".to_owned());
+        let beside = |side: &str| front_of(pos, side);
+        loader_turn(
+            &facing,
+            |side| beside(side).is_some_and(|p| unloads_into(host, level, p, pos)),
+            |side| beside(side).is_some_and(|p| takes_from_loader(host, level, p, pos)),
+        )
+    };
+    if let Some(facing) = turn {
+        crate::turn_block(host, level, pos, block_id, facing);
     }
 }
 
@@ -169,7 +258,8 @@ pub(crate) fn burn_step(
     block_id: &str,
 ) -> bool {
     let spent = rt.persisted.machine_slots.get(&pos).is_none_or(|m| m.burn_ticks == 0);
-    if spent && let Some((_, ticks, _)) = native_slots::consume_one_fuel(host, level, pos, block_id) {
+    if spent && let Some((fuel, ticks, _)) = native_slots::consume_one_fuel(host, level, pos, block_id) {
+        rt.live.burning.insert(pos, fuel);
         rt.persisted.machine_slots.entry(pos).or_default().burn_ticks = ticks;
         rt.dirty = true;
     }
@@ -179,6 +269,18 @@ pub(crate) fn burn_step(
     }
     m.burn_ticks = m.burn_ticks.saturating_sub(STEP_TICKS);
     true
+}
+
+/// Puts the fire of a burner out and returns the piece of fuel that was on it. After a restart the
+/// piece is told by what is left of it: only Coal burns longer than a log.
+pub(crate) fn put_out_fire(rt: &mut FactoryRuntime, pos: [i32; 3]) -> Option<String> {
+    let known = rt.live.burning.remove(&pos);
+    let left = std::mem::take(&mut rt.persisted.machine_slots.get_mut(&pos)?.burn_ticks);
+    if left == 0 {
+        return None;
+    }
+    let log = recipes::burner_fuel_ticks("minecraft:oak_log").unwrap_or(0);
+    known.or_else(|| (left > log).then(|| "minecraft:coal".to_owned()))
 }
 
 /// Puts one item a machine just made into its own fuel slot, up to [`recipes::FUEL_KEEP`]: a Burner
@@ -284,7 +386,7 @@ struct MachineOp {
 }
 
 /// What a processor makes from `input`: `(product, count, ticks, power per operation)`.
-fn product_of(
+pub(crate) fn product_of(
     rt: &FactoryRuntime,
     pos: [i32; 3],
     block_id: &str,
@@ -554,8 +656,32 @@ pub(crate) fn has_open_sky(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> b
     true
 }
 
+/// True when nothing at all lies under `pos`, down to the bottom of the island's volume.
+fn is_over_void(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> bool {
+    (horizon_baf2_proto::ISLAND_BUILD_MIN_Y..pos[1]).rev().all(|y| {
+        level.block(host, [pos[0], y, pos[2]]).is_none_or(|kind| {
+            matches!(
+                kind.id(host).as_str(),
+                "" | "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+            )
+        })
+    })
+}
+
+/// Why a Sky Tap standing at `pos` cannot work there, or `None` when it can: it hangs over the
+/// void, with the sky open above it.
+pub(crate) fn sky_tap_misplaced(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> Option<&'static str> {
+    if !is_over_void(host, level, pos) {
+        Some("Place it over the void")
+    } else if !has_open_sky(host, level, pos) {
+        Some("Needs open sky above")
+    } else {
+        None
+    }
+}
+
 /// Runs a Sky Tap for one step and returns the power it drew (`D-BETA-06`: flushes post-restart
-/// output AND requires open sky above the block!).
+/// output AND requires the void below and open sky above the block!).
 pub(crate) fn run_sky_tap(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -567,7 +693,7 @@ pub(crate) fn run_sky_tap(
 ) -> f64 {
     const ID: &str = "baf2:sky_tap";
     flush_output(host, level, rt, pos, ID, out);
-    if !has_open_sky(&*host, level, pos) {
+    if sky_tap_misplaced(&*host, level, pos).is_some() {
         return 0.0;
     }
     let seed = *rt.live.seeds.entry(pos).or_insert_with(|| draw_seed(tick, pos, 0));
@@ -668,6 +794,40 @@ mod tests {
         assert!(is_night(24_000 * 3 + 13_000));
         assert_eq!(solar_power_per_s(false), 4);
         assert_eq!(solar_power_per_s(true), 2);
+    }
+
+    #[test]
+    fn a_loader_against_an_output_carries_its_products_away() {
+        // The machine stands to the west and hands its products over to the east.
+        let turn = |facing, takers: &[&str]| loader_turn(facing, |side| side == "west", |side| takers.contains(&side));
+        assert_eq!(turn("east", &[]), None, "already the right way round");
+        assert_eq!(turn("west", &[]), Some("east"), "it pushed back into the machine");
+        assert_eq!(turn("west", &["south"]), Some("south"), "towards what takes the products");
+        assert_eq!(turn("north", &["east"]), Some("east"));
+        assert_eq!(turn("south", &["south", "east"]), None, "a corner chosen on purpose stays");
+        // No machine around: a Loader keeps the way it was put down.
+        assert_eq!(loader_turn("west", |_| false, |_| true), None);
+        // Between two machines that feed each other, it carries from the first to the second.
+        let both = loader_turn("west", |side| side == "west", |side| side == "west" || side == "east");
+        assert_eq!(both, Some("east"));
+    }
+
+    #[test]
+    fn a_fire_put_out_gives_its_fuel_back() {
+        let pos = [3, 65, 3];
+        let mut rt = FactoryRuntime::default();
+        assert_eq!(put_out_fire(&mut rt, pos), None, "no machine");
+        rt.persisted.machine_slots.entry(pos).or_default().burn_ticks = 40;
+        rt.live.burning.insert(pos, "minecraft:oak_log".to_owned());
+        assert_eq!(put_out_fire(&mut rt, pos).as_deref(), Some("minecraft:oak_log"));
+        assert_eq!(rt.persisted.machine_slots[&pos].burn_ticks, 0);
+        assert_eq!(put_out_fire(&mut rt, pos), None, "only once");
+        // After a restart, what is left of the fire tells Coal from a log.
+        let log = recipes::burner_fuel_ticks("minecraft:oak_log").unwrap();
+        rt.persisted.machine_slots.get_mut(&pos).unwrap().burn_ticks = log + 10;
+        assert_eq!(put_out_fire(&mut rt, pos).as_deref(), Some("minecraft:coal"));
+        rt.persisted.machine_slots.get_mut(&pos).unwrap().burn_ticks = log;
+        assert_eq!(put_out_fire(&mut rt, pos), None);
     }
 
     #[test]

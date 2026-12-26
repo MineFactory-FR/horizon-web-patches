@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Coffres du Wild : vous choisissez ce que vous gardez
 ---

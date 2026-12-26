@@ -659,6 +659,126 @@ pub fn capture_slot_snapshot(
     capture_slot_snapshot_full(host, level, slot).snapshot
 }
 
+/// Captures full-column (`Y ∈ [-64..=319]`) non-air wipe runs across a specific subset of chunks
+/// inside `slot`, strictly clamped to `slot.bounds_xz()`. Used by [`IslandLoadJob`] to guarantee
+/// zero residual blocks or BlockEntities from any prior tenant before restoring an island.
+pub fn capture_chunks_wipe_runs(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    slot: SlotCoord,
+    chunks: &[[i32; 2]],
+) -> Vec<VoxelRun> {
+    let (min_x, max_x, min_z, max_z) = slot.bounds_xz();
+    let [ax, _, az] = slot.anchor();
+    let mut wipe_runs: Vec<VoxelRun> = Vec::new();
+
+    for &[cx, cz] in chunks {
+        let Some(chunk) = host.chunk(level, [cx, cz]) else {
+            continue;
+        };
+        let Some(sections) = chunk.sections(host) else {
+            continue;
+        };
+        let chunk_min_x = (cx * 16).max(min_x);
+        let chunk_max_x = (cx * 16 + 15).min(max_x);
+        let chunk_min_z = (cz * 16).max(min_z);
+        let chunk_max_z = (cz * 16 + 15).min(max_z);
+        if chunk_min_x > chunk_max_x || chunk_min_z > chunk_max_z {
+            continue;
+        }
+
+        let relevant: Vec<&mod_api::SectionData> = sections
+            .iter()
+            .filter(|s| {
+                if s.non_empty_blocks == 0 || s.blocks.len() != 4096 {
+                    return false;
+                }
+                let sy0 = s.y * 16;
+                let sy1 = sy0 + 15;
+                sy1 >= WORLD_MIN_Y && sy0 <= WORLD_MAX_Y
+            })
+            .collect();
+        if relevant.is_empty() {
+            continue;
+        }
+
+        let sec_non_air: Vec<Vec<bool>> = relevant
+            .iter()
+            .map(|s| {
+                s.block_palette
+                    .iter()
+                    .map(|st| !is_air_state(st))
+                    .collect()
+            })
+            .collect();
+
+        for wz in chunk_min_z..=chunk_max_z {
+            let lz = (wz - cz * 16) as usize;
+            let dz = (wz - az) as i16;
+            for wx in chunk_min_x..=chunk_max_x {
+                let lx = (wx - cx * 16) as usize;
+                let dx = (wx - ax) as i16;
+                let mut cur: Option<VoxelRun> = None;
+
+                for (si, sec) in relevant.iter().enumerate() {
+                    let sy_base = sec.y * 16;
+                    let y_lo = (WORLD_MIN_Y - sy_base).max(0) as usize;
+                    let y_hi = (WORLD_MAX_Y - sy_base).min(15) as usize;
+                    let non_air_map = &sec_non_air[si];
+
+                    for ly in y_lo..=y_hi {
+                        let cell_idx = (ly << 8) | (lz << 4) | lx;
+                        let local_pi = sec.blocks[cell_idx] as usize;
+                        let is_solid = non_air_map.get(local_pi).copied().unwrap_or(false);
+                        let wy = sy_base + ly as i32;
+
+                        match (cur.as_mut(), is_solid) {
+                            (Some(wr), true)
+                                if i32::from(wr.y) + i32::from(wr.height) == wy
+                                    && wr.height < u16::MAX =>
+                            {
+                                wr.height += 1;
+                            }
+                            (Some(_), true) => {
+                                if let Some(done) = cur.take() {
+                                    wipe_runs.push(done);
+                                }
+                                cur = Some(VoxelRun {
+                                    dx,
+                                    y: wy as i16,
+                                    dz,
+                                    height: 1,
+                                    block_idx: 0,
+                                });
+                            }
+                            (None, true) => {
+                                cur = Some(VoxelRun {
+                                    dx,
+                                    y: wy as i16,
+                                    dz,
+                                    height: 1,
+                                    block_idx: 0,
+                                });
+                            }
+                            (Some(_), false) => {
+                                if let Some(done) = cur.take() {
+                                    wipe_runs.push(done);
+                                }
+                            }
+                            (None, false) => {}
+                        }
+                    }
+                }
+                if let Some(done) = cur.take() {
+                    wipe_runs.push(done);
+                }
+            }
+        }
+    }
+
+    wipe_runs
+}
+
 /// Converts a slice of relative `VoxelRun`s into a `BlockEdit` translated to `slot`.
 pub fn build_restore_block_edit(
     host: &dyn ServerHost,
@@ -872,12 +992,17 @@ pub fn build_fresh_starter_snapshot() -> IslandVoxelSnapshot {
 /// Phase of a budgeted dynamic island load job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadJobPhase {
-    /// Waiting for central 3×3 spawn chunks (`dx,dz ∈ -24..=24`) to become `Ready`.
+    /// Waiting for central 3×3 spawn chunks (`dx,dz ∈ -24..=24`, plus optional focus chunks) to become `Ready`.
     WaitingSpawnChunks,
+    /// Wiping any unexpected residual non-air blocks found in spawn chunks before restoring.
+    WipingResidualSpawnRuns,
     /// Writing central spawn chunks so players can land immediately.
     WritingSpawnRuns,
-    /// Waiting for remaining chunks referenced by the snapshot to become `Ready`.
+    /// Waiting for remaining chunks of the 12×12 cell (write chunks with `generate=true`,
+    /// untouched outer chunks with `generate=false` so empty void chunks are never generated).
     WaitingOuterChunks,
+    /// Wiping any unexpected residual non-air blocks found in outer chunks of the cell before restoring.
+    WipingResidualOuterRuns,
     /// Writing outer runs & bridges in `<= 5 ms/tick` batches.
     WritingOuterRuns,
     /// Restoring all `BlockEntity` NBT payloads (`block_entity_replace_data`).
@@ -890,6 +1015,9 @@ pub enum LoadJobPhase {
 /// `ChunkRequestTicket`s (ZERO permanent `/forceload`) and `host.edit_blocks`.
 ///
 /// Safety guarantees (`P0-03`, `P0-04`, `P0-06`):
+/// - Verifies BOTH spawn chunks and all remaining outer chunks of the 12×12 cell are pure void
+///   (wiping any unexpected residual blocks & BlockEntities to `minecraft:air` first) so a prior
+///   tenant's island can NEVER superimpose onto a newly loaded island even if `.mca` caches survived.
 /// - Restores central spawn `BlockEntities` BEFORE setting `spawn_ready = true` (zero empty chests/overwrites).
 /// - Holds `pending_logic` & `voxel_machine_blocks` until ALL chunks & BlockEntities are restored
 ///   so `server_tick` never reads air and deletes Reactors/Pipes/Tanks/Belt items mid-load.
@@ -909,8 +1037,13 @@ pub struct IslandLoadJob {
     outer_cursor: usize,
     outer_block_entities: Vec<SavedBlockEntity>,
     outer_be_cursor: usize,
+    spawn_chunks: Vec<[i32; 2]>,
     pending_spawn_chunks: Vec<[i32; 2]>,
-    pending_outer_chunks: Vec<[i32; 2]>,
+    outer_chunks: Vec<[i32; 2]>,
+    pending_outer_write_chunks: Vec<[i32; 2]>,
+    pending_outer_scan_chunks: Vec<[i32; 2]>,
+    residual_wipe_runs: Vec<VoxelRun>,
+    residual_wipe_cursor: usize,
     tickets: Vec<ChunkRequestTicket>,
     edit_retries: u32,
     entities_prepurged: bool,
@@ -953,6 +1086,7 @@ impl IslandLoadJob {
         priority_local_xz: Option<[i32; 2]>,
     ) -> Self {
         let [ax, _, az] = slot.anchor();
+        let (min_cx, max_cx, min_cz, max_cz) = slot.chunk_bounds();
         let center_cx = ax.div_euclid(16);
         let center_cz = az.div_euclid(16);
 
@@ -960,18 +1094,21 @@ impl IslandLoadJob {
         let mut outer_runs = Vec::new();
         let mut spawn_block_entities = Vec::new();
         let mut outer_block_entities = Vec::new();
-        let mut outer_chunk_set: HashSet<[i32; 2]> = HashSet::new();
+        let mut outer_write_chunk_set: HashSet<[i32; 2]> = HashSet::new();
         let mut spawn_chunk_set: HashSet<[i32; 2]> = HashSet::new();
 
         for dcx in -1..=1 {
             for dcz in -1..=1 {
-                spawn_chunk_set.insert([center_cx + dcx, center_cz + dcz]);
+                let cx = center_cx + dcx;
+                let cz = center_cz + dcz;
+                if cx >= min_cx && cx <= max_cx && cz >= min_cz && cz <= max_cz {
+                    spawn_chunk_set.insert([cx, cz]);
+                }
             }
         }
         if let Some([dx, dz]) = priority_local_xz {
             let clamped_dx = dx.clamp(ISLAND_CELL_MIN_OFFSET, ISLAND_CELL_MAX_OFFSET);
             let clamped_dz = dz.clamp(ISLAND_CELL_MIN_OFFSET, ISLAND_CELL_MAX_OFFSET);
-            let (min_cx, max_cx, min_cz, max_cz) = slot.chunk_bounds();
             let focus_cx = (ax + clamped_dx).div_euclid(16);
             let focus_cz = (az + clamped_dz).div_euclid(16);
             for dcx in -1..=1 {
@@ -992,7 +1129,7 @@ impl IslandLoadJob {
             if spawn_chunk_set.contains(&cp) {
                 spawn_runs.push(r);
             } else {
-                outer_chunk_set.insert(cp);
+                outer_write_chunk_set.insert(cp);
                 outer_runs.push(r);
             }
         }
@@ -1003,15 +1140,38 @@ impl IslandLoadJob {
             if spawn_chunk_set.contains(&cp) {
                 spawn_block_entities.push(be);
             } else {
-                outer_chunk_set.insert(cp);
+                outer_write_chunk_set.insert(cp);
                 outer_block_entities.push(be);
             }
         }
 
-        let mut pending_spawn_chunks: Vec<[i32; 2]> = spawn_chunk_set.into_iter().collect();
-        pending_spawn_chunks.sort_unstable();
-        let mut pending_outer_chunks: Vec<[i32; 2]> = outer_chunk_set.into_iter().collect();
-        pending_outer_chunks.sort_unstable();
+        // Partition ALL 144 chunks of the 192×192 cell into disjoint spawn vs outer sets so even a
+        // small T1 starter island scans & wipes any leftover outer blocks from a prior tenant.
+        let mut pending_outer_scan_chunks = Vec::new();
+        for cz in min_cz..=max_cz {
+            for cx in min_cx..=max_cx {
+                let cp = [cx, cz];
+                if !spawn_chunk_set.contains(&cp) && !outer_write_chunk_set.contains(&cp) {
+                    pending_outer_scan_chunks.push(cp);
+                }
+            }
+        }
+
+        let mut spawn_chunks: Vec<[i32; 2]> = spawn_chunk_set.into_iter().collect();
+        spawn_chunks.sort_unstable();
+        let pending_spawn_chunks = spawn_chunks.clone();
+
+        let mut pending_outer_write_chunks: Vec<[i32; 2]> =
+            outer_write_chunk_set.into_iter().collect();
+        pending_outer_write_chunks.sort_unstable();
+        pending_outer_scan_chunks.sort_unstable();
+
+        let mut outer_chunks = Vec::with_capacity(
+            pending_outer_write_chunks.len() + pending_outer_scan_chunks.len(),
+        );
+        outer_chunks.extend_from_slice(&pending_outer_write_chunks);
+        outer_chunks.extend_from_slice(&pending_outer_scan_chunks);
+        outer_chunks.sort_unstable();
 
         Self {
             island_id,
@@ -1027,8 +1187,13 @@ impl IslandLoadJob {
             outer_cursor: 0,
             outer_block_entities,
             outer_be_cursor: 0,
+            spawn_chunks,
             pending_spawn_chunks,
-            pending_outer_chunks,
+            outer_chunks,
+            pending_outer_write_chunks,
+            pending_outer_scan_chunks,
+            residual_wipe_runs: Vec::new(),
+            residual_wipe_cursor: 0,
             tickets: Vec::new(),
             edit_retries: 0,
             entities_prepurged: false,
@@ -1044,6 +1209,48 @@ impl IslandLoadJob {
             self.pending_logic.take(),
             std::mem::take(&mut self.voxel_machine_blocks),
         )
+    }
+
+    /// Steps budgeted residual air-wipe batches inside `IO_TICK_BUDGET`.
+    /// Returns `true` when every residual run has been wiped cleanly.
+    fn step_residual_wipe(
+        &mut self,
+        host: &mut dyn ServerHost,
+        start: Instant,
+        stage_label: &str,
+    ) -> bool {
+        while self.residual_wipe_cursor < self.residual_wipe_runs.len() {
+            let end = (self.residual_wipe_cursor + MAX_RUNS_PER_BATCH)
+                .min(self.residual_wipe_runs.len());
+            if let Some(edit) = build_wipe_block_edit(
+                &*host,
+                self.slot,
+                &self.residual_wipe_runs[self.residual_wipe_cursor..end],
+            ) && !edit.runs.is_empty()
+                && let Err(err) = host.edit_blocks(DIM_ISLANDS, &edit)
+            {
+                self.edit_retries += 1;
+                log::warn!(
+                    "baf2 island_store: edit_blocks residual {stage_label} wipe failed for {} (attempt {}/{}): {err}",
+                    self.island_id,
+                    self.edit_retries,
+                    MAX_EDIT_RETRIES
+                );
+                if self.edit_retries < MAX_EDIT_RETRIES {
+                    return false;
+                }
+                self.edit_retries = 0;
+            } else {
+                self.edit_retries = 0;
+            }
+            self.residual_wipe_cursor = end;
+            if start.elapsed() >= IO_TICK_BUDGET {
+                return false;
+            }
+        }
+        self.residual_wipe_runs.clear();
+        self.residual_wipe_cursor = 0;
+        true
     }
 
     /// Steps this load job inside `Hooks::level_tick_post` on `DIM_ISLANDS`.
@@ -1077,10 +1284,35 @@ impl IslandLoadJob {
                     let _ = purge_slot_non_player_entities(host, level, self.slot);
                     self.entities_prepurged = true;
                 }
-                self.phase = LoadJobPhase::WritingSpawnRuns;
+                let residual =
+                    capture_chunks_wipe_runs(&*host, level, self.slot, &self.spawn_chunks);
+                if !residual.is_empty() {
+                    let blocks: u32 = residual.iter().map(|r| u32::from(r.height)).sum();
+                    log::warn!(
+                        "baf2 island_store: detected {} residual non-air block(s) in spawn chunks of slot ({},{}) before loading {} — wiping before restore",
+                        blocks,
+                        self.slot.x,
+                        self.slot.z,
+                        self.island_id
+                    );
+                    self.residual_wipe_runs = residual;
+                    self.residual_wipe_cursor = 0;
+                    self.edit_retries = 0;
+                    self.phase = LoadJobPhase::WipingResidualSpawnRuns;
+                } else {
+                    self.phase = LoadJobPhase::WritingSpawnRuns;
+                }
             } else {
                 return false;
             }
+        }
+
+        if self.phase == LoadJobPhase::WipingResidualSpawnRuns {
+            if !self.step_residual_wipe(host, start, "spawn") {
+                return false;
+            }
+            let _ = purge_slot_non_player_entities(host, level, self.slot);
+            self.phase = LoadJobPhase::WritingSpawnRuns;
         }
 
         if self.phase == LoadJobPhase::WritingSpawnRuns {
@@ -1137,7 +1369,7 @@ impl IslandLoadJob {
             // Spawn chunks + spawn BlockEntities are done -> release spawn tickets before outer batch
             self.release_tickets(host);
             self.spawn_ready = true;
-            if self.outer_runs.is_empty() && self.pending_outer_chunks.is_empty() {
+            if self.outer_chunks.is_empty() {
                 self.phase = LoadJobPhase::RestoringBlockEntities;
             } else {
                 self.phase = LoadJobPhase::WaitingOuterChunks;
@@ -1145,26 +1377,78 @@ impl IslandLoadJob {
         }
 
         if self.phase == LoadJobPhase::WaitingOuterChunks {
-            // Request outer chunks with retry when global ticket quota is momentarily full (`P0-03`)
-            while let Some(&cp) = self.pending_outer_chunks.last() {
-                if let Some(t) = level.request_chunk(host, cp, controller, true) {
-                    self.tickets.push(t);
-                    self.pending_outer_chunks.pop();
+            // Pace chunk requests (`<= MAX_CONCURRENT_TICKETS_PER_JOB`/tick) with graceful retry (`P0-03`).
+            // Write chunks use `generate = true`; untouched outer cell chunks use `generate = false`
+            // so clean void chunks stay absent on disk while any residual `.mca` chunks are detected!
+            let mut requested_this_tick = 0usize;
+            while requested_this_tick < MAX_CONCURRENT_TICKETS_PER_JOB {
+                if let Some(&cp) = self.pending_outer_write_chunks.last() {
+                    if let Some(t) = level.request_chunk(host, cp, controller, true) {
+                        self.tickets.push(t);
+                        self.pending_outer_write_chunks.pop();
+                        requested_this_tick += 1;
+                    } else {
+                        return false;
+                    }
+                } else if let Some(&cp) = self.pending_outer_scan_chunks.last() {
+                    if let Some(t) = level.request_chunk(host, cp, controller, false) {
+                        self.tickets.push(t);
+                        self.pending_outer_scan_chunks.pop();
+                        requested_this_tick += 1;
+                    } else {
+                        return false;
+                    }
                 } else {
-                    return false;
+                    break;
                 }
+            }
+            if !self.pending_outer_write_chunks.is_empty()
+                || !self.pending_outer_scan_chunks.is_empty()
+            {
+                return false;
             }
             let all_ready = self.tickets.iter().all(|t| {
                 matches!(
                     t.state(&*host),
-                    Some(ChunkTicketState::Ready | ChunkTicketState::Absent)
+                    Some(ChunkTicketState::Ready | ChunkTicketState::Absent) | None
                 )
             });
             if all_ready {
                 let _ = purge_slot_non_player_entities(host, level, self.slot);
-                self.phase = LoadJobPhase::WritingOuterRuns;
+                let residual =
+                    capture_chunks_wipe_runs(&*host, level, self.slot, &self.outer_chunks);
+                if !residual.is_empty() {
+                    let blocks: u32 = residual.iter().map(|r| u32::from(r.height)).sum();
+                    log::warn!(
+                        "baf2 island_store: detected {} residual non-air block(s) in outer chunks of slot ({},{}) before loading {} — wiping before restore",
+                        blocks,
+                        self.slot.x,
+                        self.slot.z,
+                        self.island_id
+                    );
+                    self.residual_wipe_runs = residual;
+                    self.residual_wipe_cursor = 0;
+                    self.edit_retries = 0;
+                    self.phase = LoadJobPhase::WipingResidualOuterRuns;
+                } else if self.outer_runs.is_empty() {
+                    self.phase = LoadJobPhase::RestoringBlockEntities;
+                } else {
+                    self.phase = LoadJobPhase::WritingOuterRuns;
+                }
             } else {
                 return false;
+            }
+        }
+
+        if self.phase == LoadJobPhase::WipingResidualOuterRuns {
+            if !self.step_residual_wipe(host, start, "outer") {
+                return false;
+            }
+            let _ = purge_slot_non_player_entities(host, level, self.slot);
+            if self.outer_runs.is_empty() {
+                self.phase = LoadJobPhase::RestoringBlockEntities;
+            } else {
+                self.phase = LoadJobPhase::WritingOuterRuns;
             }
         }
 
@@ -1667,5 +1951,72 @@ mod tests {
         );
         assert_eq!(focused.outer_runs.len(), 1);
         assert!(focused.spawn_runs.iter().any(|r| r.dx == 78 && r.dz == -64));
+    }
+
+    #[test]
+    fn load_job_partitions_all_144_slot_chunks_for_residual_wipe_even_on_t1_starter() {
+        let starter = build_fresh_starter_snapshot();
+        let slot = SlotCoord::new(-1, 0);
+        let job = IslandLoadJob::with_deferred_logic(
+            "isl-t1".into(),
+            slot,
+            starter,
+            None,
+            Vec::new(),
+        );
+
+        // Even a fresh T1 starter (no outer_runs) MUST still schedule every remaining chunk of the
+        // 12x12 slot in `pending_outer_scan_chunks` (generate=false) so residual blocks from a
+        // prior T5+ tenant on the same slot can never survive into the next voxel checkpoint.
+        assert!(job.outer_runs.is_empty());
+        assert!(job.pending_outer_write_chunks.is_empty());
+        assert_eq!(job.spawn_chunks.len(), 9);
+        assert_eq!(job.outer_chunks.len(), 135);
+        assert_eq!(job.pending_outer_scan_chunks.len(), 135);
+        assert_eq!(job.spawn_chunks.len() + job.outer_chunks.len(), 144);
+
+        let spawn_set: HashSet<[i32; 2]> = job.spawn_chunks.iter().copied().collect();
+        let outer_set: HashSet<[i32; 2]> = job.outer_chunks.iter().copied().collect();
+        assert!(
+            spawn_set.is_disjoint(&outer_set),
+            "spawn and outer chunk partitions must be strictly disjoint"
+        );
+
+        let (min_cx, max_cx, min_cz, max_cz) = slot.chunk_bounds();
+        let mut expected_all = HashSet::new();
+        for cz in min_cz..=max_cz {
+            for cx in min_cx..=max_cx {
+                expected_all.insert([cx, cz]);
+            }
+        }
+        let union: HashSet<[i32; 2]> = spawn_set.union(&outer_set).copied().collect();
+        assert_eq!(union, expected_all, "partition must cover exact 144 chunks of slot with zero neighbor spill");
+
+        // Also verify focused load with outer runs keeps write vs scan queues strictly disjoint
+        let mut big = build_fresh_starter_snapshot();
+        big.runs.push(VoxelRun {
+            dx: 70,
+            y: 65,
+            dz: -70,
+            height: 1,
+            block_idx: 0,
+        });
+        let job_big = IslandLoadJob::with_deferred_logic_and_focus(
+            "isl-t5".into(),
+            slot,
+            big,
+            None,
+            Vec::new(),
+            Some([-70, 70]),
+        );
+        let write_set: HashSet<[i32; 2]> =
+            job_big.pending_outer_write_chunks.iter().copied().collect();
+        let scan_set: HashSet<[i32; 2]> =
+            job_big.pending_outer_scan_chunks.iter().copied().collect();
+        let spawn_big: HashSet<[i32; 2]> = job_big.spawn_chunks.iter().copied().collect();
+        assert!(write_set.is_disjoint(&scan_set));
+        assert!(write_set.is_disjoint(&spawn_big));
+        assert!(scan_set.is_disjoint(&spawn_big));
+        assert_eq!(write_set.len() + scan_set.len() + spawn_big.len(), 144);
     }
 }

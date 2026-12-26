@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Le titre reste visible pendant les annonces
 ---

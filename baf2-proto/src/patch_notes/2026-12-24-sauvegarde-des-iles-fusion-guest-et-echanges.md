@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Sauvegarde des îles, fusion Guest et échanges fiabilisés
 ---

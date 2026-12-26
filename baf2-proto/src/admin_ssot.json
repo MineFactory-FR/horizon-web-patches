@@ -94,6 +94,14 @@
       "staff_only": false
     },
     {
+      "id": "wilds_minimap",
+      "default_binding": "key.keyboard.m",
+      "label_i18n": "key.baf2_ui.wilds_minimap",
+      "category_i18n": "key.categories.baf2_ui",
+      "context": "in_game",
+      "staff_only": false
+    },
+    {
       "id": "admin_panel",
       "default_binding": "key.keyboard.v",
       "label_i18n": "key.baf2_ui.admin_panel",
@@ -168,6 +176,30 @@
       "staff_only": false
     },
     {
+      "extras_field": "mfTouchLeftHanded",
+      "page": "controls",
+      "label_i18n": "minefactory.options.touch_left_handed",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfTouchSensitivityPct",
+      "page": "controls",
+      "label_i18n": "minefactory.options.touch_sensitivity",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfTouchHudOpacityPct",
+      "page": "controls",
+      "label_i18n": "minefactory.options.touch_hud_opacity",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfTouchHaptics",
+      "page": "controls",
+      "label_i18n": "minefactory.options.touch_haptics",
+      "staff_only": false
+    },
+    {
       "extras_field": "mfHudWaila",
       "page": "pvp",
       "label_i18n": "minefactory.options.hud_waila",
@@ -189,6 +221,12 @@
       "extras_field": "mfHudWildsBadge",
       "page": "pvp",
       "label_i18n": "minefactory.options.hud_wilds_badge",
+      "staff_only": false
+    },
+    {
+      "extras_field": "mfHudWildsMinimap",
+      "page": "pvp",
+      "label_i18n": "minefactory.options.hud_wilds_minimap",
       "staff_only": false
     },
     {

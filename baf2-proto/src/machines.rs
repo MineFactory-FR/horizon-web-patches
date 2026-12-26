@@ -104,6 +104,24 @@ pub const ALL_MACHINE_CONTAINER_SPECS: &[MachineContainerSpec] = &[
     MachineContainerSpec { block_id: "baf2:coolant_mixer", menu_id: MENU_GEN_1, slots: 1, inputs: &[0], outputs: &[] },
 ];
 
+/// The slot a machine burns its fuel from. With a Coupler fitted, it shows the lightning bolt.
+pub fn fuel_slot_of(block_id: &str) -> Option<usize> {
+    match block_id {
+        "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln" => Some(1),
+        "baf2:burner_drill" | "baf2:tree_cutter" => Some(0),
+        _ => None,
+    }
+}
+
+/// True when slot `slot` of a machine with a Coupler takes no `item_id`: its fuel slot is out of
+/// use, and Coal it does not process has nothing to do among its ingredients either.
+pub fn coupled_slot_refuses(block_id: &str, slot: usize, item_id: &str) -> bool {
+    let is_coal = matches!(item_id, "minecraft:coal" | "minecraft:charcoal");
+    fuel_slot_of(block_id).is_some_and(|fuel| {
+        slot == fuel || (is_coal && crate::machine_rows_taking(block_id, item_id).next().is_none())
+    })
+}
+
 /// Exact native container slot coordinates `(x, y, is_output)` for each of the 7 vertical
 /// native Minecraft-style `176x196` (+ `152px` attached right drawer) machine menus.
 /// Single Source of Truth shared by `BlockEntityPart::screen`, `MenuPart::menu_screen`, and `machines.rs` rendering.
@@ -179,6 +197,9 @@ pub enum ModalKind {
     Achievements,
     /// The in-game journal of player-facing patch notes (`patch_notes`).
     PatchNotes,
+    /// Native social & moderation Player Profile modal opened by clicking a player name in chat
+    /// or running `/profile <player>` (includes RBAC-gated Staff/Admin tab for Mod/Admin).
+    PlayerProfile,
     /// Role-filtered in-game Staff & Admin Lab control panel (`ADR-0018`, strictly hidden from players).
     AdminPanel,
 }
@@ -300,7 +321,7 @@ pub fn waila_description(block_id: &str) -> &'static str {
         "baf2:burner_drill" => "Mines the deposit beneath it. Burns Coal, Charcoal or Logs: 1 Coal digs 8 ores.",
         "baf2:electric_drill" => "Electric drill (2s/ore, 8 W/s). Mines the deposit beneath it.",
         "baf2:deep_drill" => "High-speed drill (1s/ore, 24 W/s). Mines the deposit beneath it.",
-        "baf2:sky_tap" => "Pulls Raw Voltite, Gold and Diamonds from the open sky (12s, 6 W/s).",
+        "baf2:sky_tap" => "Pulls Raw Voltite, Gold and Diamonds from the sky (12s, 6 W/s). Works over the void only.",
         "baf2:crusher" => "Crushes raw ores into 2x Grit (+bonus). Accepts Power Couplers.",
         "baf2:shatter_mill" => "High-speed mill (1s, 24 W/s) yielding 3x Grit from raw ores.",
         "baf2:smelter" => "Smelts ores/grit into bars, sand into glass. Accepts Power Couplers.",

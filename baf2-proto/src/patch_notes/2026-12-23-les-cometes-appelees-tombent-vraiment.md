@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Les comètes appelées tombent vraiment
 ---

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: balance
 title: Machines : vitesses, carburants et rendements revus
 ---

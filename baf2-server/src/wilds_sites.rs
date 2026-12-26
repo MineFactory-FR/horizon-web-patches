@@ -8,7 +8,7 @@
 use std::f32::consts::TAU;
 use crate::wilds_kit::{self as k, AIR, Canvas, KEEP, MarkKind, Rng};
 use crate::wilds_plan::{Site, SiteKind, biome_tier, pick_ore};
-use crate::wilds_terrain::{self as t, Layout};
+use crate::wilds_terrain as t;
 
 /// The materials a biome builds with.
 #[derive(Clone, Copy)]
@@ -55,7 +55,8 @@ pub struct Ctx<'a> {
     pub biome: u8,
     pub tier: u8,
     pub rng: Rng,
-    pub layout: &'a Layout,
+    /// The top block of the ground of a column of the world.
+    pub ground: &'a dyn Fn(i32, i32) -> i32,
     pub site: &'a Site,
     pub style: Style,
 }
@@ -76,7 +77,7 @@ impl Ctx<'_> {
         for x in 0..c.sx {
             for z in 0..c.sz {
                 let (wx, wz) = self.world(c, x, z);
-                let h = self.layout.ground(wx, wz).round() as i32;
+                let h = (self.ground)(wx, wz);
                 c.set_ground(x, z, h - self.site.level + c.ground);
             }
         }
@@ -84,8 +85,8 @@ impl Ctx<'_> {
 }
 
 /// Builds the blocks of a place.
-pub fn build(site: &Site, seed: u64, layout: &Layout) -> Canvas {
-    let mut cx = Ctx { biome: site.biome, tier: biome_tier(site.biome), rng: Rng::new(seed), layout, site, style: style(site.biome) };
+pub fn build(site: &Site, seed: u64, ground: &dyn Fn(i32, i32) -> i32) -> Canvas {
+    let mut cx = Ctx { biome: site.biome, tier: biome_tier(site.biome), rng: Rng::new(seed), ground, site, style: style(site.biome) };
     match site.kind {
         SiteKind::Wonder { .. } => crate::wilds_wonders::build(&mut cx),
         SiteKind::Relay => relay(&mut cx),

@@ -7,7 +7,7 @@
 
 use crate::island_store::SlotCoord;
 use crate::{
-    FactoryRuntime, native_slots, next_tier_spec, power_capacity_for_slot, reactor, recipes,
+    DIM_ISLANDS, FactoryRuntime, machine_ops, native_slots, next_tier_spec, power_capacity_for_slot, reactor, recipes,
     slot_power_get, slot_power_net,
 };
 use horizon_baf2_proto::{
@@ -762,6 +762,25 @@ struct StoredStock {
     count: u32,
 }
 
+/// A tree of the island: the log of it to cut next.
+#[derive(Clone, Debug)]
+struct GuideTree {
+    log: [i32; 3],
+    /// What its logs give (`minecraft:oak_log`).
+    item_id: String,
+    /// A player already cut some of it.
+    started: bool,
+}
+
+/// A machine that brings a raw material in by itself, right now.
+#[derive(Clone, Debug)]
+struct GuideMaker {
+    pos: [i32; 3],
+    item_id: String,
+    /// The belt it unloads onto, where what it makes is to be found.
+    belt: Option<([i32; 3], String)>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct IslandGuideWorld {
     origin: [i32; 3],
@@ -772,6 +791,10 @@ struct IslandGuideWorld {
     blocks: Vec<([i32; 3], String)>,
     /// Existing stock in Silos, Dense Silos, Vanilla Chests/Barrels, Machine Outputs, Colliders & Reactors.
     storage: Vec<StoredStock>,
+    trees: Vec<GuideTree>,
+    /// A sapling of the island is growing into a tree.
+    tree_growing: bool,
+    makers: Vec<GuideMaker>,
     /// Set of burner/processor positions that already have fuel or coupler power.
     fueled_or_elec: HashSet<[i32; 3]>,
     /// Set of machine positions currently holding input items actively processing.
@@ -850,29 +873,46 @@ impl IslandGuideWorld {
             .collect()
     }
 
-    fn nearest_tree(&self) -> Option<[i32; 3]> {
-        self.blocks
+    /// The log to cut next, of any tree or of those that give `item_id`. A tree that is started
+    /// is cut down to its last log before the guide turns to another one, unless the player left it.
+    fn tree_to_cut(&self, item_id: Option<&str>) -> Option<[i32; 3]> {
+        const STILL_AT_IT_SQ: f64 = 20.0 * 20.0;
+        let away = |tree: &&GuideTree| {
+            let dist = self.dist_sq_to_player(tree.log);
+            (!(tree.started && dist <= STILL_AT_IT_SQ), dist)
+        };
+        self.trees
             .iter()
-            .filter(|(_, id)| id.ends_with("_log"))
-            .min_by(|(a, _), (b, _)| {
-                self.dist_sq_to_player(*a)
-                    .partial_cmp(&self.dist_sq_to_player(*b))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+            .filter(|tree| item_id.is_none_or(|item| tree.item_id == item))
+            .min_by(|a, b| {
+                let (a, b) = (away(a), away(b));
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
             })
-            .map(|(p, _)| *p)
+            .map(|tree| tree.log)
     }
 
-    /// SMART STORAGE PRIORITY: finds any Silo, Dense Silo, Chest, Barrel, Machine Output,
-    /// Collider, or Reactor holding `item_id` so advanced players are ALWAYS pointed straight
-    /// to their stored stock rather than sent back to punch trees or mine raw deposits!
-    fn find_stored_item(&self, item_id: &str) -> Option<&StoredStock> {
+    /// The nearest machine that brings `item_id` in by itself.
+    fn maker_of(&self, item_id: &str) -> Option<&GuideMaker> {
+        self.makers
+            .iter()
+            .filter(|maker| maker.item_id == item_id)
+            .min_by(|a, b| self.dist_sq_to_player(a.pos).total_cmp(&self.dist_sq_to_player(b.pos)))
+    }
+
+    /// Where `item_id` is in stock on the island (a Silo, a chest, the output of a machine): the
+    /// nearest place that holds `need` of it, else the one that holds the most. What a machine is
+    /// still bringing in is [`Self::maker_of`]'s: its count moves all the time.
+    fn find_stored_item(&self, item_id: &str, need: u32) -> Option<&StoredStock> {
+        let is_maker = |pos: [i32; 3]| self.makers.iter().any(|maker| maker.pos == pos);
+        let rank = |stock: &StoredStock| {
+            (need.saturating_sub(stock.count), self.dist_sq_to_player(stock.pos))
+        };
         self.storage
             .iter()
-            .filter(|s| s.item_id == item_id && s.count > 0)
+            .filter(|s| s.item_id == item_id && s.count > 0 && !is_maker(s.pos))
             .min_by(|a, b| {
-                self.dist_sq_to_player(a.pos)
-                    .partial_cmp(&self.dist_sq_to_player(b.pos))
-                    .unwrap_or(std::cmp::Ordering::Equal)
+                let (a, b) = (rank(a), rank(b));
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
             })
     }
 
@@ -898,6 +938,9 @@ struct GuideStep {
     /// The step's English reading (`QuestStep::label_en`).
     label: String,
     step: QuestStep,
+    /// What this step is a step toward making, the nearest first: the bench or the machine that
+    /// makes one of these shows it first.
+    makes: Vec<String>,
 }
 
 impl GuideStep {
@@ -906,7 +949,13 @@ impl GuideStep {
             target,
             label: step.label_en(),
             step,
+            makes: Vec::new(),
         }
+    }
+
+    fn toward(mut self, item_id: &str) -> Self {
+        self.makes.push(item_id.to_owned());
+        self
     }
 
     fn at(target: [f64; 3], step: QuestStep) -> Self {
@@ -914,10 +963,18 @@ impl GuideStep {
     }
 
     /// Set `block` down where the player likes. A block that only works against another one
-    /// (`needs_a_neighbour`) gets no target either, but is not said to go anywhere.
+    /// (`needs_a_neighbour`) gets no target either, but is not said to go anywhere, and the Sky Tap
+    /// is said to go over the void.
     fn place(block: &str) -> Self {
         let step = QuestStep::new(StepVerb::Place, block);
-        Self::new(None, if needs_a_neighbour(block) { step } else { step.hint("anywhere") })
+        Self::new(
+            None,
+            match block {
+                "baf2:sky_tap" => step.hint("over_void"),
+                _ if needs_a_neighbour(block) => step,
+                _ => step.hint("anywhere"),
+            },
+        )
     }
 
     fn waypoint(&self) -> Option<QuestWaypoint3D> {
@@ -1066,8 +1123,39 @@ fn build_island_guide_world(
         }
     }
 
-    // 4. Bounded surface scan around island origin (±22) + player (±14) for Trees, Deposits,
-    //    Vanilla Chests/Barrels (reading all 27 slots!), Crafting Tables & Furnaces — strictly clamped to `slot`!
+    // 4. Every chest and barrel of the island, at any height, wherever its owner put it.
+    let (min_x, max_x, min_z, max_z) = slot.bounds_xz();
+    let (mid_x, mid_z) = (min_x + (max_x - min_x) / 2, min_z + (max_z - min_z) / 2);
+    let (low, high) = (
+        horizon_baf2_proto::ISLAND_BUILD_MIN_Y,
+        horizon_baf2_proto::ISLAND_BUILD_MAX_Y + 1,
+    );
+    for (x0, x1) in [(min_x, mid_x), (mid_x, max_x + 1)] {
+        for (z0, z1) in [(min_z, mid_z), (mid_z, max_z + 1)] {
+            for chest in level.block_entities(host, [x0, low, z0], [x1, high, z1]).unwrap_or_default() {
+                if !recipes::is_chest_block(&chest.id) || !seen_blocks.insert(chest.pos) {
+                    continue;
+                }
+                let mut held: BTreeMap<String, u32> = BTreeMap::new();
+                for s in 0..27u32 {
+                    if let Some((item, count)) = native_slots::read_slot(host, level, chest.pos, s) {
+                        *held.entry(item).or_default() += count;
+                    }
+                }
+                world.blocks.push((chest.pos, chest.id.clone()));
+                world.storage.extend(held.into_iter().map(|(item_id, count)| StoredStock {
+                    pos: chest.pos,
+                    source_id: chest.id.clone(),
+                    item_id,
+                    count,
+                }));
+            }
+        }
+    }
+
+    // 5. Bounded surface scan around island origin (±22) + player (±14) for Trees, Deposits,
+    //    Crafting Tables & Furnaces — strictly clamped to `slot`!
+    let mut logs: Vec<[i32; 3]> = Vec::new();
     let mut inspect_pos = |p: [i32; 3]| {
         if !slot.contains_xz(p) || !seen_blocks.insert(p) {
             return;
@@ -1084,40 +1172,20 @@ fn build_island_guide_world(
         {
             return;
         }
-        if bid.ends_with("_log")
-            || bid.ends_with("_deposit")
+        if crate::trees::is_tree_log(&bid) {
+            logs.push(p);
+        } else if bid.ends_with("_deposit")
             || matches!(
                 bid.as_str(),
                 "minecraft:crafting_table"
                     | "minecraft:furnace"
                     | "minecraft:blast_furnace"
-                    | "minecraft:chest"
-                    | "minecraft:trapped_chest"
-                    | "minecraft:barrel"
                     | "minecraft:water"
                     | "minecraft:wheat"
             )
         {
             world.blocks.push((p, bid.clone()));
-            if matches!(
-                bid.as_str(),
-                "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel"
-            ) {
-                let mut agg: BTreeMap<String, u32> = BTreeMap::new();
-                for s in 0..27u32 {
-                    if let Some((iid, cnt)) = native_slots::read_slot(host, level, p, s) {
-                        *agg.entry(iid).or_default() += cnt;
-                    }
-                }
-                for (iid, cnt) in agg {
-                    world.storage.push(StoredStock {
-                        pos: p,
-                        source_id: bid.clone(),
-                        item_id: iid,
-                        count: cnt,
-                    });
-                }
-            } else if matches!(bid.as_str(), "minecraft:furnace" | "minecraft:blast_furnace") {
+            if matches!(bid.as_str(), "minecraft:furnace" | "minecraft:blast_furnace") {
                 if let Some((iid, cnt)) = native_slots::read_slot(host, level, p, 2) {
                     world.storage.push(StoredStock {
                         pos: p,
@@ -1158,7 +1226,84 @@ fn build_island_guide_world(
         }
     }
 
+    find_trees(host, level, rt, slot, logs, &mut world);
+    find_makers(host, level, rt, slot, &mut world);
     world
+}
+
+/// Tells the trees among the island's `logs`: those a player started to fell, then the nearest
+/// one of each wood. Logs that are part of a build are left alone.
+fn find_trees(
+    host: &dyn Host,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+    slot: SlotCoord,
+    mut logs: Vec<[i32; 3]>,
+    world: &mut IslandGuideWorld,
+) {
+    use crate::trees::{Cell, LevelView, TreeWorld, connected_logs, has_natural_leaves, log_item, lowest_log_over};
+    /// Groups of logs looked at in one pass: a house of logs is many of them.
+    const MAX_JUDGED: usize = 16;
+    let view = LevelView::new(host, level);
+    world.tree_growing = rt.trees.is_growing(slot);
+    for base in rt.trees.started(slot) {
+        if let Some((log, wood)) = lowest_log_over(&view, base) {
+            world.trees.push(GuideTree { log, item_id: log_item(wood), started: true });
+        }
+    }
+    logs.sort_by(|a, b| world.dist_sq_to_player(*a).total_cmp(&world.dist_sq_to_player(*b)));
+    let mut judged: HashSet<[i32; 3]> = HashSet::new();
+    let mut woods: HashSet<u8> = HashSet::new();
+    let mut looked_at = 0;
+    for log in logs {
+        let Cell::Log(wood) = view.cell(log) else { continue };
+        if looked_at == MAX_JUDGED {
+            break;
+        }
+        if woods.contains(&wood) || !judged.insert(log) {
+            continue;
+        }
+        looked_at += 1;
+        let mut tree = connected_logs(&view, log);
+        judged.extend(tree.iter().copied());
+        tree.push(log);
+        if has_natural_leaves(&view, &tree) {
+            woods.insert(wood);
+            world.trees.push(GuideTree { log, item_id: log_item(wood), started: false });
+        }
+    }
+}
+
+/// Finds the drills that dig and the Tree Cutters that cut on the island, with what they bring in.
+fn find_makers(host: &dyn Host, level: LevelRef, rt: &FactoryRuntime, slot: SlotCoord, world: &mut IslandGuideWorld) {
+    for (&pos, block_id) in rt.machines.iter().filter(|(pos, _)| slot.contains_xz(**pos)) {
+        let electric = matches!(block_id.as_str(), "baf2:electric_drill" | "baf2:deep_drill")
+            || machine_ops::coupler_level_at(rt, pos) > 0;
+        let runs = if electric { world.island_power >= 1.0 } else { world.fueled_or_elec.contains(&pos) };
+        if !runs {
+            continue;
+        }
+        let facing = || level.block_property(host, pos, "facing").unwrap_or_else(|| "east".to_owned());
+        let item_id = match block_id.as_str() {
+            "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill" => level
+                .block(host, [pos[0], pos[1] - 1, pos[2]])
+                .and_then(|under| recipes::deposit_to_raw_ore(&under.id(host)))
+                .map(str::to_owned),
+            "baf2:tree_cutter" => {
+                let behind = machine_ops::front_of(pos, crate::opposite_facing(&facing()));
+                match behind.map(|at| crate::trees::cutter_target(host, level, at)) {
+                    Some(crate::trees::CutterTarget::Tree(wood)) => Some(crate::trees::log_item(wood)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let Some(item_id) = item_id else { continue };
+        let belt = machine_ops::front_of(pos, &facing())
+            .and_then(|at| level.block(host, at).map(|k| (at, k.id(host))))
+            .filter(|(_, id)| recipes::is_belt_block(id));
+        world.makers.push(GuideMaker { pos, item_id, belt });
+    }
 }
 
 /// Mining pickaxe tier currently held in player's inventory (`0=none, 1=wood, 2=stone, 3=iron+`).
@@ -1291,13 +1436,23 @@ fn resolve_acquire_item_recursive(
     // 1. SMART STORAGE PRIORITY (Silo / Dense Silo / Chest / Barrel / Machine Output / Collider / Reactor)
     // Checked BEFORE any crafting or raw gathering so advanced players NEVER get told to chop trees
     // or mine raw stone if they already stocked the item in a Silo or Chest!
-    if let Some(stock) = world.find_stored_item(item_id) {
+    if let Some(stock) = world.find_stored_item(item_id, deficit) {
         return Some(GuideStep::at(
             block_center(stock.pos),
             QuestStep::new(StepVerb::Take, item_id)
                 .times(deficit.min(stock.count))
                 .at(&stock.source_id),
         ));
+    }
+    // A drill already digs it, a Tree Cutter already cuts it: nobody goes back to the pickaxe.
+    if let Some(maker) = world.maker_of(item_id) {
+        let step = QuestStep::new(StepVerb::Collect, item_id).times(deficit);
+        return Some(match &maker.belt {
+            Some((belt, belt_id)) => {
+                GuideStep::at(block_center(*belt), step.at(belt_id).hint("right_click_belt"))
+            }
+            None => GuideStep::at(block_center(maker.pos), step.at(world.block_id_at(maker.pos))),
+        });
     }
 
     if !visited.insert(item_id.to_owned()) {
@@ -1306,7 +1461,9 @@ fn resolve_acquire_item_recursive(
 
     let result = resolve_acquire_item_inner(world, inv, item_id, deficit, depth, visited);
     visited.remove(item_id);
-    result
+    let is_made = BENCH_RECIPES.iter().any(|r| r.output_item == item_id)
+        || processor_source_for_item(item_id, world).is_some();
+    if is_made { result.map(|step| step.toward(item_id)) } else { result }
 }
 
 fn resolve_acquire_item_inner(
@@ -1371,15 +1528,12 @@ fn resolve_acquire_item_inner(
         if rec.bench == "minecraft:crafting_table" {
             // By hand ([K]) or at a table: the guide points at the table when there is one.
             let table = world.nearest_block(&["minecraft:crafting_table"]);
-            let target = table
-                .as_ref()
-                .map(|(p, _)| block_center(*p))
-                .unwrap_or_else(|| block_center([world.origin[0], world.origin[1] + 1, world.origin[2]]));
+            let target = table.as_ref().map(|(p, _)| block_center(*p));
             let mut step = QuestStep::new(StepVerb::Craft, item_id).times(deficit).hint("by_hand");
             if table.is_some() {
                 step = step.at("minecraft:crafting_table");
             }
-            return Some(GuideStep::at(target, step));
+            return Some(GuideStep::new(target, step));
         }
         if let Some((bpos, _)) = world.nearest_block(&[rec.bench]) {
             return Some(GuideStep::at(
@@ -1442,22 +1596,24 @@ fn resolve_acquire_item_inner(
     // 5. RAW GATHERING SOURCES (Trees, Infinite Island Deposits + Pickaxe Tier Gating, Wilds Drop Pad)
     match item_id {
         "minecraft:oak_log" | "minecraft:birch_log" | "minecraft:spruce_log" => {
-            let target = world
-                .nearest_tree()
-                .map(block_center)
-                .unwrap_or_else(|| block_center([world.origin[0] + 4, world.origin[1] + 2, world.origin[2] - 4]));
-            Some(GuideStep::at(target, QuestStep::new(StepVerb::Chop, "minecraft:oak_log").times(deficit)))
+            let chop = QuestStep::new(StepVerb::Chop, item_id).times(deficit);
+            let sapling = item_id.replace("_log", "_sapling");
+            Some(match world.tree_to_cut(Some(item_id)) {
+                Some(log) => GuideStep::at(block_center(log), chop),
+                None if world.tree_growing => GuideStep::new(None, chop.hint("growing_back")),
+                None if inv.get(&sapling).copied().unwrap_or(0) > 0 => {
+                    GuideStep::new(None, QuestStep::new(StepVerb::Place, &sapling).hint("on_dirt"))
+                }
+                None => GuideStep::new(None, chop),
+            })
         }
         "minecraft:cobblestone" => {
             if best_pickaxe_tier(inv) < 1
                 && let Some(sub) = resolve_acquire_item_recursive(world, inv, "minecraft:wooden_pickaxe", 1, depth + 1, visited) {
                     return Some(sub);
                 }
-            let target = world
-                .nearest_block(&["baf2:stone_deposit"])
-                .map(|(p, _)| block_center(p))
-                .unwrap_or_else(|| block_center([world.origin[0] - 5, world.origin[1] + 1, world.origin[2] + 2]));
-            Some(GuideStep::at(
+            let target = world.nearest_block(&["baf2:stone_deposit"]).map(|(p, _)| block_center(p));
+            Some(GuideStep::new(
                 target,
                 QuestStep::new(StepVerb::Mine, item_id).times(deficit).at("baf2:stone_deposit"),
             ))
@@ -1467,11 +1623,8 @@ fn resolve_acquire_item_inner(
                 && let Some(sub) = resolve_acquire_item_recursive(world, inv, "minecraft:wooden_pickaxe", 1, depth + 1, visited) {
                     return Some(sub);
                 }
-            let target = world
-                .nearest_block(&["baf2:coal_deposit"])
-                .map(|(p, _)| block_center(p))
-                .unwrap_or_else(|| block_center([world.origin[0] - 3, world.origin[1] + 1, world.origin[2] + 3]));
-            Some(GuideStep::at(
+            let target = world.nearest_block(&["baf2:coal_deposit"]).map(|(p, _)| block_center(p));
+            Some(GuideStep::new(
                 target,
                 QuestStep::new(StepVerb::Mine, item_id).times(deficit).at("baf2:coal_deposit"),
             ))
@@ -1481,11 +1634,8 @@ fn resolve_acquire_item_inner(
                 && let Some(sub) = resolve_acquire_item_recursive(world, inv, "minecraft:stone_pickaxe", 1, depth + 1, visited) {
                     return Some(sub);
                 }
-            let target = world
-                .nearest_block(&["baf2:iron_deposit"])
-                .map(|(p, _)| block_center(p))
-                .unwrap_or_else(|| block_center([world.origin[0] + 3, world.origin[1] + 1, world.origin[2] + 3]));
-            Some(GuideStep::at(
+            let target = world.nearest_block(&["baf2:iron_deposit"]).map(|(p, _)| block_center(p));
+            Some(GuideStep::new(
                 target,
                 QuestStep::new(StepVerb::Mine, item_id).times(deficit).at("baf2:iron_deposit"),
             ))
@@ -1501,11 +1651,8 @@ fn resolve_acquire_item_inner(
                     QuestStep::new(StepVerb::Mine, item_id).times(deficit).at("baf2:copper_deposit"),
                 ))
             } else {
-                let target = world
-                    .nearest_block(&["baf2:drop_pad"])
-                    .map(|(p, _)| block_center(p))
-                    .unwrap_or_else(|| block_center([world.origin[0], world.origin[1] + 1, world.origin[2]]));
-                Some(GuideStep::at(
+                let target = world.nearest_block(&["baf2:drop_pad"]).map(|(p, _)| block_center(p));
+                Some(GuideStep::new(
                     target,
                     QuestStep::new(StepVerb::Deploy, item_id).at("baf2:drop_pad").hint("copper_wilds"),
                 ))
@@ -1913,7 +2060,7 @@ fn resolve_quest_waypoint_recursive(
             }
             if inv.get("baf2:tree_cutter").copied().unwrap_or(0) > 0 {
                 return GuideStep::new(
-                    world.nearest_tree().map(block_center),
+                    world.tree_to_cut(None).map(block_center),
                     QuestStep::new(StepVerb::Place, "baf2:tree_cutter").hint("back_to_tree"),
                 );
             }
@@ -1941,7 +2088,7 @@ fn resolve_quest_waypoint_recursive(
                 return wp;
             }
             if let Some(hi) = q.highlight_item
-                && let Some(stock) = world.find_stored_item(hi)
+                && let Some(stock) = world.find_stored_item(hi, 1)
             {
                 return GuideStep::at(
                     block_center(stock.pos),
@@ -2048,6 +2195,7 @@ fn resolve_quest_waypoint_recursive(
         target: Some(core_pos),
         label: format!("Quest: {}", q.title),
         step: QuestStep::default(),
+        makes: Vec::new(),
     }
 }
 
@@ -2075,6 +2223,7 @@ pub fn build_quest_hud_and_waypoint(
     is_sandbox: bool,
     inv_counts: &BTreeMap<String, u32>,
     player_pos: [f64; 3],
+    level_is_islands: bool,
 ) -> (
     Option<ActiveQuestCard>,
     Option<ActiveQuestCard>,
@@ -2086,13 +2235,20 @@ pub fn build_quest_hud_and_waypoint(
     Vec<QuestChip>,
 ) {
     let prog = rt.slot_progress(slot);
-    let mut highlights: Vec<String> = Vec::new();
     let forge_order = crate::forge::current_order(&prog);
     let forge_chips = crate::forge::chips(&prog, inv_counts);
     let forge_reward_hint = forge_order.reward_hint();
     let (order_num, is_matter) = (forge_order.number, forge_order.matter);
 
     // 1. Build Island Guide World & resolve recursive 3D Waypoint
+    // Away from home, the guide still speaks of the island: it reads the island's own world, not
+    // the one the player stands in, and draws nothing there.
+    let at_home = level_is_islands && slot.contains_xz(player_pos.map(|v| v.floor() as i32));
+    let (level, player_pos) = if at_home {
+        (level, player_pos)
+    } else {
+        (host.level(DIM_ISLANDS).unwrap_or(level), slot.spawn_pos())
+    };
     let guide_world = build_island_guide_world(host, level, rt, slot, tier, player_pos);
     let next_main = crate::quests::current_main(&prog.quest_completed);
 
@@ -2102,7 +2258,7 @@ pub fn build_quest_hud_and_waypoint(
         let mut visited = HashSet::new();
         for chip in &forge_chips {
             if chip.have < chip.need {
-                if let Some(stock) = guide_world.find_stored_item(&chip.item_id) {
+                if let Some(stock) = guide_world.find_stored_item(&chip.item_id, chip.need - chip.have) {
                     forge_wp = Some(GuideStep::at(
                         block_center(stock.pos),
                         QuestStep::new(StepVerb::Take, &chip.item_id)
@@ -2146,6 +2302,9 @@ pub fn build_quest_hud_and_waypoint(
                     QuestStep::new(StepVerb::Deliver, "").at("baf2:forge_hopper").hint("forge_order"),
                 ))
     };
+
+    // What to make now comes before what the missions are about.
+    let mut highlights: Vec<String> = guide.as_ref().map(|w| w.makes.clone()).unwrap_or_default();
 
     // 2. Active Main Quest or Endless Forge Card (surfaces live recursive Next Step right in subtitle!)
     let main_card = if is_sandbox || next_main.is_none() {
@@ -2215,9 +2374,6 @@ pub fn build_quest_hud_and_waypoint(
     let next_side = crate::quests::current_side(&prog.quest_completed, tier);
 
     let side_card = next_side.map(|sq| {
-        if let Some(hi) = sq.highlight_item {
-            highlights.push(hi.to_owned());
-        }
         // The same live next step as the main quest; a quest the guide has no step for shows
         // its objective.
         let wp = resolve_quest_waypoint_recursive(
@@ -2227,6 +2383,8 @@ pub fn build_quest_hud_and_waypoint(
             &prog.quest_counts,
             sq,
         );
+        highlights.extend(wp.makes.iter().cloned());
+        highlights.extend(sq.highlight_item.map(str::to_owned));
         let subtitle = if wp.step.verb == StepVerb::Objective {
             sq.objective.to_owned()
         } else {
@@ -2257,7 +2415,7 @@ pub fn build_quest_hud_and_waypoint(
         main_card,
         side_card,
         highlights,
-        guide.as_ref().and_then(GuideStep::waypoint),
+        guide.as_ref().filter(|_| at_home).and_then(GuideStep::waypoint),
         order_num,
         is_matter,
         forge_reward_hint,
@@ -2410,12 +2568,16 @@ mod recursive_guide_tests {
             blocks: vec![
                 ([0, 65, 0], "baf2:homestead_core".into()),
                 ([-2, 65, -2], "minecraft:crafting_table".into()),
-                ([4, 65, -4], "minecraft:oak_log".into()),
                 ([-5, 64, 2], "baf2:stone_deposit".into()),
                 ([-3, 64, 3], "baf2:coal_deposit".into()),
                 ([3, 64, 3], "baf2:iron_deposit".into()),
                 ([0, 65, 4], "baf2:drop_pad".into()),
             ],
+            trees: vec![GuideTree {
+                log: [4, 65, -4],
+                item_id: "minecraft:oak_log".into(),
+                started: false,
+            }],
             ..Default::default()
         }
     }
@@ -2491,6 +2653,99 @@ mod recursive_guide_tests {
             QuestStep::new(StepVerb::Take, "minecraft:cobblestone").times(3).at("baf2:storage_silo")
         );
         assert_eq!(wp.target, Some(block_center([6, 65, 1])));
+    }
+
+    #[test]
+    fn a_tree_is_cut_to_its_last_log_before_the_next_one() {
+        let oak = |log, started| GuideTree { log, item_id: "minecraft:oak_log".into(), started };
+        let chop = |world: &IslandGuideWorld, inv: &BTreeMap<String, u32>| {
+            resolve_acquire_item_recursive(world, inv, "minecraft:oak_log", 4, 0, &mut HashSet::new()).unwrap()
+        };
+        let none = BTreeMap::new();
+        let mut world = starter_world();
+        // The player cut the foot of the tree on the left: what is left of it is higher up, and
+        // farther than the whole tree beside it.
+        world.player_pos = [3.5, 65.0, -3.5];
+        world.trees = vec![oak([2, 65, -4], false), oak([6, 67, -4], true)];
+        assert_eq!(chop(&world, &none).target, Some(block_center([6, 67, -4])));
+        // Left behind for good, it no longer holds the player back.
+        world.player_pos = [60.5, 65.0, -3.5];
+        world.trees.push(oak([58, 65, -4], false));
+        assert_eq!(chop(&world, &none).target, Some(block_center([58, 65, -4])));
+        // A birch is no oak: no log is ever pointed at where there is none.
+        world.trees = vec![GuideTree { log: [2, 65, -4], item_id: "minecraft:birch_log".into(), started: true }];
+        let bare = chop(&world, &none);
+        assert_eq!((bare.step.verb, bare.target), (StepVerb::Chop, None));
+        world.tree_growing = true;
+        assert_eq!(chop(&world, &none).step.hint, "growing_back");
+        world.tree_growing = false;
+        let with_sapling = BTreeMap::from([("minecraft:oak_sapling".to_owned(), 1)]);
+        assert_eq!(
+            chop(&world, &with_sapling).step,
+            QuestStep::new(StepVerb::Place, "minecraft:oak_sapling").hint("on_dirt")
+        );
+    }
+
+    #[test]
+    fn a_step_says_what_it_leads_to_the_nearest_first() {
+        let none = BTreeMap::new();
+        let step = resolve_acquire_item_recursive(
+            &starter_world(),
+            &none,
+            "baf2:machine_bench",
+            1,
+            0,
+            &mut HashSet::new(),
+        )
+        .unwrap();
+        // Logs to cut, for planks, for the bench: each of them is a thing to craft but the logs.
+        assert_eq!(step.makes.last().map(String::as_str), Some("baf2:machine_bench"));
+        assert!(step.makes.iter().all(|item| item != "minecraft:oak_log"), "{:?}", step.makes);
+        assert!(step.makes.len() > 1, "{:?}", step.makes);
+    }
+
+    #[test]
+    fn what_a_drill_digs_is_not_mined_by_hand() {
+        let inv = BTreeMap::from([("minecraft:wooden_pickaxe".to_owned(), 1)]);
+        let coal = |world: &IslandGuideWorld| {
+            resolve_acquire_item_recursive(world, &inv, "minecraft:coal", 10, 0, &mut HashSet::new()).unwrap()
+        };
+        let mut world = starter_world();
+        assert_eq!(coal(&world).step.verb, StepVerb::Mine);
+
+        // The drill's own output is a moving count: the step is to collect from it.
+        let drill = [-3, 65, 3];
+        world.blocks.push((drill, "baf2:burner_drill".into()));
+        world.makers.push(GuideMaker { pos: drill, item_id: "minecraft:coal".into(), belt: None });
+        world.storage.push(StoredStock {
+            pos: drill,
+            source_id: "baf2:burner_drill".into(),
+            item_id: "minecraft:coal".into(),
+            count: 1,
+        });
+        let at_drill = coal(&world);
+        assert_eq!(
+            at_drill.step,
+            QuestStep::new(StepVerb::Collect, "minecraft:coal").times(10).at("baf2:burner_drill")
+        );
+        assert_eq!(at_drill.target, Some(block_center(drill)));
+
+        // It unloads onto a belt: the Coal is there.
+        world.makers[0].belt = Some(([-2, 65, 3], "baf2:conveyor_belt".into()));
+        assert_eq!(coal(&world).target, Some(block_center([-2, 65, 3])));
+
+        // In stock, the place that has enough comes before a nearer one that has not.
+        for (pos, count) in [([1, 65, 2], 3), ([12, 70, 9], 64)] {
+            world.storage.push(StoredStock {
+                pos,
+                source_id: "minecraft:chest".into(),
+                item_id: "minecraft:coal".into(),
+                count,
+            });
+        }
+        let stocked = coal(&world);
+        assert_eq!((stocked.step.verb, stocked.step.count), (StepVerb::Take, 10));
+        assert_eq!(stocked.target, Some(block_center([12, 70, 9])));
     }
 
     #[test]
@@ -2587,7 +2842,8 @@ mod recursive_guide_tests {
                         continue;
                     }
                     assert_eq!(wp.target.is_some(), block.ends_with("_drill"), "{}: {block}", q.id);
-                    assert_eq!(wp.step.hint == "anywhere", !needs_a_neighbour(block), "{}: {block}", q.id);
+                    let anywhere = !needs_a_neighbour(block) && *block != "baf2:sky_tap";
+                    assert_eq!(wp.step.hint == "anywhere", anywhere, "{}: {block}", q.id);
                 }
             }
         }

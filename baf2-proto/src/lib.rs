@@ -25,8 +25,9 @@ pub use recipes::*;
 pub use tiers::*;
 pub use wilds::*;
 pub use patch_notes::{
-    PATCH_NOTES, PATCH_NOTES_JOURNAL_MAX, PatchNote, PatchNoteCategory, PatchNoteEntry,
-    latest_patch_note, merge_patch_notes, patch_note_entries,
+    PATCH_NOTES, PATCH_NOTES_JOURNAL_MAX, PATCH_NOTES_MANIFEST_EPOCH, PatchNote, PatchNoteCategory,
+    PatchNoteEntry, format_date_label, format_heading, latest_patch_note, merge_patch_notes,
+    patch_note_entries, resolve_patch_notes,
 };
 
 /// Bidirectional optional Horizon payload channel carrying JSON-encoded `HudSync` / `UiAction`.
@@ -55,11 +56,17 @@ pub const ISLAND_VOID_DARKEN_START_Y: f64 = 54.0;
 /// Altitude on Map Îles where the player is seamlessly swapped into `The Wilds` at peak black (`ADR-0012`).
 pub const ISLAND_VOID_WARP_Y: f64 = -28.0;
 /// Drop altitude above the target Wilds surface for the reverse `black -> blue sky` free-fall reveal.
-pub const WILDS_SKYFALL_ENTRY_HEIGHT: f64 = 110.0;
-/// Continuous downward velocity preserved across the peak-black swap (`blocks/tick`).
-pub const WILDS_SKYFALL_VELOCITY_Y: f64 = -1.65;
+pub const WILDS_SKYFALL_ENTRY_HEIGHT: f64 = 65.0;
+/// Drop altitude above the target Wilds surface when entering via Drop Pad, `/wilds`, or 3h reset.
+pub const WILDS_DROP_PAD_ENTRY_HEIGHT: f64 = 20.0;
+/// Continuous downward velocity applied cleanly AFTER `Respawn` across the peak-black swap (`blocks/tick`).
+pub const WILDS_SKYFALL_VELOCITY_Y: f64 = -1.15;
 /// PvP combat-tag duration (`15 s` = `300 ticks`) blocking escape teleports (`/home`, `/hub`, `/visit`, etc.).
 pub const PVP_COMBAT_TAG_TICKS: u64 = 300;
+/// Post-combat-log lockout duration (`60 s` = `1200 ticks`) for `/back` and returning to The Wilds.
+pub const PVP_COMBAT_LOG_LOCK_TICKS: u64 = 1200;
+/// Anti-revenge lockout duration (`90 s` = `1800 ticks`) for `/back` after a PvP death or combat-tagged exit.
+pub const PVP_BACK_REVENGE_LOCK_TICKS: u64 = 1800;
 
 /// Half the side of the Wild (`1536 x 1536` blocks, `[-768 ..= +767]`, closed by the native world border).
 pub const WILDS_HALF_SIZE: i32 = 768;
@@ -80,6 +87,22 @@ pub const VIEW_DIST_TRANSIT: i32 = 4;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coupled_machine_takes_no_fuel() {
+        for machine in ["baf2:smelter", "baf2:crusher", "baf2:alloy_kiln", "baf2:burner_drill", "baf2:tree_cutter"] {
+            let fuel = fuel_slot_of(machine).unwrap();
+            assert!(coupled_slot_refuses(machine, fuel, "minecraft:coal"), "{machine}");
+            assert!(coupled_slot_refuses(machine, fuel, "minecraft:oak_log"), "{machine}");
+        }
+        assert!(!coupled_slot_refuses("baf2:smelter", 0, "minecraft:raw_iron"));
+        // Coal goes among the ingredients only where a recipe takes it.
+        for machine in ["baf2:smelter", "baf2:crusher", "baf2:alloy_kiln"] {
+            let cooks_coal = machine_rows_taking(machine, "minecraft:coal").next().is_some();
+            assert_eq!(coupled_slot_refuses(machine, 0, "minecraft:coal"), !cooks_coal, "{machine}");
+        }
+        assert!(!coupled_slot_refuses("baf2:generator", 0, "minecraft:coal"), "no fuel slot of its own");
+    }
 
     fn all_quests() -> impl Iterator<Item = &'static QuestDef> {
         MAIN_QUESTS.iter().chain(SIDE_QUESTS.iter())
@@ -326,7 +349,7 @@ mod tests {
 
     #[test]
     fn recipes_cover_all_five_benches_and_phase_gating() {
-        assert_eq!(recipes_for_bench("minecraft:crafting_table").len(), 21);
+        assert_eq!(recipes_for_bench("minecraft:crafting_table").len(), 23);
         assert_eq!(recipes_for_bench("baf2:machine_bench").len(), 47);
         assert_eq!(recipes_for_bench("baf2:parts_bench").len(), 15);
         assert_eq!(recipes_for_bench("baf2:tool_bench").len(), 26);
@@ -662,8 +685,11 @@ mod tests {
         assert!(!is_soulbound_modded_tool("baf2:voltplate_chestplate"));
         const {
             assert!(ISLAND_VOID_DARKEN_START_Y > ISLAND_VOID_WARP_Y);
-            assert!(WILDS_SKYFALL_ENTRY_HEIGHT >= 90.0);
-            assert!(WILDS_SKYFALL_VELOCITY_Y < -1.0);
+            assert!(WILDS_SKYFALL_ENTRY_HEIGHT >= 50.0);
+            assert!(WILDS_DROP_PAD_ENTRY_HEIGHT >= 12.0);
+            assert!(WILDS_SKYFALL_VELOCITY_Y < -0.5);
+            assert!(PVP_COMBAT_LOG_LOCK_TICKS >= 1200);
+            assert!(PVP_BACK_REVENGE_LOCK_TICKS >= 1800);
         }
     }
 

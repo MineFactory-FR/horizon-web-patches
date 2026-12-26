@@ -61,6 +61,14 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         sandbox_only: false,
     },
     CommandHelpEntry {
+        root: "wp",
+        usage: "/wp [clear|death|drop|star]",
+        category: "Île & Voyages",
+        summary: "Gérer votre repère (waypoint) actif dans The Wilds",
+        min_role: ROLE_PLAYER,
+        sandbox_only: false,
+    },
+    CommandHelpEntry {
         root: "island",
         usage: "/is [home|info|name <nom>|members|kick <j>|privacy <public|private>]",
         category: "Île & Voyages",
@@ -129,7 +137,15 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "list",
         usage: "/list (ou /who)",
         category: "Communauté",
-        summary: "Afficher les joueurs en ligne",
+        summary: "Afficher les joueurs en ligne (pseudos cliquables)",
+        min_role: ROLE_PLAYER,
+        sandbox_only: false,
+    },
+    CommandHelpEntry {
+        root: "profile",
+        usage: "/profile [joueur] (ou /social, /joueur)",
+        category: "Communauté",
+        summary: "Ouvrir le profil social & actions rapides d'un joueur",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -282,6 +298,14 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
     },
     // --- Admin / Sandbox (Role 4+) ---
     CommandHelpEntry {
+        root: "back",
+        usage: "/back",
+        category: "Admin",
+        summary: "Revenir à la position précédente (anti-retour PvP & combat-log 60s/90s)",
+        min_role: ROLE_ADMIN,
+        sandbox_only: false,
+    },
+    CommandHelpEntry {
         root: "wilds_reset",
         usage: "/wilds_reset",
         category: "Admin",
@@ -330,6 +354,8 @@ pub const PLAYER_ALLOWED_ROOTS: &[&str] = &[
     "hub",
     "spawn",
     "wilds",
+    "wp",
+    "waypoint",
     "is",
     "island",
     "islands",
@@ -348,6 +374,9 @@ pub const PLAYER_ALLOWED_ROOTS: &[&str] = &[
     "unignore",
     "list",
     "who",
+    "profile",
+    "social",
+    "joueur",
     "me",
     "coop",
     "coop_join",
@@ -403,7 +432,7 @@ pub fn required_role_for_mod_root(root: &str, allow_sandbox: bool) -> u8 {
         | "freeze" | "unfreeze" | "summon" | "admin" => {
             ROLE_MOD
         }
-        "wilds_reset" => ROLE_ADMIN,
+        "wilds_reset" | "back" => ROLE_ADMIN,
         "kit" => {
             if allow_sandbox {
                 ROLE_PLAYER
@@ -497,10 +526,11 @@ pub fn render_role_help(permission: u8, allow_sandbox: bool, requested_page: usi
 pub const PATCH_NOTE_HINT_DAYS: i64 = 14;
 
 /// The newest patch note, as long as it is recent enough to tell a joining player about.
+/// Tolerates `-1` day for UTC+N timezone rollovers while rejecting far-future dates.
 pub fn patch_note_to_announce(note: Option<&PatchNote>, now_unix: i64) -> Option<&PatchNote> {
     let note = note?;
     let age_days = now_unix.div_euclid(86_400) - note.epoch_day()?;
-    (age_days <= PATCH_NOTE_HINT_DAYS).then_some(note)
+    (-1..=PATCH_NOTE_HINT_DAYS).contains(&age_days).then_some(note)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -648,6 +678,34 @@ impl SocialManager {
 
     pub fn last_whisper_target(&self, sender: u128) -> Option<u128> {
         self.last_whisper_peer.get(&sender).copied()
+    }
+
+    /// Pending incoming `/tpa` / `/tpahere` sender names for `target` (for server Tab-completion).
+    pub fn pending_tpa_senders_for(&self, target: u128, tick: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        for req in self.tpa_requests.iter().rev() {
+            if req.target == target
+                && tick < req.expires_tick
+                && !out.iter().any(|n: &String| n.eq_ignore_ascii_case(&req.sender_name))
+            {
+                out.push(req.sender_name.clone());
+            }
+        }
+        out
+    }
+
+    /// Pending incoming `/visit` requester names for `host_player` (for server Tab-completion).
+    pub fn pending_visit_requesters_for(&self, host_player: u128, tick: u64) -> Vec<String> {
+        let mut out = Vec::new();
+        for req in self.visit_requests.iter().rev() {
+            if req.host_player == host_player
+                && tick < req.expires_tick
+                && !out.iter().any(|n: &String| n.eq_ignore_ascii_case(&req.requester_name))
+            {
+                out.push(req.requester_name.clone());
+            }
+        }
+        out
     }
 
     /// Creates a consent-only `/visit` request (`60 s` expiry, anti-spam cooldown).
@@ -805,14 +863,19 @@ mod tests {
         let note = PatchNote {
             id: "2026-12-22-exemple",
             date: "2026-12-22",
+            published_at: "2026-12-22T12:00Z",
             version: "v7.5.0",
             category: PatchNoteCategory::Feature,
             title: "Journal des nouveautés",
+            title_en: "In-game patch notes",
             lines: &["Une ligne."],
+            lines_en: &["One line."],
         };
         let day = 86_400;
         let published = 20_809 * day;
         assert_eq!(patch_note_to_announce(Some(&note), published + 3_600).map(|n| n.id), Some(note.id));
+        assert!(patch_note_to_announce(Some(&note), published - day).is_some());
+        assert!(patch_note_to_announce(Some(&note), published - 2 * day).is_none());
         assert!(patch_note_to_announce(Some(&note), published + PATCH_NOTE_HINT_DAYS * day).is_some());
         assert!(patch_note_to_announce(Some(&note), published + (PATCH_NOTE_HINT_DAYS + 1) * day).is_none());
         assert!(patch_note_to_announce(None, published).is_none());
@@ -919,6 +982,17 @@ mod tests {
         assert!(!p2.iter().any(|r| r == "gamemode"));
         assert!(!is_root_allowed_for_role("clear", ROLE_MOD, false));
         assert!(!is_root_allowed_for_role("effect", ROLE_MOD, false));
+        // `/back` is strictly Admin-only (hidden from players & mods); `/wp` is player-accessible (Wilds only).
+        assert!(!is_root_allowed_for_role("back", ROLE_PLAYER, false));
+        assert!(!is_root_allowed_for_role("BACK", ROLE_PLAYER, false));
+        assert!(!is_root_allowed_for_role("back", ROLE_MOD, false));
+        assert!(is_root_allowed_for_role("back", ROLE_ADMIN, false));
+        assert!(is_root_allowed_for_role("BACK", ROLE_ADMIN, false));
+        assert_eq!(required_role_for_mod_root("back", false), ROLE_ADMIN);
+        assert!(is_root_allowed_for_role("wp", ROLE_PLAYER, false));
+        assert!(is_root_allowed_for_role("WP", ROLE_PLAYER, false));
+        assert!(is_root_allowed_for_role("waypoint", ROLE_PLAYER, false));
+        assert!(is_root_allowed_for_role("HOME", ROLE_PLAYER, false));
 
         // Role 4 (Admin): sees everything!
         filter_command_roots_for_role(ROLE_ADMIN, false, &mut roots);

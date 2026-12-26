@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Touches et options Minefactory dans les Options du jeu
 ---

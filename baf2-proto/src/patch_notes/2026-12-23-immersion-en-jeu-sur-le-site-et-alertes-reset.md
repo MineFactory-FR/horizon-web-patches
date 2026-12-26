@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Immersion en jeu sur le site et alertes reset hors-ligne
 ---

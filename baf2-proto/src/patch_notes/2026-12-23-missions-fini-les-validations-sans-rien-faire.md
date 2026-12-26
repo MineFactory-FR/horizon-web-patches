@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Missions : fini les validations sans rien faire
 ---

@@ -284,6 +284,108 @@ fn plant(biome: u8, top: u8, roll: u32) -> Option<u8> {
     }
 }
 
+/// Maps a Wilds palette ore code to `(icon_item_id, rarity_rank)` for the local Wilds minimap.
+/// Uses crisp ingot/refined sprites (`iron_ingot`, `copper_ingot`, `gold_ingot`) instead of raw
+/// lumps or ore blocks for instant visual clarity at miniature icon scale.
+/// Higher `rarity_rank` is prioritized when truncating markers near dense areas.
+fn ore_minimap_icon(block: u8) -> Option<(&'static str, u8)> {
+    match block {
+        k::ISOTOPE_COMET => Some(("baf2:isotope_shard", 9)),
+        k::COMET_ORE => Some(("baf2:comet_shard", 8)),
+        k::URANIUM_ORE => Some(("baf2:raw_uranium", 7)),
+        k::VOLTITE_ORE => Some(("baf2:raw_voltite", 6)),
+        k::DIAMOND_ORE => Some(("minecraft:diamond", 5)),
+        k::GOLD_ORE => Some(("minecraft:gold_ingot", 4)),
+        k::DUSK_MOSS_STONE => Some(("baf2:dusk_moss", 3)),
+        k::IRON_ORE => Some(("minecraft:iron_ingot", 2)),
+        k::COPPER_ORE => Some(("minecraft:copper_ingot", 1)),
+        k::COAL_ORE => Some(("minecraft:coal", 0)),
+        _ => None,
+    }
+}
+
+/// Pure-math deterministic scanner returning surface ore boulders within `radius` blocks of
+/// `center` (`(ore_block_pos, icon_item_id, rarity_rank)`), matching `compose()` cell-for-cell
+/// with zero chunk/world lookups! Used to populate harvestable resource veins on the local minimap.
+pub fn nearby_ore_outcrops(
+    plan: &Plan,
+    center: [i32; 2],
+    radius: i32,
+) -> Vec<([i32; 3], &'static str, u8)> {
+    let layout = &plan.layout;
+    let seed = layout.seed;
+    let r = radius.clamp(16, 128);
+    let r_sq = i64::from(r) * i64::from(r);
+    let mut out = Vec::new();
+    let mut blocks: Vec<([i32; 3], u8)> = Vec::with_capacity(48);
+
+    let min_gx = (center[0] - r).div_euclid(8);
+    let max_gx = (center[0] + r).div_euclid(8);
+    let min_gz = (center[1] - r).div_euclid(8);
+    let max_gz = (center[1] + r).div_euclid(8);
+
+    for gx in min_gx..=max_gx {
+        for gz in min_gz..=max_gz {
+            let hsh = hash3(gx, 5, gz, seed);
+            let (ax, az) = (gx * 8 + (hsh % 8) as i32, gz * 8 + ((hsh >> 8) % 8) as i32);
+            let dx = i64::from(ax - center[0]);
+            let dz = i64::from(az - center[1]);
+            if dx * dx + dz * dz > r_sq {
+                continue;
+            }
+            if ax.abs().max(az.abs()) > t::HALF - t::RIM || layout.on_wonder_ground(ax, az) {
+                continue;
+            }
+            if plan.sites_near(ax, az).any(|s| {
+                let (rx, rz) = if s.kind.buried() {
+                    (s.pad[0] + 4, s.pad[1] + 4)
+                } else {
+                    (s.half[0] + 4, s.half[1] + 4)
+                };
+                (ax - s.x).abs() <= rx && (az - s.z).abs() <= rz
+            }) {
+                continue;
+            }
+            let biome = layout.biome(ax, az);
+            // Fast pre-filter: check the exact boulder roll range before calling `plan.height`!
+            let roll = Rng::new(hash3(ax, 7, az, seed)).below(1000);
+            let is_boulder_roll = match biome {
+                t::GROVE => (560..640).contains(&roll),
+                t::MARSH => (300..350).contains(&roll),
+                t::PEAKS => (210..330).contains(&roll),
+                t::SALT => (62..112).contains(&roll),
+                t::OCHRE => (70..130).contains(&roll),
+                t::ASH => (130..190).contains(&roll),
+                _ => (60..90).contains(&roll) || (120..175).contains(&roll),
+            };
+            if !is_boulder_roll {
+                continue;
+            }
+            let base = plan.height(ax, az);
+            let wet = base < t::SEA && !matches!(biome, t::ASH | t::IMPACT);
+            let slope = (plan.height(ax + 1, az) - base)
+                .abs()
+                .max((plan.height(ax, az + 1) - base).abs());
+            if (wet && biome != t::MARSH)
+                || base < t::SEA - 1
+                || slope >= 3
+                || (biome == t::ASH && base <= t::LAVA_SEA)
+            {
+                continue;
+            }
+            blocks.clear();
+            feature(plan, ax, az, base, biome, &mut blocks);
+            let y_base = base.max(if wet { t::SEA - 1 } else { 0 });
+            if let Some((d, icon, rarity)) = blocks.iter().find_map(|&(d, blk)| {
+                ore_minimap_icon(blk).map(|(icon, rarity)| (d, icon, rarity))
+            }) {
+                out.push(([ax + d[0], y_base + d[1], az + d[2]], icon, rarity));
+            }
+        }
+    }
+    out
+}
+
 /// The blocks of the chunk `(cx, cz)`.
 pub fn compose(plan: &Plan, cx: i32, cz: i32) -> ChunkBlocks {
     let mut out = ChunkBlocks { cells: vec![0; 16 * 16 * HEIGHT as usize], joins: Vec::new() };
@@ -303,6 +405,14 @@ pub fn compose(plan: &Plan, cx: i32, cz: i32) -> ChunkBlocks {
         }
     }
     let height = |lx: i32, lz: i32| heights[((lx + 1) * 18 + lz + 1) as usize];
+    // The highest block a player needs free over a column: two blocks to walk, three where the
+    // ground next to it is one block up and takes a jump. Nothing breaks in the Wild, so a
+    // branch hanging lower over a slope would be a wall.
+    let headroom = |lx: i32, lz: i32| {
+        let floor = |lx: i32, lz: i32| height(lx, lz).max(t::SEA);
+        let up = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|(ox, oz)| floor(lx + ox, lz + oz) > floor(lx, lz));
+        floor(lx, lz) + if up { 3 } else { 2 }
+    };
     // The sites whose box or levelled land touches the chunk.
     let sites: Vec<_> = plan
         .sites
@@ -329,7 +439,7 @@ pub fn compose(plan: &Plan, cx: i32, cz: i32) -> ChunkBlocks {
             let h = height(lx, lz).clamp(2, HEIGHT - 12);
             let low = height(lx - 1, lz).min(height(lx + 1, lz)).min(height(lx, lz - 1)).min(height(lx, lz + 1));
             let biome = layout.biome(x, z);
-            let mut soil = layout.soil(biome, x, z, h, h - low);
+            let mut soil = layout.soil(biome, x, z, h, plan.steepness(x, z));
             if edge > t::HALF - t::RIM + 5 {
                 // The wall that closes the map: bare dark rock.
                 soil = t::Soil { top: k::COBBLED_DEEPSLATE, under: k::DEEPSLATE, depth: 2, rock: k::DEEPSLATE };
@@ -407,9 +517,10 @@ pub fn compose(plan: &Plan, cx: i32, cz: i32) -> ChunkBlocks {
             for &(d, block) in &blocks {
                 let (lx, lz) = (ax + d[0] - bx, az + d[2] - bz);
                 let y = base.max(if wet { t::SEA - 1 } else { 0 }) + d[1];
-                let leafy = matches!(block, k::OAK_LEAVES | k::SPRUCE_LEAVES | k::MANGROVE_LEAVES | k::DARK_OAK_LEAVES);
-                if leafy {
-                    out.grow(lx, y, lz, block);
+                if overhang(block) {
+                    if (0..16).contains(&lx) && (0..16).contains(&lz) && y > headroom(lx, lz) {
+                        out.grow(lx, y, lz, block);
+                    }
                 } else if (0..16).contains(&lx) && (0..16).contains(&lz) && (1..HEIGHT).contains(&y) {
                     // A trunk or a rock replaces plants and leaves, never the ground.
                     let cell = out.get(lx, y, lz);
@@ -463,6 +574,11 @@ pub fn compose(plan: &Plan, cx: i32, cz: i32) -> ChunkBlocks {
     out
 }
 
+/// What hangs over the ground around a trunk or a stem: leaves and the caps of mushrooms.
+fn overhang(block: u8) -> bool {
+    leafy_block(block) || matches!(block, k::RED_MUSHROOM_BLOCK | k::BROWN_MUSHROOM_BLOCK)
+}
+
 fn leafy_block(block: u8) -> bool {
     matches!(block, k::OAK_LEAVES | k::SPRUCE_LEAVES | k::MANGROVE_LEAVES | k::DARK_OAK_LEAVES | k::AZALEA_LEAVES)
 }
@@ -497,5 +613,75 @@ mod tests {
         let per_map = ore * (96 * 96) / chunks;
         assert!(per_map < 9_000, "about {per_map} ore blocks on the map");
         assert!(per_map > 500, "about {per_map} ore blocks on the map");
+    }
+
+    /// Nothing breaks in the Wild: a low branch over a slope is a wall. A player steps up one
+    /// block with three blocks of air over the lower column, and walks on flat ground with two.
+    #[test]
+    fn no_branch_bars_the_way_over_the_ground() {
+        for seed in [1i64, 9001] {
+            let plan = Plan::new(seed);
+            let (mut crossed, mut barred) = (0usize, Vec::new());
+            for cx in (-40..40).step_by(3) {
+                for cz in (-40..40).step_by(3) {
+                    let chunk = compose(&plan, cx, cz);
+                    let ground = |lx: i32, lz: i32| plan.height(cx * 16 + lx, cz * 16 + lz);
+                    for lx in 0..15 {
+                        for lz in 0..15 {
+                            let (x, z) = (cx * 16 + lx, cz * 16 + lz);
+                            if plan.sites_near(x, z).any(|s| s.distance(x, z) < 24.0) || plan.layout.on_wonder_ground(x, z) {
+                                continue;
+                            }
+                            for (nx, nz) in [(lx + 1, lz), (lx, lz + 1)] {
+                                let (a, b) = (ground(lx, lz), ground(nx, nz));
+                                let (low, high) = (a.min(b).max(t::SEA), a.max(b).max(t::SEA));
+                                if high - low > 1 {
+                                    continue;
+                                }
+                                crossed += 1;
+                                let over = |x: i32, z: i32| (high + 1..=low + 2 + (high - low)).any(|y| overhang(chunk.get(x, y, z)));
+                                if over(lx, lz) || over(nx, nz) {
+                                    barred.push([x, high, z]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(crossed > 100_000);
+            assert!(barred.is_empty(), "seed {seed}: {} of {crossed} steps barred, first at {:?}", barred.len(), barred[0]);
+        }
+    }
+
+    #[test]
+    fn ore_minimap_icons_use_ingots_and_refined_sprites() {
+        assert_eq!(ore_minimap_icon(k::IRON_ORE).map(|v| v.0), Some("minecraft:iron_ingot"));
+        assert_eq!(ore_minimap_icon(k::COPPER_ORE).map(|v| v.0), Some("minecraft:copper_ingot"));
+        assert_eq!(ore_minimap_icon(k::GOLD_ORE).map(|v| v.0), Some("minecraft:gold_ingot"));
+        assert_eq!(ore_minimap_icon(k::COAL_ORE).map(|v| v.0), Some("minecraft:coal"));
+        assert_eq!(ore_minimap_icon(k::DIAMOND_ORE).map(|v| v.0), Some("minecraft:diamond"));
+        assert_eq!(ore_minimap_icon(k::COMET_ORE).map(|v| v.0), Some("baf2:comet_shard"));
+        assert_eq!(ore_minimap_icon(k::ISOTOPE_COMET).map(|v| v.0), Some("baf2:isotope_shard"));
+        assert_eq!(ore_minimap_icon(k::VOLTITE_ORE).map(|v| v.0), Some("baf2:raw_voltite"));
+        assert_eq!(ore_minimap_icon(k::URANIUM_ORE).map(|v| v.0), Some("baf2:raw_uranium"));
+        for blk in [
+            k::IRON_ORE,
+            k::COPPER_ORE,
+            k::GOLD_ORE,
+            k::COAL_ORE,
+            k::DIAMOND_ORE,
+            k::DUSK_MOSS_STONE,
+            k::VOLTITE_ORE,
+            k::URANIUM_ORE,
+            k::COMET_ORE,
+            k::ISOTOPE_COMET,
+        ] {
+            let (icon, _) = ore_minimap_icon(blk).expect("ore must map to an icon");
+            assert!(!icon.ends_with("_ore"), "minimap icon must never be an ore block: {icon}");
+            assert!(
+                !matches!(icon, "minecraft:raw_iron" | "minecraft:raw_copper" | "minecraft:raw_gold"),
+                "vanilla raw ore icon must use ingot: {icon}"
+            );
+        }
     }
 }

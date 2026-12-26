@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Alertes serveur en direct et sauvegardes sécurisées
 ---

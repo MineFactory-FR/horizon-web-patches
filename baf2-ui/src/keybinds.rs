@@ -17,6 +17,7 @@ pub const KEY_ACHIEVEMENTS: &str = "achievements";
 pub const KEY_PATCH_NOTES: &str = "patch_notes";
 pub const KEY_INTERACT_BLOCK: &str = "interact_block";
 pub const KEY_ZOOM: &str = "zoom";
+pub const KEY_WILDS_MINIMAP: &str = "wilds_minimap";
 pub const KEY_ADMIN_PANEL: &str = "admin_panel";
 pub const KEY_STAFF_MODE: &str = "staff_mode";
 pub const KEY_STAFF_FLY: &str = "staff_fly";
@@ -34,7 +35,7 @@ pub struct KeybindSpec {
     pub staff_only: bool,
 }
 
-/// Complete ordered list of all 13 Minefactory keybinds (1:1 mirror of `admin_ssot.json`).
+/// Complete ordered list of all 14 Minefactory keybinds (1:1 mirror of `admin_ssot.json`).
 pub const ALL_KEYBINDS: &[KeybindSpec] = &[
     KeybindSpec {
         id: KEY_ISLANDS,
@@ -88,6 +89,14 @@ pub const ALL_KEYBINDS: &[KeybindSpec] = &[
         id: KEY_ZOOM,
         default_binding: "key.keyboard.x",
         label_i18n: "key.baf2_ui.zoom",
+        category_i18n: KEY_CATEGORY_MINEFACTORY,
+        context: KeyConflictContext::InGame,
+        staff_only: false,
+    },
+    KeybindSpec {
+        id: KEY_WILDS_MINIMAP,
+        default_binding: "key.keyboard.m",
+        label_i18n: "key.baf2_ui.wilds_minimap",
         category_i18n: KEY_CATEGORY_MINEFACTORY,
         context: KeyConflictContext::InGame,
         staff_only: false,
@@ -200,8 +209,61 @@ pub fn match_keybind(key: &str, modifiers: u32, allow_staff: bool) -> Option<&'s
     fallback_unmodified
 }
 
-/// Formats a compact human-readable key badge for HUD strips & modal buttons (e.g. `V`, `Shift+V`, `F8`, `?`).
+/// Resolves a dynamic non-keyboard glyph for `id` when driven by Gamepad, TV Remote, or Touch
+/// (`ADR-0019`: never displays stale `B`/`J`/`K` keyboard letters to controller/TV/mobile players).
+pub fn active_input_glyph(id: &str) -> Option<&'static str> {
+    let mode = horizon_os::active_input_mode();
+    match mode {
+        horizon_os::INPUT_MODE_GAMEPAD => {
+            let brand = horizon_os::gamepad_brand();
+            match (id, brand) {
+                (KEY_INTERACT_BLOCK, horizon_os::GAMEPAD_BRAND_PLAYSTATION) => Some("L2"),
+                (KEY_INTERACT_BLOCK, horizon_os::GAMEPAD_BRAND_NINTENDO) => Some("ZL"),
+                (KEY_INTERACT_BLOCK, _) => Some("LT"),
+                (KEY_DIRECT_CRAFT, horizon_os::GAMEPAD_BRAND_PLAYSTATION) => Some("Tri"),
+                (KEY_DIRECT_CRAFT, horizon_os::GAMEPAD_BRAND_NINTENDO) => Some("X"),
+                (KEY_DIRECT_CRAFT, _) => Some("Y"),
+                (KEY_QUESTS, _) => Some("D-R"),
+                (KEY_ISLANDS, _) => Some("D-L"),
+                (KEY_ACHIEVEMENTS, _) => Some("D-U"),
+                (KEY_PATCH_NOTES, horizon_os::GAMEPAD_BRAND_PLAYSTATION) => Some("Opt"),
+                (KEY_PATCH_NOTES, horizon_os::GAMEPAD_BRAND_NINTENDO) => Some("+"),
+                (KEY_PATCH_NOTES, _) => Some("Start"),
+                (KEY_ZOOM, horizon_os::GAMEPAD_BRAND_PLAYSTATION | horizon_os::GAMEPAD_BRAND_NINTENDO) => Some("R3"),
+                (KEY_ZOOM, _) => Some("RS"),
+                (KEY_WILDS_MINIMAP, _) => Some("D-D"),
+                _ => None,
+            }
+        }
+        horizon_os::INPUT_MODE_TV_REMOTE => match id {
+            KEY_INTERACT_BLOCK | KEY_DIRECT_CRAFT => Some("OK"),
+            KEY_ISLANDS => Some("MENU"),
+            KEY_QUESTS => Some("CH+"),
+            KEY_ACHIEVEMENTS => Some("CH-"),
+            KEY_PATCH_NOTES => Some("INFO"),
+            KEY_WILDS_MINIMAP => Some("GUIDE"),
+            _ => None,
+        },
+        horizon_os::INPUT_MODE_TOUCH => match id {
+            KEY_INTERACT_BLOCK
+            | KEY_DIRECT_CRAFT
+            | KEY_ISLANDS
+            | KEY_QUESTS
+            | KEY_ACHIEVEMENTS
+            | KEY_PATCH_NOTES
+            | KEY_WILDS_MINIMAP => Some("TAP"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Formats a compact human-readable key badge for HUD strips & modal buttons (e.g. `V`, `Shift+V`, `F8`, `?`),
+/// dynamically switching to Xbox/PlayStation/Nintendo/TV/Touch glyphs when not using Keyboard+Mouse.
 pub fn key_badge(id: &str) -> String {
+    if let Some(glyph) = active_input_glyph(id) {
+        return glyph.to_owned();
+    }
     let (key, mods) = resolve_binding(id);
     format_key_badge(&key, mods)
 }
@@ -265,13 +327,14 @@ mod tests {
     #[test]
     fn default_keybinds_match_and_gate_staff_cleanly() {
         horizon_os::set_baf2_keybinds(Vec::new());
-        assert_eq!(ALL_KEYBINDS.len(), 13);
+        assert_eq!(ALL_KEYBINDS.len(), 14);
         assert_eq!(match_keybind("key.keyboard.b", 0, false), Some(KEY_ISLANDS));
         assert_eq!(match_keybind("key.keyboard.j", 0, false), Some(KEY_QUESTS));
         assert_eq!(match_keybind("key.keyboard.k", 0, false), Some(KEY_DIRECT_CRAFT));
         assert_eq!(match_keybind("key.keyboard.l", 0, false), Some(KEY_ACHIEVEMENTS));
         assert_eq!(match_keybind("key.keyboard.n", 0, false), Some(KEY_PATCH_NOTES));
         assert_eq!(match_keybind("key.keyboard.g", 0, false), Some(KEY_INTERACT_BLOCK));
+        assert_eq!(match_keybind("key.keyboard.m", 0, false), Some(KEY_WILDS_MINIMAP));
         // Zoom is handled via `ClientHost::is_down`, not `match_keybind`
         assert_eq!(match_keybind("key.keyboard.x", 0, false), None);
 
@@ -298,5 +361,33 @@ mod tests {
 
         // Reset shared test state
         horizon_os::set_baf2_keybinds(Vec::new());
+    }
+
+    #[test]
+    fn dynamic_input_glyphs_switch_by_mode_and_brand() {
+        horizon_os::set_active_input_mode(horizon_os::INPUT_MODE_KBM);
+        assert_eq!(key_badge(KEY_DIRECT_CRAFT), "K");
+
+        horizon_os::set_active_input_mode(horizon_os::INPUT_MODE_GAMEPAD);
+        horizon_os::set_gamepad_brand(horizon_os::GAMEPAD_BRAND_XBOX);
+        assert_eq!(key_badge(KEY_DIRECT_CRAFT), "Y");
+        assert_eq!(key_badge(KEY_INTERACT_BLOCK), "LT");
+
+        horizon_os::set_gamepad_brand(horizon_os::GAMEPAD_BRAND_PLAYSTATION);
+        assert_eq!(key_badge(KEY_DIRECT_CRAFT), "Tri");
+        assert_eq!(key_badge(KEY_INTERACT_BLOCK), "L2");
+
+        horizon_os::set_gamepad_brand(horizon_os::GAMEPAD_BRAND_NINTENDO);
+        assert_eq!(key_badge(KEY_DIRECT_CRAFT), "X");
+        assert_eq!(key_badge(KEY_INTERACT_BLOCK), "ZL");
+
+        horizon_os::set_active_input_mode(horizon_os::INPUT_MODE_TV_REMOTE);
+        assert_eq!(key_badge(KEY_ISLANDS), "MENU");
+
+        horizon_os::set_active_input_mode(horizon_os::INPUT_MODE_TOUCH);
+        assert_eq!(key_badge(KEY_QUESTS), "TAP");
+
+        horizon_os::set_active_input_mode(horizon_os::INPUT_MODE_KBM);
+        horizon_os::set_gamepad_brand(horizon_os::GAMEPAD_BRAND_GENERIC);
     }
 }

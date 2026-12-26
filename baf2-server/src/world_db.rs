@@ -112,6 +112,16 @@ pub struct RecoveryItem {
     pub count: u32,
 }
 
+/// What a player carried when they died, with the wear a [`RecoveryItem`] leaves out. Rows saved
+/// before wear was kept read as unworn.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CarriedItem {
+    #[serde(flatten)]
+    pub item: RecoveryItem,
+    #[serde(default)]
+    pub damage: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RecoveryChestRow {
     pub id: i64,
@@ -191,6 +201,9 @@ pub struct PlayerPrefsRow {
     pub pvp_opt_in: bool,
     pub auto_step: bool,
     pub dynamic_render_distance: bool,
+    /// Persisted Wilds minimap mode (`0 = Compact/Réduite` default, `1 = Normal`, `2 = Dezoom`).
+    #[serde(default)]
+    pub wilds_minimap_mode: u8,
 }
 
 impl Default for PlayerPrefsRow {
@@ -202,6 +215,7 @@ impl Default for PlayerPrefsRow {
             pvp_opt_in: true,
             auto_step: true,
             dynamic_render_distance: true,
+            wilds_minimap_mode: 0,
         }
     }
 }
@@ -214,6 +228,7 @@ pub struct PlayerPrefsPatch {
     pub pvp_opt_in: Option<bool>,
     pub auto_step: Option<bool>,
     pub dynamic_render_distance: Option<bool>,
+    pub wilds_minimap_mode: Option<u8>,
 }
 
 /// Persisted last safe world location for seamless return across restarts, deploys,
@@ -502,8 +517,16 @@ impl WorldDb {
             "ALTER TABLE player_prefs ADD COLUMN last_seen_notice_id TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE player_prefs ADD COLUMN last_seen_patch_note_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
         let _ = conn.execute("ALTER TABLE player_prefs ADD COLUMN name_color TEXT NOT NULL DEFAULT ''", []);
         let _ = conn.execute("ALTER TABLE player_prefs ADD COLUMN chat_color TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute(
+            "ALTER TABLE player_prefs ADD COLUMN wilds_minimap_mode INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         conn.execute(
             "INSERT INTO world_meta (key, value) VALUES ('schema_version', '14')
@@ -977,7 +1000,7 @@ impl WorldDb {
         let row = conn
             .query_row(
                 "SELECT tutorial_dismissed, quest_guide_disabled, welcomed, pvp_opt_in,
-                        auto_step, dynamic_render_distance
+                        auto_step, dynamic_render_distance, wilds_minimap_mode
                  FROM player_prefs WHERE player_uuid = ?1",
                 params![player_uuid],
                 |r| {
@@ -988,6 +1011,7 @@ impl WorldDb {
                         pvp_opt_in: r.get::<_, i64>(3)? != 0,
                         auto_step: r.get::<_, i64>(4)? != 0,
                         dynamic_render_distance: r.get::<_, i64>(5)? != 0,
+                        wilds_minimap_mode: r.get::<_, i64>(6)?.clamp(0, 2) as u8,
                     })
                 },
             )
@@ -1053,7 +1077,7 @@ impl WorldDb {
         let cur = tx
             .query_row(
                 "SELECT tutorial_dismissed, quest_guide_disabled, welcomed, pvp_opt_in,
-                        auto_step, dynamic_render_distance
+                        auto_step, dynamic_render_distance, wilds_minimap_mode
                  FROM player_prefs WHERE player_uuid = ?1",
                 params![player_uuid],
                 |r| {
@@ -1064,6 +1088,7 @@ impl WorldDb {
                         pvp_opt_in: r.get::<_, i64>(3)? != 0,
                         auto_step: r.get::<_, i64>(4)? != 0,
                         dynamic_render_distance: r.get::<_, i64>(5)? != 0,
+                        wilds_minimap_mode: r.get::<_, i64>(6)?.clamp(0, 2) as u8,
                     })
                 },
             )
@@ -1082,6 +1107,9 @@ impl WorldDb {
             dynamic_render_distance: patch
                 .dynamic_render_distance
                 .unwrap_or(cur.dynamic_render_distance),
+            wilds_minimap_mode: patch
+                .wilds_minimap_mode
+                .map_or(cur.wilds_minimap_mode, |m| m.min(2)),
         };
         let safe_name = if display_name.trim().is_empty() {
             "Engineer"
@@ -1091,8 +1119,9 @@ impl WorldDb {
         tx.execute(
             "INSERT INTO player_prefs (
                 player_uuid, display_name, tutorial_dismissed, quest_guide_disabled,
-                welcomed, pvp_opt_in, auto_step, dynamic_render_distance, last_seen_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                welcomed, pvp_opt_in, auto_step, dynamic_render_distance,
+                wilds_minimap_mode, last_seen_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(player_uuid) DO UPDATE SET
                display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE player_prefs.display_name END,
                tutorial_dismissed = excluded.tutorial_dismissed,
@@ -1101,6 +1130,7 @@ impl WorldDb {
                pvp_opt_in = excluded.pvp_opt_in,
                auto_step = excluded.auto_step,
                dynamic_render_distance = excluded.dynamic_render_distance,
+               wilds_minimap_mode = excluded.wilds_minimap_mode,
                last_seen_at = excluded.last_seen_at",
             params![
                 player_uuid,
@@ -1111,6 +1141,7 @@ impl WorldDb {
                 i32::from(next.pvp_opt_in),
                 i32::from(next.auto_step),
                 i32::from(next.dynamic_render_distance),
+                i32::from(next.wilds_minimap_mode),
                 now,
             ],
         )
@@ -2087,7 +2118,7 @@ impl WorldDb {
         let guest_prefs: Option<PlayerPrefsRow> = if guest_uuid != target_uuid {
             tx.query_row(
                 "SELECT tutorial_dismissed, quest_guide_disabled, welcomed, pvp_opt_in,
-                        auto_step, dynamic_render_distance
+                        auto_step, dynamic_render_distance, wilds_minimap_mode
                  FROM player_prefs WHERE player_uuid = ?1",
                 params![guest_uuid],
                 |r| {
@@ -2098,6 +2129,7 @@ impl WorldDb {
                         pvp_opt_in: r.get::<_, i64>(3)? != 0,
                         auto_step: r.get::<_, i64>(4)? != 0,
                         dynamic_render_distance: r.get::<_, i64>(5)? != 0,
+                        wilds_minimap_mode: r.get::<_, i64>(6)?.clamp(0, 2) as u8,
                     })
                 },
             )
@@ -2117,7 +2149,7 @@ impl WorldDb {
         let target_prefs: Option<PlayerPrefsRow> = tx
             .query_row(
                 "SELECT tutorial_dismissed, quest_guide_disabled, welcomed, pvp_opt_in,
-                        auto_step, dynamic_render_distance
+                        auto_step, dynamic_render_distance, wilds_minimap_mode
                  FROM player_prefs WHERE player_uuid = ?1",
                 params![target_uuid],
                 |r| {
@@ -2128,6 +2160,7 @@ impl WorldDb {
                         pvp_opt_in: r.get::<_, i64>(3)? != 0,
                         auto_step: r.get::<_, i64>(4)? != 0,
                         dynamic_render_distance: r.get::<_, i64>(5)? != 0,
+                        wilds_minimap_mode: r.get::<_, i64>(6)?.clamp(0, 2) as u8,
                     })
                 },
             )
@@ -2142,6 +2175,7 @@ impl WorldDb {
                 pvp_opt_in: t.pvp_opt_in,
                 auto_step: t.auto_step,
                 dynamic_render_distance: t.dynamic_render_distance,
+                wilds_minimap_mode: t.wilds_minimap_mode,
             },
             (Some(t), None) => t,
             (None, Some(g)) => g,
@@ -2235,8 +2269,8 @@ impl WorldDb {
             "INSERT INTO player_prefs (
                 player_uuid, display_name, home_island_id, active_island_id,
                 tutorial_dismissed, quest_guide_disabled, welcomed, pvp_opt_in,
-                auto_step, dynamic_render_distance, last_seen_at
-             ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                auto_step, dynamic_render_distance, wilds_minimap_mode, last_seen_at
+             ) VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(player_uuid) DO UPDATE SET
                display_name = excluded.display_name,
                home_island_id = COALESCE(excluded.home_island_id, player_prefs.home_island_id),
@@ -2247,6 +2281,7 @@ impl WorldDb {
                pvp_opt_in = excluded.pvp_opt_in,
                auto_step = excluded.auto_step,
                dynamic_render_distance = excluded.dynamic_render_distance,
+               wilds_minimap_mode = excluded.wilds_minimap_mode,
                last_seen_at = excluded.last_seen_at",
             params![
                 target_uuid,
@@ -2258,6 +2293,7 @@ impl WorldDb {
                 i32::from(merged_prefs.pvp_opt_in),
                 i32::from(merged_prefs.auto_step),
                 i32::from(merged_prefs.dynamic_render_distance),
+                i32::from(merged_prefs.wilds_minimap_mode),
                 now,
             ],
         )
@@ -2533,13 +2569,28 @@ impl WorldDb {
         Ok(rows)
     }
 
+    /// Lists all ignored display names for `player_uuid` (for `/unignore` Tab-completion).
+    pub fn list_player_ignore_names(&self, player_uuid: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let mut stmt = conn
+            .prepare("SELECT ignored_name FROM player_ignores WHERE player_uuid = ?1 ORDER BY LOWER(ignored_name)")
+            .map_err(|e| format!("prepare list_player_ignore_names: {e}"))?;
+        let rows = stmt
+            .query_map(params![player_uuid], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("query list_player_ignore_names: {e}"))?
+            .filter_map(Result::ok)
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+        Ok(rows)
+    }
+
     /// Persists a player's saved death-restore items to SQLite so a server crash/restart between
     /// death and respawn NEVER wipes inventory (`P0-26`).
     pub fn save_pending_death_restore(
         &self,
         player_uuid: &str,
         was_pvp: bool,
-        items: &[RecoveryItem],
+        items: &[CarriedItem],
     ) -> Result<(), String> {
         if items.is_empty() {
             return Ok(());
@@ -2565,7 +2616,7 @@ impl WorldDb {
     pub fn take_pending_death_restore(
         &self,
         player_uuid: &str,
-    ) -> Result<Option<(bool, Vec<RecoveryItem>)>, String> {
+    ) -> Result<Option<(bool, Vec<CarriedItem>)>, String> {
         let mut conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
         let tx = conn
             .transaction()
@@ -2587,7 +2638,7 @@ impl WorldDb {
         }
         tx.commit().map_err(|e| format!("commit take_pending_death_restore: {e}"))?;
         Ok(row.map(|(was_pvp, json)| {
-            let items: Vec<RecoveryItem> = serde_json::from_str(&json).unwrap_or_default();
+            let items: Vec<CarriedItem> = serde_json::from_str(&json).unwrap_or_default();
             (was_pvp != 0, items)
         }))
     }
@@ -3375,13 +3426,14 @@ mod tests {
         let target_new = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
         let target_existing = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 
-        // Default prefs: auto_step=true, dynamic_render_distance=true
+        // Default prefs: auto_step=true, dynamic_render_distance=true, wilds_minimap_mode=0 (Compact)
         let def = db.load_player_prefs(guest).unwrap();
         assert!(def.auto_step);
         assert!(def.dynamic_render_distance);
         assert!(!def.tutorial_dismissed);
+        assert_eq!(def.wilds_minimap_mode, 0);
 
-        // Update guest prefs
+        // Update guest prefs (including persisted Wilds minimap choice = 2 / Dezoom)
         let upd = db
             .update_player_prefs(
                 guest,
@@ -3392,6 +3444,7 @@ mod tests {
                     quest_guide_disabled: Some(true),
                     tutorial_dismissed: Some(true),
                     welcomed: Some(true),
+                    wilds_minimap_mode: Some(2),
                     ..Default::default()
                 },
             )
@@ -3401,6 +3454,7 @@ mod tests {
         assert!(upd.quest_guide_disabled);
         assert!(upd.tutorial_dismissed);
         assert!(upd.welcomed);
+        assert_eq!(upd.wilds_minimap_mode, 2);
 
         // Merge into brand-new target (no player_prefs yet) -> adopts ALL guest prefs!
         db.merge_guest_into(
@@ -3418,8 +3472,9 @@ mod tests {
         assert!(adopted.quest_guide_disabled);
         assert!(adopted.tutorial_dismissed);
         assert!(adopted.welcomed);
+        assert_eq!(adopted.wilds_minimap_mode, 2);
 
-        // Established target keeps its own auto_step/dynamic_rd when another guest merges in
+        // Established target keeps its own auto_step/dynamic_rd/wilds_minimap_mode when another guest merges in
         db.update_player_prefs(
             target_existing,
             "VetAcc",
@@ -3428,6 +3483,7 @@ mod tests {
                 dynamic_render_distance: Some(false),
                 quest_guide_disabled: Some(false),
                 welcomed: Some(true),
+                wilds_minimap_mode: Some(1),
                 ..Default::default()
             },
         )
@@ -3439,6 +3495,7 @@ mod tests {
                 auto_step: Some(false),
                 dynamic_render_distance: Some(true),
                 tutorial_dismissed: Some(true),
+                wilds_minimap_mode: Some(2),
                 ..Default::default()
             },
         )
@@ -3459,6 +3516,10 @@ mod tests {
             "existing account dynamic_rd must not be clobbered"
         );
         assert!(vet.tutorial_dismissed, "tutorial_dismissed OR-merges cleanly");
+        assert_eq!(
+            vet.wilds_minimap_mode, 1,
+            "existing account wilds_minimap_mode must not be clobbered"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3647,15 +3708,22 @@ mod tests {
         assert!(db.list_player_ignores(alice).unwrap().is_empty());
 
         // Persistent pending_death_restores survives restart
-        let saved = vec![RecoveryItem {
-            item_id: "baf2:wrench".into(),
-            count: 1,
+        let saved = vec![CarriedItem {
+            item: RecoveryItem {
+                item_id: "minecraft:iron_pickaxe".into(),
+                count: 1,
+            },
+            damage: 37,
         }];
         db.save_pending_death_restore(alice, false, &saved).unwrap();
         let (was_pvp, loaded) = db.take_pending_death_restore(alice).unwrap().unwrap();
         assert!(!was_pvp);
         assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].item_id, "baf2:wrench");
+        assert_eq!(loaded[0].item.item_id, "minecraft:iron_pickaxe");
+        assert_eq!(loaded[0].damage, 37, "a worn tool comes back as worn");
+        let before_wear: Vec<CarriedItem> =
+            serde_json::from_str(r#"[{"item_id":"baf2:wrench","count":1}]"#).unwrap();
+        assert_eq!((before_wear[0].item.count, before_wear[0].damage), (1, 0));
         assert!(db.take_pending_death_restore(alice).unwrap().is_none());
 
         // Combat-log penalty round-trip
@@ -4343,6 +4411,29 @@ impl WorldDb {
             params![player_uuid, notice_id],
         )
         .map_err(|e| format!("set_last_seen_notice_id: {e}"))?;
+        Ok(())
+    }
+
+    pub fn get_last_seen_patch_note_id(&self, player_uuid: &str) -> Result<String, String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT last_seen_patch_note_id FROM player_prefs WHERE player_uuid = ?1",
+                params![player_uuid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("get_last_seen_patch_note_id: {e}"))?;
+        Ok(val.unwrap_or_default())
+    }
+
+    pub fn set_last_seen_patch_note_id(&self, player_uuid: &str, note_id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.execute(
+            "UPDATE player_prefs SET last_seen_patch_note_id = ?2 WHERE player_uuid = ?1",
+            params![player_uuid, note_id],
+        )
+        .map_err(|e| format!("set_last_seen_patch_note_id: {e}"))?;
         Ok(())
     }
 
@@ -5284,6 +5375,39 @@ mod admin_query_tests {
             None
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn last_seen_patch_note_id_persists_across_restarts() {
+        let dir = std::env::temp_dir().join(format!(
+            "baf2_patch_note_seen_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("baf2-world.sqlite");
+        {
+            let db = WorldDb::open(&db_path).expect("open world db");
+            let _ = db.ensure_player_island("u-joss", "Joss").unwrap();
+            assert_eq!(db.get_last_seen_patch_note_id("u-joss").unwrap(), "");
+            db.set_last_seen_patch_note_id("u-joss", "2026-12-24-journal-centralise-bilingue-et-changelog-web")
+                .unwrap();
+            assert_eq!(
+                db.get_last_seen_patch_note_id("u-joss").unwrap(),
+                "2026-12-24-journal-centralise-bilingue-et-changelog-web"
+            );
+        }
+        // Re-open fresh handle (simulating server restart): persisted ID prevents re-spam!
+        {
+            let db = WorldDb::open(&db_path).expect("reopen world db");
+            assert_eq!(
+                db.get_last_seen_patch_note_id("u-joss").unwrap(),
+                "2026-12-24-journal-centralise-bilingue-et-changelog-web"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -215,6 +215,14 @@ pub fn tree_base(world: &dyn TreeWorld, logs: &[[i32; 3]]) -> Option<[i32; 3]> {
     None
 }
 
+/// The lowest log left of the trunk that stood on `base`, with its wood.
+pub fn lowest_log_over(world: &dyn TreeWorld, base: [i32; 3]) -> Option<([i32; 3], u8)> {
+    (0..8).map(|up| [base[0], base[1] + up, base[2]]).find_map(|pos| match world.cell(pos) {
+        Cell::Log(wood) => Some((pos, wood)),
+        _ => None,
+    })
+}
+
 /// True when a leaf that grew, not one a player placed, touches any of `logs`:
 /// what tells a tree from a wooden build.
 pub fn has_natural_leaves(world: &dyn TreeWorld, logs: &[[i32; 3]]) -> bool {
@@ -494,6 +502,19 @@ impl TreeRuntime {
     /// Ticks until the sapling at `pos` grows, when it is waiting.
     pub fn sapling_ticks_left(&self, pos: [i32; 3], tick: u64) -> Option<u64> {
         self.saplings.get(&pos).map(|due| due.saturating_sub(tick))
+    }
+
+    /// The stumps of the trees a player started to fell on the island `slot`.
+    pub fn started(&self, slot: crate::island_store::SlotCoord) -> impl Iterator<Item = [i32; 3]> + '_ {
+        self.marks
+            .keys()
+            .filter(move |(dim, base)| dim == horizon_baf2_proto::DIM_ISLANDS && slot.contains_xz(*base))
+            .map(|(_, base)| *base)
+    }
+
+    /// Whether a sapling is on its way to become a tree on the island `slot`.
+    pub fn is_growing(&self, slot: crate::island_store::SlotCoord) -> bool {
+        self.saplings.keys().any(|pos| slot.contains_xz(*pos))
     }
 
     /// Purges every pending break, leaf decay, sapling timer, and stump mark inside `slot` on
@@ -945,6 +966,22 @@ mod tests {
 
     const OAK: u8 = 0;
     const GROUND_Y: i32 = 64;
+
+    #[test]
+    fn a_trunk_is_cut_from_its_lowest_log_up() {
+        let base = [4, GROUND_Y + 1, -4];
+        let at = |up: i32| [base[0], base[1] + up, base[2]];
+        let mut world = Grid::default();
+        world.0.extend((0..5).map(|up| (at(up), Cell::Log(OAK))));
+        assert_eq!(lowest_log_over(&world, base), Some((base, OAK)));
+        world.0.remove(&at(0));
+        world.0.remove(&at(1));
+        assert_eq!(lowest_log_over(&world, base), Some((at(2), OAK)));
+        // Cut down and replanted: nothing left to cut.
+        world.0.clear();
+        world.0.insert(base, Cell::Sapling(OAK));
+        assert_eq!(lowest_log_over(&world, base), None);
+    }
 
     #[test]
     fn the_static_oak_states_are_the_ones_growth_writes() {

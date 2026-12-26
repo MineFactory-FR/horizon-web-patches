@@ -10,13 +10,20 @@ impl Baf2Engine {
         let HostSide::Server(host) = host else {
             return;
         };
+        // Keep the sky clear across all dimensions (Islands, Hub, Wilds, Transit): zero rain/thunder.
+        if event.level.is_raining(&*host) == Some(true)
+            || event.level.weather(&*host).is_some_and(|(r, t)| r > 0.0 || t > 0.0)
+        {
+            let _ = event.level.set_weather(host, 1_000_000, 0, false, false);
+            let _ = event.level.set_weather_levels(host, 0.0, 0.0);
+        }
         let dim = level_dim_id(&*host, event.level);
         if is_wilds_dimension(&dim) {
             let mut rt = self.runtime.lock().unwrap();
             let tick = rt.tick;
             land_comets(host, event.level, &dim, &mut rt);
-            // P0-13: Run Wilds block-mutating places (gates) and events (falling stars, supply drops)
-            // strictly while the Wilds dimension is the ticking level!
+            // P0-13: Run Wilds block-mutating places (gates), events (falling stars, supply drops)
+            // and the creatures strictly while the Wilds dimension is the ticking level!
             tick_wilds_level_world(host, &dim, &mut rt, tick);
             return;
         }
@@ -882,6 +889,8 @@ impl Baf2Engine {
                     })
                     .collect()
             };
+            *OPEN_COUPLED.lock().unwrap_or_else(|e| e.into_inner()) =
+                open_elec.iter().map(|(_, pos, bid)| (*pos, bid.clone())).collect();
             for (uuid, pos, bid) in open_elec {
                 let fuel_si: u32 = match bid.as_str() {
                     "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln" => 1,
@@ -923,7 +932,9 @@ impl Baf2Engine {
         {
             let mut rt = self.runtime.lock().unwrap();
             tick_wilds_harvest(host, &mut rt, tick);
-            tick_wilds_mobs(host, &mut rt, tick);
+            if tick.is_multiple_of(wilds_mobs::DIRECTOR_TICKS) {
+                rt.wilds_mobs.hide_bars_from_absent(host);
+            }
         }
 
         // 0b. Tick unified 3-hour ping-pong `The Wilds` lifecycle (runs even if 0 players on Islands!)
@@ -1305,6 +1316,11 @@ impl Baf2Engine {
                         ExtractionDest::HomingReturn(bm) => {
                             self.execute_homing_return_now(host, level, &mut rt, p, bm);
                         }
+                        ExtractionDest::Back(bm) => {
+                            let hp = p.permission_level(&*host).unwrap_or(0);
+                            let is_admin = self.staff.effective_role(p.uuid(), hp).is_admin();
+                            self.execute_back_teleport_now(host, level, &mut rt, p, bm, is_admin);
+                        }
                     }
                 }
             }
@@ -1320,7 +1336,9 @@ impl Baf2Engine {
                 let uuid = p.uuid();
                 let dim_id = player_dim_id(&*host, p);
                 rt.player_dims.insert(uuid, dim_id.clone());
-                rt.player_entity_ids.insert(EntityRef::from(p).id(), uuid);
+                let ent_id = EntityRef::from(p).id();
+                rt.player_entity_ids.insert(ent_id, uuid);
+                self.staff.register_player_entity(ent_id, uuid);
 
                 if let Some(ppos) = EntityRef::from(p).position(&*host) {
                     // Anti-Void-Drop Guard: hold players gently hovering while their own dynamic
@@ -1400,11 +1418,12 @@ impl Baf2Engine {
                     }
 
                     // Seamless Abyssal Void-Fall Router (`ADR-0012`):
-                    // - Map Îles (`y < 54.0`) -> pre-load 5×5 target Wilds landing chunks in background
+                    // - Map Îles (`y < 54.0`) -> pre-load ALL 25 (`5×5`) target Wilds landing chunks
                     //   while sky smoothly darkens to pitch black!
-                    // - Map Îles (`y < -28.0` AND chunks pre-loaded) -> peak-black seamless swap into
-                    //   `The Wilds` at `surface + 110` with continuous downward velocity (`vy = -1.65`)
-                    //   and reverse `pitch black -> blue sky` reveal (ZERO loading screen / flash!).
+                    // - Map Îles (`y < -28.0`): if the 5×5 grid is still finishing its last chunks,
+                    //   gently suspend the player in pitch black (`y >= -29.5`) instead of letting them
+                    //   plummet out of sync; the instant all 25 chunks are Ready, execute the seamless
+                    //   swap at `surface + 65` with deferred post-Respawn downward velocity (`0` rollback!).
                     if dim_id == DIM_ISLANDS && ppos[1] < ISLAND_VOID_DARKEN_START_Y {
                         if let (Some(w), Some(&ctrl)) = (rt.wilds.as_mut(), TICKET_CONTROLLER.get()) {
                             w.ensure_skyfall_preload(host, uuid, tick, ctrl);
@@ -1413,7 +1432,16 @@ impl Baf2Engine {
                             .wilds
                             .as_ref()
                             .is_some_and(|w| w.is_skyfall_preload_ready(&*host, uuid, tick));
-                        if ppos[1] < ISLAND_VOID_WARP_Y && ready {
+                        if ppos[1] < ISLAND_VOID_WARP_Y && !ready {
+                            if ppos[1] < ISLAND_VOID_WARP_Y - 1.5 {
+                                EntityRef::from(p).teleport_to(
+                                    host,
+                                    [ppos[0], ISLAND_VOID_WARP_Y - 0.5, ppos[2]],
+                                    None,
+                                );
+                            }
+                            let _ = p.set_velocity(host, [0.0, -0.05, 0.0]);
+                        } else if ppos[1] < ISLAND_VOID_WARP_Y && ready {
                             let cooldown_locked =
                                 check_wilds_entry_cooldown(host, level, &mut rt, p);
                             let drop_res = if cooldown_locked {
@@ -1503,6 +1531,44 @@ impl Baf2Engine {
                     }
                 }
             }
+            // Complete any preloaded Drop Pad / `/wilds` / Comet Beacon / `/back` Wilds drops the
+            // exact tick all 25 (`5×5`) landing chunks finish loading (ZERO rollback!).
+            let completed_drops = rt
+                .wilds
+                .as_mut()
+                .map(|w| w.tick_pending_drops(host, tick))
+                .unwrap_or_default();
+            if !completed_drops.is_empty() {
+                let active_wilds_dim = rt
+                    .wilds
+                    .as_ref()
+                    .map(|w| w.active_dim().to_owned())
+                    .unwrap_or_else(|| DIM_ISLANDS.to_owned());
+                for drop in completed_drops {
+                    if let Some(p) = host.player(drop.player_uuid) {
+                        rt.player_dims
+                            .insert(drop.player_uuid, active_wilds_dim.clone());
+                        apply_dynamic_view_distance(host, &rt, p, &active_wilds_dim);
+                        rt.drop_pad_stand.insert(
+                            drop.player_uuid,
+                            DropPadStand {
+                                ticks: 0,
+                                pos: [0, -999, 0],
+                                triggered: true,
+                            },
+                        );
+                        play_oneshot(host, level, &mut rt, p, "baf2:teleport_whoosh", 0.78, 1.0);
+                        let msg = if drop.is_back_tp {
+                            "[Back] Retour à votre position dans The Wilds.".to_owned()
+                        } else {
+                            let b = wilds_world::wilds_biome_def(drop.biome_index);
+                            format!("Descente vers {}", b.name)
+                        };
+                        set_toast(&mut rt, drop.player_uuid, msg);
+                        push_hud_sync(host, level, &mut rt, p);
+                    }
+                }
+            }
         }
 
         // 0d. 10 Hz Debounced Wilds Biome Transition Tracker + Drop Pad 0.6s Auto-Open (`>= 12` ticks!)
@@ -1521,7 +1587,44 @@ impl Baf2Engine {
                 let py = ppos[1].floor() as i32;
                 let pz = ppos[2].floor() as i32;
 
-                // Debounced Wilds walking biome transition -> triggers native Horizon Wilds banner!
+                // Debounced Wilds walking biome transition + Wonder discovery + Waypoint arrival clear!
+                if is_wilds_dimension(&dim_id) {
+                    let seed = rt.wilds_seed();
+                    let plan = wilds_plan::Plan::get(seed);
+                    for site in plan.sites.iter().filter(|s| s.kind.is_wonder()) {
+                        let d = ((px - site.x) as f64).hypot((pz - site.z) as f64);
+                        if d <= 96.0 {
+                            let entry = rt
+                                .player_wilds_wonders_seen
+                                .entry(uuid)
+                                .or_insert_with(|| (seed, HashSet::new()));
+                            if entry.0 != seed {
+                                entry.0 = seed;
+                                entry.1.clear();
+                            }
+                            entry.1.insert(site.id);
+                        }
+                    }
+                    let arrived = rt
+                        .player_wilds_waypoint
+                        .get(&uuid)
+                        .is_some_and(|(wseed, wp)| {
+                            *wseed == seed
+                                && (ppos[0] - wp.target[0]).hypot(ppos[2] - wp.target[2]) <= 8.0
+                        });
+                    if arrived {
+                        rt.player_wilds_waypoint.remove(&uuid);
+                        let _ = p.play_sound(
+                            host,
+                            "minecraft:entity.experience_orb.pickup",
+                            SoundSource::Players,
+                            0.55,
+                            1.35,
+                        );
+                        set_toast(&mut rt, uuid, "📍 Destination atteinte !");
+                        push_hud_sync(host, level, &mut rt, p);
+                    }
+                }
                 if is_wilds_dimension(&dim_id)
                     && let Some(new_biome) = rt
                         .wilds
@@ -1716,7 +1819,10 @@ impl Baf2Engine {
                 let facing = level
                     .block_property(&*host, gpos, "facing")
                     .unwrap_or_else(|| "east".to_owned());
-                if matches!(gid.as_str(), "baf2:belt_loader" | "baf2:fast_loader" | "baf2:express_loader") {
+                if recipes::is_loader_block(&gid) {
+                    if tick % 20 == 0 {
+                        machine_ops::settle_loader(host, level, gpos, &gid);
+                    }
                     let back_d = facing_delta(opposite_facing(&facing));
                     let back = [gpos[0] + back_d[0], gpos[1], gpos[2] + back_d[2]];
                     let fwd_d = facing_delta(&facing);
@@ -1788,13 +1894,15 @@ impl Baf2Engine {
                                         LoaderSource::ReactorWaste(det.min_pos),
                                     ));
                                 }
-                            } else if back_id == "minecraft:chest"
+                            } else if recipes::is_chest_block(&back_id)
                                 && let Some(cap) = level.capability(host, &ITEMS, back, None)
                             {
                                 let sz = cap.size(host);
                                 for idx in 0..sz {
+                                    // A worn tool stays in its chest: a belt would forget its wear.
                                     if cap.amount(host, idx) > 0
                                         && let Some(res) = cap.resource(host, idx)
+                                        && !gear::is_worn(res.as_stack())
                                     {
                                         let iid = res.item().id(&*host);
                                         candidate = Some((iid, LoaderSource::VanillaChest(idx, res)));
@@ -2960,6 +3068,9 @@ impl Baf2Engine {
             // Quests: once a second, every open quest whose goal is true completes (`quests.rs`).
             if tick % 20 == 0 {
                 advance_quests(host, level, &mut rt, &active_players);
+                for &player in &active_players {
+                    gear::tick_nova_sight(host, &mut rt.nova_sight, player);
+                }
                 post_quest_banners(&mut rt, &active_players);
             }
 
@@ -3012,6 +3123,10 @@ impl Baf2Engine {
                                         && let Some(epos) = e.position(&*host)
                                         && border_guard::same_slot_f64(p_slot, epos)
                                         && let Some(stack) = item_ent.stack(&*host)
+                                        && !gear::is_worn(&stack)
+                                        && !e
+                                            .tags(&*host)
+                                            .is_some_and(|tags| tags.iter().any(|t| t == OFF_BELT_TAG))
                                     {
                                         let bx = epos[0].floor() as i32;
                                         let by = epos[1].floor() as i32;

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: La fournaise devient l’emblème de Minefactory
 ---

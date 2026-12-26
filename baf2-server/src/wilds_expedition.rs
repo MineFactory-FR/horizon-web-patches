@@ -85,6 +85,15 @@ pub const fn vault_seed(biome: u8) -> &'static str {
     }
 }
 
+/// The lamp blocks found in the chests of a biome, to light an island at night: warm ones in the
+/// green and burnt lands, pale ones in the wet, cold and comet ones. No bench makes them.
+pub const fn lamps(biome: u8) -> &'static str {
+    match biome {
+        0 | 4 | 5 => "minecraft:glowstone",
+        _ => "minecraft:sea_lantern",
+    }
+}
+
 /// How many ranks of chests the Wild has, from 1 (`docs/WORLDS.md`, D-25).
 pub const CHEST_RANKS: u8 = 5;
 
@@ -144,6 +153,9 @@ pub fn chest_loot(rank: u8, biome: u8, roll: u64) -> Vec<Loot> {
     }
     if rank == 3 && chance(8, 50) {
         loot.push(fixed(vault_seed(biome), 1));
+    }
+    if chance(24, 45) {
+        loot.push(fixed(lamps(biome), 4 * u32::from(rank)));
     }
     if chance(16, 20)
         && let Some((key, _)) = chest_key(rank + 1)
@@ -582,8 +594,9 @@ pub fn animal_message(gained: &[(String, u32)], left: u8) -> String {
 /// Told to a player who tends an animal that has nothing left for them this cycle.
 pub const MSG_ANIMAL_EMPTY: &str = "Cet animal n'a plus rien pour vous avant le prochain cycle.";
 
-/// Where the nearest place is, for the Wild's HUD: its name, its distance and the way to
-/// it from where the player looks. `yaw` is the player's, in degrees (0 looks to +z).
+/// Legacy directional helper kept for unit coverage; the live Wilds HUD uses `monument_name` +
+/// `monument_target` and renders a 60 FPS vector compass arrow instead of written directions.
+#[allow(dead_code)]
 pub fn place_hint(name: &str, dx: f64, dz: f64, yaw: f32) -> String {
     let distance = dx.hypot(dz).round() as i64;
     if distance <= 12 {
@@ -616,7 +629,7 @@ mod tests {
 
     fn known_item(id: &str) -> bool {
         let quoted = format!("\"{id}\"");
-        RECIPES_SRC.contains(&quoted) || HARVEST_SRC.contains(&quoted)
+        RECIPES_SRC.contains(&quoted) || HARVEST_SRC.contains(&quoted) || (0..7).any(|biome| lamps(biome) == id)
     }
 
     #[test]

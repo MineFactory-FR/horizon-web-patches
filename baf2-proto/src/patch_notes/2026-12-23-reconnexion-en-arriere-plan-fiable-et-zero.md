@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Reconnexion en arrière-plan fiable et zéro flash noir
 ---

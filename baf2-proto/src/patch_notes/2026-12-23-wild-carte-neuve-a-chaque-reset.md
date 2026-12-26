@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Le Wild est refait : une carte neuve à chaque reset
 ---

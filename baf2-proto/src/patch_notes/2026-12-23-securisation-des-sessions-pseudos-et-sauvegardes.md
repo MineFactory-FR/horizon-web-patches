@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Sécurisation des sessions, pseudos et sauvegardes
 ---

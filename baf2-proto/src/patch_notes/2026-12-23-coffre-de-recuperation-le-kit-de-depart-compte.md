@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Coffre de récupération : le kit de départ compté une seule fois
 ---

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Écrans de redémarrage, erreurs et compatibilité clarifiés
 ---

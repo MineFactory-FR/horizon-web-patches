@@ -230,6 +230,82 @@ pub struct WorldMark {
 
 const GRID: i32 = 64;
 
+/// The land is worked out by squares of this many blocks a side, kept for the whole map, the
+/// wall and its foot included.
+const TILE: i32 = 64;
+const TILES: i32 = t::HALF / TILE + 1;
+/// How far around a square the land is read to smooth it: further than the foot of the highest
+/// cliff, so that two squares side by side agree on their border.
+const SMOOTH_REACH: i32 = 64;
+/// The land as drawn is kept in fractions of a block, with one bit more: whether it is held.
+const RAW_UNIT: f32 = 32.0;
+
+/// One value per column of each square, worked out the first time one of them is asked for.
+type Tiles = Vec<OnceLock<Vec<i16>>>;
+
+fn no_tiles() -> Tiles {
+    (0..(TILES * 2) * (TILES * 2)).map(|_| OnceLock::new()).collect()
+}
+
+/// The tile a column belongs to and its place in it; nothing outside the map.
+fn tile_of(x: i32, z: i32) -> Option<(usize, usize)> {
+    let (cx, cz) = (x.div_euclid(TILE) + TILES, z.div_euclid(TILE) + TILES);
+    let side = TILES * 2;
+    ((0..side).contains(&cx) && (0..side).contains(&cz))
+        .then(|| ((cx * side + cz) as usize, (x.rem_euclid(TILE) * TILE + z.rem_euclid(TILE)) as usize))
+}
+
+/// Lowers every free cell of a square `side` wide to one block above its lowest neighbour.
+/// A `held` cell keeps its height; the others follow it.
+fn lower_to_steps(cells: &mut [f32], held: &[bool], side: usize) {
+    // Twice both ways: held cells make detours, which one round would miss.
+    for _ in 0..2 {
+        for i in 0..side * side {
+            if !held[i] {
+                let (a, b) = (i / side, i % side);
+                if a > 0 { cells[i] = cells[i].min(cells[i - side] + 1.0) }
+                if b > 0 { cells[i] = cells[i].min(cells[i - 1] + 1.0) }
+            }
+        }
+        for i in (0..side * side).rev() {
+            if !held[i] {
+                let (a, b) = (i / side, i % side);
+                if a + 1 < side { cells[i] = cells[i].min(cells[i + side] + 1.0) }
+                if b + 1 < side { cells[i] = cells[i].min(cells[i + 1] + 1.0) }
+            }
+        }
+    }
+}
+
+/// [`lower_to_steps`] the other way up: raises the hollows.
+fn raise_to_steps(cells: &mut [f32], held: &[bool], side: usize) {
+    cells.iter_mut().for_each(|h| *h = -*h);
+    lower_to_steps(cells, held, side);
+    cells.iter_mut().for_each(|h| *h = -*h);
+}
+
+/// Gives a square of land steps of one block at most: cliffs are cut above and filled below by
+/// the same amount. The `held` cells do not move, and the land comes to meet them.
+fn walkable(land: &mut [f32], held: &[bool], side: usize) {
+    let bound = |none: f32| -> Vec<f32> { land.iter().zip(held).map(|(&h, &held)| if held { h } else { none }).collect() };
+    let (mut above, mut below) = (bound(f32::INFINITY), bound(f32::NEG_INFINITY));
+    lower_to_steps(&mut above, held, side);
+    raise_to_steps(&mut below, held, side);
+    for i in 0..land.len() {
+        if !held[i] {
+            land[i] = if below[i] > above[i] { (below[i] + above[i]) / 2.0 } else { land[i].clamp(below[i], above[i]) };
+        }
+    }
+    let (mut low, mut high) = (land.to_vec(), land.to_vec());
+    lower_to_steps(&mut low, held, side);
+    raise_to_steps(&mut high, held, side);
+    for i in 0..land.len() {
+        if !held[i] {
+            land[i] = (low[i] + high[i]) / 2.0;
+        }
+    }
+}
+
 /// Everything one cycle's seed decides.
 pub struct Plan {
     pub seed: i64,
@@ -237,6 +313,9 @@ pub struct Plan {
     pub sites: Vec<Site>,
     grid: HashMap<(i32, i32), Vec<u16>>,
     built: Vec<OnceLock<Arc<Built>>>,
+    /// The land as the relief draws it, and as one walks on it.
+    raw: Tiles,
+    land: Tiles,
     /// Where a player may land: quiet ground, far from every place.
     pub landings: Vec<[i32; 2]>,
 }
@@ -421,7 +500,7 @@ impl Plan {
             }
         }
         let built = sites.iter().map(|_| OnceLock::new()).collect();
-        let mut plan = Self { seed, layout, sites, grid, built, landings: Vec::new() };
+        let mut plan = Self { seed, layout, sites, grid, built, raw: no_tiles(), land: no_tiles(), landings: Vec::new() };
 
         // Landings: quiet biomes, dry even ground, and nothing built within sight.
         let mut landings = Vec::new();
@@ -473,8 +552,63 @@ impl Plan {
             .map(|&id| &self.sites[id as usize])
     }
 
-    /// The top block of the ground of a column, places included.
+    /// The top block of the ground of a column, places included. The Wild gives no block to
+    /// place and none to break: outside the cliffs of the wonders, the ground never steps by more than one
+    /// block, so that a player walks everywhere without a jump they cannot make.
     pub fn height(&self, x: i32, z: i32) -> i32 {
+        let Some((tile, at)) = tile_of(x, z) else {
+            return self.drawn(x, z).round() as i32;
+        };
+        i32::from(self.land[tile].get_or_init(|| self.smooth_tile(x.div_euclid(TILE) * TILE, z.div_euclid(TILE) * TILE))[at])
+    }
+
+    /// How steep the land was drawn at a column, in blocks: a slope made gentle for walking
+    /// still shows the rock of its cliff.
+    pub fn steepness(&self, x: i32, z: i32) -> i32 {
+        let h = self.raw(x, z).0;
+        let low = [(1, 0), (-1, 0), (0, 1), (0, -1)].iter().map(|(ox, oz)| self.raw(x + ox, z + oz).0).fold(h, f32::min);
+        let moved = (h - self.height(x, z) as f32).abs();
+        ((h - low).max(moved + 1.0)).round() as i32
+    }
+
+    /// Whether a column stays as drawn: the cliffs of the wonders, the land under a place, and
+    /// the wall that closes the map.
+    fn held(&self, x: i32, z: i32) -> bool {
+        x.abs().max(z.abs()) > t::HALF - t::RIM
+            || self.layout.keeps_its_cliff(x, z)
+            || self.sites_near(x, z).any(|s| {
+                let half = if s.kind.is_wonder() { s.half } else { s.pad };
+                half != [0, 0] && (x - s.x).abs() <= half[0] + 1 && (z - s.z).abs() <= half[1] + 1
+            })
+    }
+
+    /// The ground of a column as drawn, and whether it is [`Plan::held`].
+    fn raw(&self, x: i32, z: i32) -> (f32, bool) {
+        let Some((tile, at)) = tile_of(x, z) else {
+            return (self.drawn(x, z), true);
+        };
+        let tile = self.raw[tile].get_or_init(|| {
+            let (bx, bz) = (x.div_euclid(TILE) * TILE, z.div_euclid(TILE) * TILE);
+            (0..TILE * TILE)
+                .map(|i| (bx + i / TILE, bz + i % TILE))
+                .map(|(x, z)| (self.drawn(x, z) * RAW_UNIT).round() as i16 * 2 + i16::from(self.held(x, z)))
+                .collect()
+        });
+        (f32::from(tile[at] >> 1) / RAW_UNIT, tile[at] & 1 == 1)
+    }
+
+    /// The land of the square that starts at a column, as one walks on it.
+    fn smooth_tile(&self, x: i32, z: i32) -> Vec<i16> {
+        const SIDE: usize = (SMOOTH_REACH * 2 + TILE) as usize;
+        let column = |i: usize| (x - SMOOTH_REACH + (i / SIDE) as i32, z - SMOOTH_REACH + (i % SIDE) as i32);
+        let (mut land, held): (Vec<f32>, Vec<bool>) = (0..SIDE * SIDE).map(|i| self.raw(column(i).0, column(i).1)).unzip();
+        walkable(&mut land, &held, SIDE);
+        let (start, tile) = (SMOOTH_REACH as usize, TILE as usize);
+        (0..tile * tile).map(|i| land[(start + i / tile) * SIDE + start + i % tile].round() as i16).collect()
+    }
+
+    /// The ground of a column as the relief draws it, levelled around the places.
+    fn drawn(&self, x: i32, z: i32) -> f32 {
         let mut h = self.layout.ground(x, z);
         for s in self.sites_near(x, z) {
             if s.pad == [0, 0] {
@@ -488,7 +622,7 @@ impl Plan {
                 h = if d <= 0.0 { level } else { level + (h - level) * (d / 12.0) * (d / 12.0) };
             }
         }
-        h.round() as i32
+        h
     }
 
     pub fn biome(&self, x: i32, z: i32) -> u8 {
@@ -515,7 +649,7 @@ impl Plan {
             .get_or_init(|| {
                 let site = &self.sites[id as usize];
                 let seed = k::mix(self.layout.seed ^ (u64::from(id) << 20) ^ 0xB0_17);
-                let canvas = crate::wilds_sites::build(site, seed, &self.layout);
+                let canvas = crate::wilds_sites::build(site, seed, &|x, z| self.height(x, z));
                 let [sx, sz] = site.kind.footprint();
                 debug_assert_eq!([canvas.sx, canvas.sz], [sx, sz], "{:?} is not built at its footprint", site.kind);
                 let canvas = canvas.turned(site.quarter);
@@ -566,6 +700,33 @@ impl Plan {
     pub fn landing_in(&self, biome: u8) -> Option<[i32; 3]> {
         let [x, z] = *self.landings.iter().find(|[x, z]| self.biome(*x, *z) == biome)?;
         Some([x, self.height(x, z) + 1, z])
+    }
+
+    /// How far apart two landings of the same player are, as long as the map allows it.
+    pub const LANDING_SPREAD: f32 = 220.0;
+
+    /// The column of a landing for `roll`, for a player who already had the landings `seen` in
+    /// this cycle, the last one at the end: a new one, far from all of those and in another
+    /// biome than the last. What cannot be had is given up in that order: far from all of them,
+    /// another biome, far from the last one. A plain draw came back to the same spots within a
+    /// few entries. Nothing once every landing was seen.
+    pub fn fresh_landing(&self, roll: u64, seen: &[[i32; 2]]) -> Option<[i32; 2]> {
+        let away = |a: &[i32; 2], b: &[i32; 2]| ((a[0] - b[0]) as f32).hypot((a[1] - b[1]) as f32) >= Self::LANDING_SPREAD;
+        let new: Vec<[i32; 2]> = self.landings.iter().filter(|l| !seen.contains(l)).copied().collect();
+        let Some(last) = seen.last() else {
+            return new.get((roll % new.len().max(1) as u64) as usize).copied();
+        };
+        let elsewhere = |l: &[i32; 2]| self.biome(l[0], l[1]) != self.biome(last[0], last[1]);
+        let tests: [&dyn Fn(&[i32; 2]) -> bool; 4] = [
+            &|l| elsewhere(l) && seen.iter().all(|s| away(l, s)),
+            &|l| elsewhere(l) && away(l, last),
+            &|l| away(l, last),
+            &|_| true,
+        ];
+        tests.iter().find_map(|fits| {
+            let fitting: Vec<&[i32; 2]> = new.iter().filter(|l| fits(l)).collect();
+            fitting.get((roll % fitting.len().max(1) as u64) as usize).map(|l| **l)
+        })
     }
 
     /// A landing for `roll`: its column and the block to stand on.
@@ -701,6 +862,31 @@ mod tests {
         }
     }
 
+    /// Nothing can be placed or broken in the Wild: a step of two blocks is a wall.
+    #[test]
+    fn the_ground_never_steps_by_more_than_one_block_outside_the_cliffs_of_the_wonders() {
+        for seed in [1i64, 9001] {
+            let plan = Plan::new(seed);
+            let edge = t::HALF - t::RIM - 1;
+            let mut columns = 0;
+            for x in (-edge..edge).step_by(3) {
+                for z in -edge..edge {
+                    let h = plan.height(x, z);
+                    for (nx, nz) in [(x + 1, z), (x, z + 1)] {
+                        let step = (plan.height(nx, nz) - h).abs();
+                        let cliff = |x: i32, z: i32| plan.sites_near(x, z).any(|s| s.kind.is_wonder() && s.contains(x, z)) || plan.layout.keeps_its_cliff(x, z);
+                        // The breach of the volcano meets the wall of its crater.
+                        let volcano = plan.layout.wonders[t::ASH as usize];
+                        let near_volcano = ((x - volcano.x) as f32).hypot((z - volcano.z) as f32) < shape::VOLCANO_RADIUS;
+                        assert!(step <= 1 || cliff(x, z) || cliff(nx, nz) || near_volcano, "seed {seed}: a step of {step} at {x} {z}");
+                    }
+                    columns += 1;
+                }
+            }
+            assert!(columns > 700_000);
+        }
+    }
+
     #[test]
     fn a_player_lands_on_quiet_ground_far_from_every_place() {
         for seed in [1i64, 2, 3, 77, 9001] {
@@ -716,6 +902,29 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The same player never lands twice in the same place of a cycle while others are left,
+    /// and two entries in a row are far apart, in two biomes.
+    #[test]
+    fn a_player_never_lands_twice_in_the_same_place() {
+        for seed in [1i64, 2, 3, 77, 9001] {
+            let plan = Plan::new(seed);
+            let mut seen: Vec<[i32; 2]> = Vec::new();
+            for entry in 0..plan.landings.len() as u64 {
+                let at = plan.fresh_landing(k::mix(entry ^ seed as u64), &seen).expect("a landing is left");
+                assert!(!seen.contains(&at), "seed {seed}: landed twice at {at:?}");
+                if let Some(last) = seen.last()
+                    && entry < 12
+                {
+                    let d = ((at[0] - last[0]) as f32).hypot((at[1] - last[1]) as f32);
+                    assert!(d >= Plan::LANDING_SPREAD, "seed {seed}: entry {entry} only {d} blocks from the last");
+                    assert_ne!(plan.biome(at[0], at[1]), plan.biome(last[0], last[1]), "seed {seed}: entry {entry}");
+                }
+                seen.push(at);
+            }
+            assert_eq!(plan.fresh_landing(5, &seen), None, "every landing was seen");
         }
     }
 

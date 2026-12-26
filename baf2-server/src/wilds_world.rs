@@ -451,11 +451,23 @@ pub fn wilds_surface_height(x: i32, z: i32, seed: i64) -> i32 {
 }
 
 /// Where a player lands in the Wild of `seed` (D-23): one of its landing spots, drawn by
-/// `roll`, in a quiet biome and away from every place. Returns the feet position, the height
-/// of the ground there and the biome.
-pub fn wilds_landing(roll: u64, seed: i64) -> ([f64; 3], i32, u8) {
+/// `roll`, in a quiet biome and away from every place, and never one of `seen`, those they had
+/// in this cycle ([`Plan::fresh_landing`]). Adds it to `seen`. Returns the feet position, the
+/// height of the ground there and the biome.
+pub fn wilds_landing(roll: u64, seed: i64, seen: &mut Vec<[i32; 2]>) -> ([f64; 3], i32, u8) {
     let plan = Plan::get(seed);
-    let [x, y, z] = plan.landing(roll);
+    let column = plan.fresh_landing(roll, seen).or_else(|| {
+        // They saw them all: over again, still not where they landed last.
+        seen.drain(..seen.len().saturating_sub(1));
+        plan.fresh_landing(roll, seen)
+    });
+    let [x, y, z] = match column {
+        Some([x, z]) => {
+            seen.push([x, z]);
+            [x, plan.height(x, z) + 1, z]
+        }
+        None => plan.landing(roll),
+    };
     ([f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5], y - 1, plan.biome(x, z))
 }
 
@@ -564,7 +576,7 @@ mod tests {
         let seed = 987_654_321_i64;
         let mut seen = std::collections::HashSet::new();
         for roll in 0..40u64 {
-            let (pos, ground, biome) = wilds_landing(roll.wrapping_mul(0x9E37_79B9_7F4A_7C15), seed);
+            let (pos, ground, biome) = wilds_landing(roll.wrapping_mul(0x9E37_79B9_7F4A_7C15), seed, &mut Vec::new());
             let (x, z) = (pos[0].floor() as i32, pos[2].floor() as i32);
             assert_eq!(ground, wilds_surface_height(x, z, seed), "a landing is not on the ground");
             assert_eq!(pos[1], f64::from(ground + 1));

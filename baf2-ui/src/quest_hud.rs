@@ -238,6 +238,14 @@ pub fn hint_word(key: &str, fr: bool) -> &'static str {
         ("resize_reactor", false) => "resize it in Plan Mode",
         ("on_deposit", true) => "sur un gisement",
         ("on_deposit", false) => "on an ore deposit",
+        ("right_click_belt", true) => "clic droit : le tapis se vide",
+        ("right_click_belt", false) => "right-click: the belt empties",
+        ("growing_back", true) => "l'arbre repousse",
+        ("growing_back", false) => "the tree is growing back",
+        ("on_dirt", true) => "sur de la terre : un arbre y pousse",
+        ("on_dirt", false) => "on dirt: a tree grows there",
+        ("over_void", true) => "hors de l'île, au-dessus du vide",
+        ("over_void", false) => "past the edge, over the void",
         ("ruin_fields", true) => "une ferme du Wild",
         ("ruin_fields", false) => "a farm of the Wild",
         ("copper_wilds", _) => "Mer de Sel",
@@ -900,7 +908,12 @@ pub fn render_banner(host: &dyn ClientHost, draw: &mut dyn DrawContext, anim: &Q
     };
     let h = 59.0 + next_h + if has_more { 10.0 } else { 0.0 };
     let x = ((sw - w) * 0.5).floor();
-    let y = 22.0 + slide.round();
+    let base_y = if horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH {
+        38.0
+    } else {
+        22.0
+    };
+    let y = base_y + slide.round();
     panel(draw, [x, y, w, h], alpha);
     draw.fill([x + 1.0, y + 1.0, w - 2.0, 19.0], fade(accent, alpha));
     let head = word(if banner.is_side { "side_done" } else { "done" }, fr);

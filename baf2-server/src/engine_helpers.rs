@@ -122,7 +122,23 @@ impl Baf2Engine {
         };
         let active_slots: Vec<(String, SlotCoord)> = {
             let rt = self.runtime.lock().unwrap();
-            rt.slots.active_islands_snapshot()
+            rt.slots
+                .active_islands_snapshot()
+                .into_iter()
+                .filter(|(isl_id, _)| {
+                    // Never overwrite SQLite from an island whose unload job is wipe-only
+                    // (aborted load/reset/rollback) or already committed & mid-wipe!
+                    !rt.unload_jobs.iter().any(|u| {
+                        u.island_id == *isl_id
+                            && (u.wipe_only
+                                || matches!(
+                                    u.phase,
+                                    island_store::UnloadJobPhase::WipingBlocks
+                                        | island_store::UnloadJobPhase::Done
+                                ))
+                    })
+                })
+                .collect()
         };
         let mut committed = 0usize;
         for (isl_id, slot) in active_slots {
@@ -668,6 +684,318 @@ impl Baf2Engine {
         self.execute_teleport_hub_now(host, overworld, rt, player);
     }
 
+    /// Captures a player's current safe position as their 1-use `/back` bookmark before a teleport
+    /// or death. Skips transient/isolated dimensions (`wilds_transit`, `admin_lab`) and void heights.
+    pub(crate) fn record_back_location(
+        &self,
+        host: &dyn ServerHost,
+        rt: &mut FactoryRuntime,
+        player: PlayerRef,
+        from_death: bool,
+    ) {
+        let dim = player_dim_id(host, player);
+        if dim == DIM_WILDS_TRANSIT || dim == horizon_baf2_proto::DIM_ADMIN_LAB {
+            return;
+        }
+        let Some(pos) = EntityRef::from(player).position(host) else {
+            return;
+        };
+        if pos[1] < 1.0 {
+            return;
+        }
+        let rot = EntityRef::from(player).rotation(host).unwrap_or([180.0, 8.0]);
+        let bpos = [
+            pos[0].floor() as i32,
+            pos[1].floor() as i32,
+            pos[2].floor() as i32,
+        ];
+        let island_id = if dim == DIM_ISLANDS {
+            rt.slots
+                .island_at_world_pos(bpos)
+                .map(|(isl, _)| isl.to_owned())
+        } else {
+            None
+        };
+        let wilds_seed = is_wilds_dimension(&dim).then(|| rt.wilds_seed());
+        let was_pvp_zone = multiplayer::is_pvp_allowed_in(&dim, bpos, rt.wilds_seed());
+        rt.back_locations.insert(
+            player.uuid(),
+            BackLocation {
+                dim,
+                pos,
+                rot: player_location::sanitize_rot(rot),
+                island_id,
+                wilds_seed,
+                was_pvp_zone,
+                from_death,
+                saved_tick: rt.tick,
+            },
+        );
+    }
+
+    /// Requests `/back` teleport with full PvP anti-abuse:
+    /// - Blocked during 15s active PvP combat tag
+    /// - Blocked during 60s combat-log lock & 90s post-PvP-death revenge lock
+    /// - 3s uninterrupted extraction channel if standing inside a PvP Wilds biome
+    /// - Validates Wilds cycle seed and active island slot before returning
+    pub(crate) fn request_back_teleport(
+        &self,
+        host: &mut dyn ServerHost,
+        overworld: LevelRef,
+        rt: &mut FactoryRuntime,
+        player: PlayerRef,
+        is_admin: bool,
+    ) {
+        let uuid = player.uuid();
+        if let Some(db) = shared_world_db()
+            && self
+                .admin_lab
+                .ensure_clean_exit_if_leaving_lab(host, db, &self.staff, player)
+        {
+            set_toast(rt, uuid, "Sortie Admin Lab — inventaire survie restauré.");
+        }
+        if check_pvp_combat_locked(host, overworld, rt, player)
+            || check_back_pvp_lockout(host, overworld, rt, player)
+        {
+            return;
+        }
+        let Some(bm) = rt.back_locations.get(&uuid).cloned() else {
+            let msg = "[Back] Aucune position précédente enregistrée.";
+            let _ = player.tell(host, Text::literal(msg));
+            set_toast(rt, uuid, msg);
+            push_hud_sync(host, overworld, rt, player);
+            return;
+        };
+        if is_wilds_dimension(&bm.dim) && check_wilds_entry_cooldown(host, overworld, rt, player) {
+            return;
+        }
+        let cur_dim = player_dim_id(&*host, player);
+        let cur_pos = EntityRef::from(player)
+            .position(&*host)
+            .unwrap_or([0.5, 65.5, 4.5]);
+        let bpos = [
+            cur_pos[0].floor() as i32,
+            cur_pos[1].floor() as i32,
+            cur_pos[2].floor() as i32,
+        ];
+        if multiplayer::is_pvp_allowed_in(&cur_dim, bpos, rt.wilds_seed()) {
+            rt.extraction_channels.insert(
+                uuid,
+                ExtractionChannel {
+                    dest: ExtractionDest::Back(bm),
+                    started_tick: rt.tick,
+                    duration_ticks: PVP_EXTRACTION_TICKS,
+                    start_pos: cur_pos,
+                    label: "Extraction PvP -> /back (ne bougez pas)".to_owned(),
+                },
+            );
+            set_toast(rt, uuid, "Extraction /back (3 s) — ne bougez pas !");
+            play_oneshot(host, overworld, rt, player, "baf2:power_pulse", 0.65, 0.9);
+            push_hud_sync(host, overworld, rt, player);
+            return;
+        }
+        self.execute_back_teleport_now(host, overworld, rt, player, bm, is_admin);
+    }
+
+    /// Executes a validated 1-use `/back` teleport (with 5×5 chunk preload when returning to Wilds).
+    pub(crate) fn execute_back_teleport_now(
+        &self,
+        host: &mut dyn ServerHost,
+        overworld: LevelRef,
+        rt: &mut FactoryRuntime,
+        player: PlayerRef,
+        bm: BackLocation,
+        is_admin: bool,
+    ) {
+        let uuid = player.uuid();
+        rt.pending_location_restores.remove(&uuid);
+        rt.extraction_channels.remove(&uuid);
+        if check_pvp_combat_locked(host, overworld, rt, player)
+            || check_back_pvp_lockout(host, overworld, rt, player)
+        {
+            return;
+        }
+        if bm.dim == DIM_WILDS_TRANSIT || bm.dim == horizon_baf2_proto::DIM_ADMIN_LAB {
+            rt.back_locations.remove(&uuid);
+            set_toast(rt, uuid, "[Back] Position précédente expirée.");
+            push_hud_sync(host, overworld, rt, player);
+            return;
+        }
+        if is_wilds_dimension(&bm.dim) {
+            if check_wilds_entry_cooldown(host, overworld, rt, player) {
+                return;
+            }
+            let cur_seed = rt.wilds.as_ref().and_then(|w| {
+                (matches!(w.phase, wilds_lifecycle::WildsPhase::Running)
+                    && w.active_dim() == bm.dim
+                    && bm.wilds_seed == Some(w.active_seed))
+                .then_some(w.active_seed)
+            });
+            let Some(seed) = cur_seed else {
+                rt.back_locations.remove(&uuid);
+                let msg = "[Back] Position expirée : The Wilds s'est régénéré.";
+                let _ = player.tell(host, Text::literal(msg));
+                set_toast(rt, uuid, msg);
+                push_hud_sync(host, overworld, rt, player);
+                return;
+            };
+            // Consume 1-use bookmark before preloading so spam-clicking `/back` cannot re-trigger.
+            rt.back_locations.remove(&uuid);
+            host.close_menu(uuid);
+            rt.open_modals.remove(&uuid);
+            rt.open_machine_pos.remove(&uuid);
+            let clamped = player_location::clamp_wilds_pos(bm.pos, seed);
+            let surf = wilds_world::wilds_surface_height(
+                clamped[0].floor() as i32,
+                clamped[2].floor() as i32,
+                seed,
+            ) as f64
+                + 1.0;
+            let safe_y = clamped[1].max(surf).min(242.0);
+            let target = [clamped[0], safe_y, clamped[2]];
+            let cur_tick = rt.tick;
+            let ctrl = TICKET_CONTROLLER.get().copied();
+            let res = rt.wilds.as_mut().map(|w| {
+                w.queue_sky_drop_preload(
+                    host,
+                    player,
+                    uuid,
+                    Some(target),
+                    cur_tick,
+                    0.5,
+                    0.0,
+                    Some(bm.rot),
+                    ctrl,
+                    true,
+                )
+            });
+            match res {
+                Some(Ok(Some(_))) => {
+                    play_oneshot(host, overworld, rt, player, "baf2:teleport_whoosh", 0.78, 1.05);
+                    set_toast(rt, uuid, "[Back] Retour à votre position dans The Wilds.");
+                }
+                Some(Ok(None)) => {
+                    set_toast(rt, uuid, "[Back] Préparation de la zone dans The Wilds...");
+                }
+                Some(Err(err)) => {
+                    set_toast(rt, uuid, format!("[Back] {err}"));
+                }
+                None => {
+                    set_toast(rt, uuid, "[Back] The Wilds est indisponible.");
+                }
+            }
+            push_hud_sync(host, overworld, rt, player);
+            return;
+        }
+
+        if bm.dim == DIM_ISLANDS {
+            let bp = [
+                bm.pos[0].floor() as i32,
+                bm.pos[1].floor() as i32,
+                bm.pos[2].floor() as i32,
+            ];
+            let slot = SlotCoord::from_world_xz(bp[0], bp[2]);
+            let current_isl = rt.slots.island_at_slot(slot).map(str::to_owned);
+            if !rt.slots.is_slot_strictly_active(slot)
+                || bm.island_id.is_none()
+                || current_isl != bm.island_id
+            {
+                rt.back_locations.remove(&uuid);
+                let msg = "[Back] L'île précédente n'est plus chargée sur ce slot.";
+                let _ = player.tell(host, Text::literal(msg));
+                set_toast(rt, uuid, msg);
+                push_hud_sync(host, overworld, rt, player);
+                return;
+            }
+            if !is_admin
+                && let (Some(isl_id), Some(db)) = (bm.island_id.as_deref(), shared_world_db())
+            {
+                let uuid_str = format_uuid_dashed(uuid);
+                let is_member = db
+                    .get_member_role(isl_id, &uuid_str)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let is_public = db
+                    .find_island_by_id(isl_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.allow_visitors);
+                if !is_member && !is_public {
+                    rt.back_locations.remove(&uuid);
+                    let msg = "[Back] Cette île est désormais privée.";
+                    let _ = player.tell(host, Text::literal(msg));
+                    set_toast(rt, uuid, msg);
+                    push_hud_sync(host, overworld, rt, player);
+                    return;
+                }
+            }
+            rt.back_locations.remove(&uuid);
+            host.close_menu(uuid);
+            rt.open_modals.remove(&uuid);
+            rt.open_machine_pos.remove(&uuid);
+            let safe = player_location::find_safe_standing_pos(
+                &*host,
+                overworld,
+                bm.pos,
+                slot.spawn_pos(),
+                horizon_baf2_proto::ISLAND_BUILD_MIN_Y,
+                horizon_baf2_proto::ISLAND_BUILD_MAX_Y,
+                Some(slot.bounds_xz()),
+                self.staff.is_quarantined_staff(uuid),
+                false,
+            );
+            if let Some(w) = rt.wilds.as_mut() {
+                w.remove_transit_player(uuid);
+                w.grant_sky_drop_immunity(uuid, rt.tick);
+            }
+            let _ = EntityRef::from(player).teleport_to_level(
+                host,
+                DIM_ISLANDS,
+                safe.pos,
+                Some(bm.rot),
+            );
+            let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
+            apply_dynamic_view_distance(host, rt, player, DIM_ISLANDS);
+            play_oneshot(host, overworld, rt, player, "baf2:teleport_whoosh", 0.78, 1.05);
+            set_toast(rt, uuid, "[Back] Retour à votre position précédente.");
+            push_hud_sync(host, overworld, rt, player);
+            return;
+        }
+
+        // Hub return
+        rt.back_locations.remove(&uuid);
+        host.close_menu(uuid);
+        rt.open_modals.remove(&uuid);
+        rt.open_machine_pos.remove(&uuid);
+        let safe_pos = host
+            .level(DIM_HUB)
+            .map(|hub_lvl| {
+                player_location::find_safe_standing_pos(
+                    &*host,
+                    hub_lvl,
+                    bm.pos,
+                    HOME_POS,
+                    40,
+                    220,
+                    Some((-160, 160, -160, 160)),
+                    self.staff.is_quarantined_staff(uuid),
+                    false,
+                )
+                .pos
+            })
+            .unwrap_or(HOME_POS);
+        if let Some(w) = rt.wilds.as_mut() {
+            w.remove_transit_player(uuid);
+        }
+        let _ = EntityRef::from(player).teleport_to_level(host, DIM_HUB, safe_pos, Some(bm.rot));
+        let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
+        apply_dynamic_view_distance(host, rt, player, DIM_HUB);
+        play_oneshot(host, overworld, rt, player, "baf2:teleport_whoosh", 0.78, 1.05);
+        set_toast(rt, uuid, "[Back] Retour au Hub.");
+        push_hud_sync(host, overworld, rt, player);
+    }
+
     pub(crate) fn execute_teleport_home_now(
         &self,
         host: &mut dyn ServerHost,
@@ -676,6 +1004,7 @@ impl Baf2Engine {
         player: PlayerRef,
     ) {
         let uuid = player.uuid();
+        self.record_back_location(&*host, rt, player, false);
         rt.pending_location_restores.remove(&uuid);
         rt.extraction_channels.remove(&uuid);
         rt.open_modals.remove(&uuid);
@@ -744,6 +1073,7 @@ impl Baf2Engine {
         player: PlayerRef,
     ) {
         let uuid = player.uuid();
+        self.record_back_location(&*host, rt, player, false);
         rt.pending_location_restores.remove(&uuid);
         rt.extraction_channels.remove(&uuid);
         rt.open_modals.remove(&uuid);
@@ -876,6 +1206,7 @@ impl Baf2Engine {
         host_name: &str,
     ) -> bool {
         let vis_uuid = visitor.uuid();
+        self.record_back_location(&*host, rt, visitor, false);
         rt.pending_location_restores.remove(&vis_uuid);
         rt.extraction_channels.remove(&vis_uuid);
         let Some(slot) = rt.slots.slot_for_island(island_id) else {
@@ -943,6 +1274,7 @@ impl Baf2Engine {
         bm: HomingBookmark,
     ) {
         let uuid = player.uuid();
+        self.record_back_location(&*host, rt, player, false);
         rt.pending_location_restores.remove(&uuid);
         rt.extraction_channels.remove(&uuid);
         if bm.dim == DIM_WILDS_TRANSIT {

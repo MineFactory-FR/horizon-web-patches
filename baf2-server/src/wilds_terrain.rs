@@ -396,6 +396,31 @@ impl Layout {
         (((x - w.x) as f32).powi(2) + ((z - w.z) as f32).powi(2)).sqrt() < shape::PIT_RADIUS + 2.0
     }
 
+    /// Whether a column is part of a cliff that makes a wonder: the walls and the winding road
+    /// of the great pit, the canyon under the bridge, the crater of the volcano and the path
+    /// that climbs into it.
+    pub fn keeps_its_cliff(&self, x: i32, z: i32) -> bool {
+        use shape::*;
+        let at = |biome: u8| {
+            let w = &self.wonders[biome as usize];
+            ((x - w.x) as f32, (z - w.z) as f32)
+        };
+        let (dx, dz) = at(OCHRE);
+        if dx.hypot(dz) < PIT_RADIUS + 2.0 {
+            return true;
+        }
+        let (dx, dz) = at(ASH);
+        let (ux, uz) = quarter_vector(self.wonders[ASH as usize].quarter);
+        let out = dx * ux as f32 + dz * uz as f32;
+        let side = (dx * uz as f32 - dz * ux as f32).abs();
+        if dx.hypot(dz) < VOLCANO_RIM_RADIUS + 2.0 || (out > 0.0 && out < VOLCANO_RADIUS && side < 4.5 + out * 0.03) {
+            return true;
+        }
+        let (dx, dz) = at(PEAKS);
+        let (along, across) = if self.wonders[PEAKS as usize].along_x { (dx.abs(), dz.abs()) } else { (dz.abs(), dx.abs()) };
+        along < 215.0 && across < 46.0
+    }
+
     /// Whether a column is part of the land a wonder shapes: nothing natural grows or stands
     /// there, so that its roads and floors stay clear.
     pub fn on_wonder_ground(&self, x: i32, z: i32) -> bool {

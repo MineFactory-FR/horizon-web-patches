@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: balance
 title: Début de partie : combustible, île de départ et missions
 ---

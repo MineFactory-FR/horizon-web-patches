@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Hologrammes 3D du Hub et Podium Top-10 visibles
 ---

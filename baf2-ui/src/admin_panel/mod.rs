@@ -105,8 +105,20 @@ pub fn staff_pill_text(staff: &StaffHudState) -> Option<String> {
     staff_pill_text_for_mode(staff, mode, &badge)
 }
 
+pub(crate) fn staff_hud_pill_y(has_alert: bool, has_waila: bool, touch_mode: bool) -> f32 {
+    if has_alert {
+        if touch_mode { 76.0 } else { 48.0 }
+    } else if has_waila {
+        if touch_mode { 60.0 } else { 30.0 }
+    } else if touch_mode {
+        34.0
+    } else {
+        4.0
+    }
+}
+
 /// Renders the discreet amber Staff status pill top-center ONLY when Staff has active flags.
-/// Shifts below WAILA / Alert Banner so top-center elements never overlap.
+/// Shifts below Touch HUD top bar, WAILA, and Alert Banner so top-center elements never overlap.
 pub fn render_staff_hud_pill(draw: &mut dyn DrawContext, hud: &HudSync, sw: f32) {
     let Some(ref staff) = hud.staff else {
         return;
@@ -118,13 +130,8 @@ pub fn render_staff_hud_pill(draw: &mut dyn DrawContext, hud: &HudSync, sw: f32)
     let txt = truncate_str(&raw_txt, max_chars.max(12));
     let tw = (scaled_text_width(draw, &txt, 0.72, true) + 16.0).min(sw - 16.0);
     let tx = ((sw - tw) * 0.5).floor();
-    let ty = if hud.alert_banner.is_some() {
-        48.0
-    } else if hud.waila.is_some() {
-        30.0
-    } else {
-        4.0
-    };
+    let touch_mode = horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH;
+    let ty = staff_hud_pill_y(hud.alert_banner.is_some(), hud.waila.is_some(), touch_mode);
     draw.fill([tx, ty, tw, 14.0], 0xD82A1E08);
     draw_rect_outline(draw, [tx, ty, tw, 14.0], 1.0, BX_AMBER);
     draw.fill([tx + 1.0, ty + 1.0, 2.5, 12.0], BX_GOLD);
@@ -679,6 +686,16 @@ mod tests {
             out.as_slice(),
             [UiAction::Admin(AdminUiAction::SendStaffChat(m))] if m == "Salu"
         ));
+    }
+
+    #[test]
+    fn staff_hud_pill_clears_touch_bar_waila_and_alert_banner() {
+        assert_eq!(staff_hud_pill_y(false, false, false), 4.0);
+        assert_eq!(staff_hud_pill_y(false, true, false), 30.0);
+        assert_eq!(staff_hud_pill_y(true, false, false), 48.0);
+        assert_eq!(staff_hud_pill_y(false, false, true), 34.0);
+        assert_eq!(staff_hud_pill_y(false, true, true), 60.0);
+        assert_eq!(staff_hud_pill_y(true, false, true), 76.0);
     }
 
     #[test]

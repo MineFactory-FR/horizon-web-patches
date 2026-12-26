@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Journal des nouveautés consultable en jeu
 ---

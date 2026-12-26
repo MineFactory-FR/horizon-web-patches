@@ -162,7 +162,123 @@ pub struct WildsLootChip {
     pub label: String,
 }
 
-/// Authoritative Wilds HUD & cinematic biome-transition banner (`ADR-0010`).
+/// Category of a dynamic marker displayed on the native Wilds minimap (`baf2-ui/src/wilds_minimap.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WildsMarkerKind {
+    #[default]
+    Site,
+    Wonder,
+    Relay,
+    Chest,
+    Resource,
+    MobHostile,
+    MobElite,
+    MobBoss,
+    MobAnimal,
+    PlayerSafe,
+    PlayerPvp,
+    ShootingStar,
+    SupplyDrop,
+    Comet,
+    Death,
+}
+
+/// Compact dynamic marker rendered on the native Wilds minimap.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WildsMinimapMarker {
+    pub x: i32,
+    pub z: i32,
+    pub kind: WildsMarkerKind,
+    /// Optional Minecraft/BAF2 item id rendered as a miniature icon (e.g. nearby harvestable ore).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_id: String,
+    /// Optional short label for major points of interest.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Whether this marker is also rendered in Global Dezoom (`1536×1536`) mode.
+    #[serde(default)]
+    pub global: bool,
+}
+
+/// Kind of active Wilds waypoint (3D GPU beacon + HUD compass arrow + minimap ping).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WildsWaypointKind {
+    #[default]
+    Death,
+    SupplyDrop,
+    ShootingStar,
+    Wonder,
+    Site,
+}
+
+/// Single active Wilds waypoint (rendered exclusively inside The Wilds).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WildsWaypointSync {
+    pub kind: WildsWaypointKind,
+    pub target: [f64; 3],
+    pub label: String,
+    pub accent_argb: u32,
+}
+
+/// Terrain fill color (ARGB) for each of the 7 Wilds biomes on the native minimap.
+/// Chosen for instant visual separation between calm inner zones and PvP outer biomes.
+pub const fn wilds_biome_map_color(biome_index: u8) -> u32 {
+    match biome_index {
+        0 => 0xFF2B6F42, // Bois du Foudroyé — deep forest green
+        1 => 0xFFC7A86A, // Mer de Sel — warm salt sand
+        2 => 0xFF285F78, // Monts Fendus (PvP) — alpine slate blue
+        3 => 0xFF3A675D, // Marais des Forges — forge teal
+        4 => 0xFF9C5E35, // Terres Ocres — terracotta ochre
+        5 => 0xFF6B3135, // Plateau des Cendres (PvP) — volcanic ash red
+        _ => 0xFF563B7A, // Champ d'Impact (PvP) — cosmic crater violet
+    }
+}
+
+/// Signature item IDs displayed over each biome's centroid in Global Dezoom minimap mode.
+/// Uses crisp ingot/refined silhouettes (`iron_ingot`, `copper_ingot`, `gold_ingot`) rather than
+/// noisy ore blocks or vanilla raw lumps for instant readability at miniature icon scale.
+pub const fn wilds_biome_key_items(biome_index: u8) -> &'static [&'static str] {
+    match biome_index {
+        0 => &["minecraft:oak_log", "minecraft:iron_ingot"],
+        1 => &["minecraft:copper_ingot", "baf2:machine_parts"],
+        2 => &["baf2:raw_voltite", "minecraft:diamond"],
+        3 => &["baf2:dusk_moss", "minecraft:iron_ingot"],
+        4 => &["minecraft:gold_ingot", "minecraft:copper_ingot"],
+        5 => &["baf2:raw_uranium", "baf2:raw_voltite"],
+        _ => &["baf2:comet_shard", "baf2:raw_uranium"],
+    }
+}
+
+/// Normalizes any ore block or raw vanilla metal item ID into its clean ingot/refined sprite for
+/// Wilds minimap rendering (both local radar resource markers and Dezoom biome badges).
+pub fn wilds_minimap_display_item(item_id: &str) -> &str {
+    match item_id {
+        "minecraft:iron_ore" | "minecraft:deepslate_iron_ore" | "minecraft:raw_iron" => {
+            "minecraft:iron_ingot"
+        }
+        "minecraft:copper_ore" | "minecraft:deepslate_copper_ore" | "minecraft:raw_copper" => {
+            "minecraft:copper_ingot"
+        }
+        "minecraft:gold_ore"
+        | "minecraft:deepslate_gold_ore"
+        | "minecraft:nether_gold_ore"
+        | "minecraft:raw_gold" => "minecraft:gold_ingot",
+        "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" => "minecraft:coal",
+        "minecraft:diamond_ore" | "minecraft:deepslate_diamond_ore" => "minecraft:diamond",
+        "minecraft:emerald_ore" | "minecraft:deepslate_emerald_ore" => "minecraft:emerald",
+        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => "minecraft:redstone",
+        "minecraft:lapis_ore" | "minecraft:deepslate_lapis_ore" => "minecraft:lapis_lazuli",
+        "minecraft:nether_quartz_ore" => "minecraft:quartz",
+        "minecraft:ancient_debris" => "minecraft:netherite_ingot",
+        "baf2:voltite_ore" => "baf2:raw_voltite",
+        "baf2:uranium_ore" => "baf2:raw_uranium",
+        "baf2:comet_ore" => "baf2:comet_shard",
+        "baf2:dusk_moss_stone" => "baf2:dusk_moss",
+        other => other,
+    }
+}
+
+/// Authoritative Wilds HUD, minimap markers, active waypoint & cinematic biome-transition banner.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WildsHudSnapshot {
     pub in_wilds: bool,
@@ -184,6 +300,27 @@ pub struct WildsHudSnapshot {
     /// The player's expedition streak: caches opened in the Wild since their last death there.
     #[serde(default)]
     pub streak: u32,
+    /// Active cycle seed so the client builds and caches the 1536×1536 `BiomeMap` locally once per 3h cycle.
+    #[serde(default)]
+    pub wilds_seed: i64,
+    /// Core tier served by the current biome (`1..=5`).
+    #[serde(default)]
+    pub biome_tier: u8,
+    /// Compact dynamic markers for the native Wilds minimap (local radar + global events/relays/wonders).
+    #[serde(default)]
+    pub minimap_markers: Vec<WildsMinimapMarker>,
+    /// Single active Wilds waypoint (death, pinned supply drop, shooting star, or tablet wonder).
+    #[serde(default)]
+    pub active_waypoint: Option<WildsWaypointSync>,
+    /// Persisted player Wilds minimap display mode (`0 = Compact/Réduite` default, `1 = Normal`, `2 = Dezoom`).
+    #[serde(default)]
+    pub minimap_mode: u8,
+    /// Name of the nearest Wilds monument within radar range (empty when none is near).
+    #[serde(default)]
+    pub monument_name: String,
+    /// World `[x, z]` block coordinates of the nearest Wilds monument for 60 FPS client compass arrow.
+    #[serde(default)]
+    pub monument_target: Option<[i32; 2]>,
 }
 
 /// Immersive 3-4s reset transition overlay shown while inside `baf2_engine:wilds_transit`.

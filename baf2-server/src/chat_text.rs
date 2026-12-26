@@ -297,6 +297,44 @@ pub fn name_text(name: &str) -> Text {
         .paint(name, TextStyle::default())
 }
 
+/// First hex color of `name`'s custom chat color (if any), for native modals like Player Profile.
+pub fn name_color_hex(name: &str) -> Option<String> {
+    match look_of(name).name? {
+        ChatColor::Solid(rgb) => Some(chat_hex(rgb)),
+        ChatColor::Gradient(at) => GRADIENTS.get(at).and_then(|g| g.2.first().copied()).map(chat_hex),
+    }
+}
+
+/// Clickable player name that opens the native Horizon Player Profile modal on click
+/// (`/profile <name>`) and inserts `@<name> ` on Shift+Click.
+pub fn clickable_player_name(name: &str) -> Text {
+    let mut style = TextStyle::default();
+    style.click = Some(TextClick::RunCommand(format!("/profile {name}")));
+    style.insertion = Some(format!("@{name} "));
+    style.hover = Some(TextHover::Text(Box::new(colored(
+        format!("Cliquer : profil & actions de {name} · Shift+clic : @{name}"),
+        CHAT_TEXT_SOFT,
+    ))));
+    look_of(name)
+        .name
+        .unwrap_or(ChatColor::Solid(0xFFFFFF))
+        .paint(name, style)
+}
+
+/// Upgrades a bare player display name's click/hover/insertion so clicking any player name in chat
+/// opens the native Horizon Player Profile modal (`/profile <username>`) and Shift+Click inserts
+/// `@<username> `. Leaves custom prefixed names untouched.
+pub fn apply_player_profile_click(username: &str, display: &mut Text) {
+    if display.plain() == username && !username.is_empty() {
+        display.style.click = Some(TextClick::RunCommand(format!("/profile {username}")));
+        display.style.insertion = Some(format!("@{username} "));
+        display.style.hover = Some(TextHover::Text(Box::new(colored(
+            format!("Cliquer : profil & actions de {username} · Shift+clic : @{username}"),
+            CHAT_TEXT_SOFT,
+        ))));
+    }
+}
+
 /// The name the player list (`U`) shows, or `None` for the game's own.
 pub fn tab_list_name(name: &str) -> Option<Text> {
     look_of(name).name.map(|_| name_text(name))
@@ -310,6 +348,83 @@ pub fn restyle_display_name(username: &str, display: &mut Text) {
     {
         *display = color.paint(username, display.style.clone());
     }
+}
+
+/// Interactive bold action button `[label]` in chat (e.g. `[✓ Accepter]`, `[✕ Refuser]`, `[📋 Copier]`).
+pub fn action_pill(label: &str, rgb: u32, click: TextClick, hover: &str) -> Text {
+    clickable(bold(format!("[{label}]"), rgb), click, hover)
+}
+
+/// Interactive Wilds event alert line (supply drop / shooting star / tablet direction) with a
+/// 1-click `[📍 Suivre]` button pinning the Wilds-only 3D + minimap waypoint.
+pub fn wilds_waypoint_alert_line(
+    message: &str,
+    kind: horizon_baf2_proto::WildsWaypointKind,
+    pos: [i32; 3],
+    label: &str,
+) -> Text {
+    let (kind_key, accent_rgb) = match kind {
+        horizon_baf2_proto::WildsWaypointKind::SupplyDrop => ("drop", 0x38BDF8),
+        horizon_baf2_proto::WildsWaypointKind::ShootingStar => ("star", 0xFACC15),
+        horizon_baf2_proto::WildsWaypointKind::Wonder => ("wonder", 0xC084FC),
+        horizon_baf2_proto::WildsWaypointKind::Death => ("death", 0xF87171),
+        horizon_baf2_proto::WildsWaypointKind::Site => ("site", 0x34D399),
+    };
+    let clean_label: String = label
+        .chars()
+        .filter(|c| !matches!(c, '\n' | '\r'))
+        .take(28)
+        .collect();
+    let cmd = format!(
+        "/wp pin {} {} {} {} {}",
+        kind_key, pos[0], pos[1], pos[2], clean_label
+    );
+    let follow = action_pill(
+        "📍 Suivre",
+        accent_rgb,
+        TextClick::RunCommand(cmd),
+        "Cliquer pour afficher le waypoint 3D & minimap dans The Wilds",
+    );
+    line([colored(message, CHAT_TEXT), Text::literal(" "), follow])
+}
+
+/// Wilds tablet message with an optional 1-click `[📍 Suivre]` waypoint button when the tablet
+/// reveals the direction of a Wonder or site.
+pub fn wilds_tablet_line(text: &str, target: Option<(&str, [i32; 3], bool)>) -> Text {
+    let body = format!("Tablette : {text}");
+    match target {
+        Some((name, pos, is_wonder)) => wilds_waypoint_alert_line(
+            &body,
+            if is_wonder {
+                horizon_baf2_proto::WildsWaypointKind::Wonder
+            } else {
+                horizon_baf2_proto::WildsWaypointKind::Site
+            },
+            pos,
+            name,
+        ),
+        None => colored(body, CHAT_TEXT_SOFT),
+    }
+}
+
+/// Wilds death waypoint confirmation with 1-click `[✕ Retirer]` pill.
+pub fn wilds_death_waypoint_line(pos: [i32; 3]) -> Text {
+    let clear = action_pill(
+        "✕ Retirer",
+        0x94A3B8,
+        TextClick::RunCommand("/wp clear".to_owned()),
+        "Retirer le waypoint de mort (/wp clear)",
+    );
+    line([
+        colored(
+            format!(
+                "💀 Repère de mort activé dans The Wilds (x {}, z {}). ",
+                pos[0], pos[2]
+            ),
+            0xFCA5A5,
+        ),
+        clear,
+    ])
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -338,19 +453,365 @@ fn clickable(mut text: Text, click: TextClick, hint: &str) -> Text {
     text
 }
 
-/// `* Joss danse`, with the player's colours and codes.
+/// `* Joss danse`, with the player's colours, clickable profile name, and codes.
 pub fn action_line(name: &str, action: &str, may_scramble: bool) -> Text {
     let color = look_of(name).text.unwrap_or(CHAT_TEXT_SOFT);
     let mut said = player_text(action, Some(color), may_scramble).unwrap_or_default();
     said.style.italic = Some(true);
-    line([colored("* ", CHAT_TEXT_DIM), name_text(name), Text::literal(" "), said])
+    line([colored("* ", CHAT_TEXT_DIM), clickable_player_name(name), Text::literal(" "), said])
 }
 
-/// A private message `from` a player. The label stays a bare `[…]`, which the client draws as a tag.
-pub fn whisper_line(label: &str, from: &str, body: &str, may_scramble: bool) -> Text {
+/// A private message with clickable peer name and one-click `[↩ Répondre]` pill.
+/// Keeps a bare `[MP] ` first child so `baf2-ui/src/chat_style.rs` renders the magenta `[MP]` tag.
+pub fn whisper_line(incoming: bool, peer: &str, from: &str, body: &str, may_scramble: bool) -> Text {
     let color = look_of(from).text.unwrap_or(CHAT_TEXT);
     let said = player_text(body, Some(color), may_scramble).unwrap_or_default();
-    line([Text::literal(format!("[{label}] ")), said])
+    let dir = if incoming { "de " } else { "-> " };
+    let reply = action_pill(
+        "↩ Répondre",
+        0xF29BFF,
+        TextClick::SuggestCommand(format!("/msg {peer} ")),
+        &format!("Cliquer pour écrire à {peer}"),
+    );
+    line([
+        Text::literal("[MP] "),
+        colored(dir, CHAT_TEXT_DIM),
+        clickable_player_name(peer),
+        colored(" » ", CHAT_TEXT_DIM),
+        said,
+        Text::literal(" "),
+        reply,
+    ])
+}
+
+pub fn tpa_received_line(sender: &str, here: bool) -> Text {
+    let prompt = if here {
+        " vous invite à le rejoindre (60s) "
+    } else {
+        " demande à se téléporter sur vous (60s) "
+    };
+    line([
+        Text::literal("[TPA] "),
+        clickable_player_name(sender),
+        colored(prompt, CHAT_TEXT),
+        action_pill(
+            "✓ Accepter",
+            0x6BE68D,
+            TextClick::RunCommand(format!("/tpaccept {sender}")),
+            &format!("Exécuter /tpaccept {sender}"),
+        ),
+        Text::literal(" "),
+        action_pill(
+            "✕ Refuser",
+            0xFF7D73,
+            TextClick::RunCommand(format!("/tpdeny {sender}")),
+            &format!("Exécuter /tpdeny {sender}"),
+        ),
+    ])
+}
+
+pub fn tpa_sent_line(target: &str, here: bool) -> Text {
+    let kind = if here {
+        "Demande /tpahere envoyée à "
+    } else {
+        "Demande /tpa envoyée à "
+    };
+    line([
+        Text::literal("[TPA] "),
+        colored(kind, CHAT_TEXT_SOFT),
+        clickable_player_name(target),
+        colored(" (60s) ", CHAT_TEXT_DIM),
+        action_pill(
+            "✕ Annuler",
+            0xF2B33D,
+            TextClick::RunCommand("/tpcancel".into()),
+            "Annuler la demande (/tpcancel)",
+        ),
+    ])
+}
+
+pub fn visit_received_line(requester: &str, island_name: &str) -> Text {
+    line([
+        Text::literal("[Visite] "),
+        clickable_player_name(requester),
+        colored(format!(" souhaite visiter {island_name} (lecture seule · 60s) "), CHAT_TEXT),
+        action_pill(
+            "✓ Accepter",
+            0x6BE68D,
+            TextClick::RunCommand(format!("/visit accept {requester}")),
+            &format!("Accepter la visite de {requester}"),
+        ),
+        Text::literal(" "),
+        action_pill(
+            "✕ Refuser",
+            0xFF7D73,
+            TextClick::RunCommand(format!("/visit deny {requester}")),
+            &format!("Refuser la visite de {requester}"),
+        ),
+    ])
+}
+
+pub fn visit_sent_line(host_name: &str, island_name: &str) -> Text {
+    line([
+        Text::literal("[Visite] "),
+        colored("Demande envoyée à ", CHAT_TEXT_SOFT),
+        clickable_player_name(host_name),
+        colored(format!(" pour {island_name} (60s) "), CHAT_TEXT_DIM),
+        action_pill(
+            "✕ Annuler",
+            0xF2B33D,
+            TextClick::RunCommand("/visit cancel".into()),
+            "Annuler la demande de visite",
+        ),
+    ])
+}
+
+pub fn visit_active_host_line(visitor: &str, island_name: &str) -> Text {
+    line([
+        Text::literal("[Visite] "),
+        clickable_player_name(visitor),
+        colored(format!(" visite maintenant {island_name} "), CHAT_TEXT),
+        action_pill(
+            "Expulser",
+            0xFF7D73,
+            TextClick::RunCommand(format!("/visit kick {visitor}")),
+            &format!("Expulser {visitor} de l'île"),
+        ),
+    ])
+}
+
+pub fn trade_received_line(from: &str) -> Text {
+    line([
+        Text::literal("[Trade] "),
+        clickable_player_name(from),
+        colored(" propose un échange sécurisé (60s) ", CHAT_TEXT),
+        action_pill(
+            "✓ Accepter",
+            0x6BE68D,
+            TextClick::RunCommand("/trade_accept".into()),
+            "Accepter l'échange (/trade_accept)",
+        ),
+        Text::literal(" "),
+        action_pill(
+            "✕ Refuser",
+            0xFF7D73,
+            TextClick::RunCommand("/trade_cancel".into()),
+            "Refuser l'échange (/trade_cancel)",
+        ),
+    ])
+}
+
+pub fn trade_sent_line(target: &str) -> Text {
+    line([
+        Text::literal("[Trade] "),
+        colored("Demande d'échange envoyée à ", CHAT_TEXT_SOFT),
+        clickable_player_name(target),
+        colored(" (60s) ", CHAT_TEXT_DIM),
+        action_pill(
+            "✕ Annuler",
+            0xF2B33D,
+            TextClick::RunCommand("/trade_cancel".into()),
+            "Annuler l'échange",
+        ),
+    ])
+}
+
+pub fn trade_active_line(a: &str, b: &str) -> Text {
+    line([
+        Text::literal("[Trade] "),
+        colored("Échange actif (", CHAT_TEXT_SOFT),
+        clickable_player_name(a),
+        colored(" <-> ", CHAT_TEXT_DIM),
+        clickable_player_name(b),
+        colored(") · Tenez un item : ", CHAT_TEXT_SOFT),
+        action_pill("+1", 0x6FD3FF, TextClick::RunCommand("/trade_add 1".into()), "Ajouter 1 item en main"),
+        Text::literal(" "),
+        action_pill("+64", 0x6FD3FF, TextClick::RunCommand("/trade_add 64".into()), "Ajouter 64 items en main"),
+        Text::literal(" "),
+        action_pill("✓ Confirmer", 0x6BE68D, TextClick::RunCommand("/trade_confirm".into()), "Confirmer l'échange"),
+        Text::literal(" "),
+        action_pill("✕ Annuler", 0xFF7D73, TextClick::RunCommand("/trade_cancel".into()), "Annuler l'échange"),
+    ])
+}
+
+pub fn trade_offer_updated_line(count: u32, item_label: &str) -> Text {
+    line([
+        Text::literal("[Trade] "),
+        colored(format!("Offre mise à jour (+{count}x {item_label}) "), CHAT_TEXT),
+        action_pill("✓ Confirmer", 0x6BE68D, TextClick::RunCommand("/trade_confirm".into()), "Confirmer l'échange"),
+        Text::literal(" "),
+        action_pill("✕ Annuler", 0xFF7D73, TextClick::RunCommand("/trade_cancel".into()), "Annuler l'échange"),
+    ])
+}
+
+pub fn coop_invite_line(code: &str, members: &[(String, String)]) -> Text {
+    let join_cmd = format!("/coop_join {code}");
+    let mut parts = vec![
+        Text::literal("[Co-op] "),
+        colored(format!("Code (24h · 4 usages) : {code} "), CHAT_TEXT),
+        action_pill(
+            "Copier",
+            0x6FD3FF,
+            TextClick::CopyToClipboard(join_cmd.clone()),
+            "Copier /coop_join <code> dans le presse-papiers",
+        ),
+        Text::literal(" "),
+        action_pill(
+            "Partager",
+            0x4FE0C6,
+            TextClick::SuggestCommand(format!("Rejoins mon île avec : {join_cmd}")),
+            "Pré-remplir le message d'invitation dans le chat",
+        ),
+    ];
+    if !members.is_empty() {
+        parts.push(colored(" · Membres : ", CHAT_TEXT_DIM));
+        for (i, (mname, mrole)) in members.iter().enumerate() {
+            if i > 0 {
+                parts.push(colored(", ", CHAT_TEXT_DIM));
+            }
+            parts.push(clickable_player_name(mname));
+            parts.push(colored(format!(" ({mrole})"), CHAT_TEXT_DIM));
+        }
+    }
+    line(parts)
+}
+
+pub fn online_list_line(entries: &[(String, Option<String>)]) -> Text {
+    let mut parts = vec![Text::literal(format!("[En ligne · {}] ", entries.len()))];
+    if entries.is_empty() {
+        parts.push(colored("Aucun joueur", CHAT_TEXT_SOFT));
+    } else {
+        for (i, (pname, map_opt)) in entries.iter().enumerate() {
+            if i > 0 {
+                parts.push(colored(", ", CHAT_TEXT_DIM));
+            }
+            parts.push(clickable_player_name(pname));
+            if let Some(map_lbl) = map_opt {
+                parts.push(colored(format!(" ({map_lbl})"), CHAT_TEXT_DIM));
+            }
+        }
+    }
+    line(parts)
+}
+
+/// Formats a player chat message with colour codes AND highlights `@<OnlineName>` mentions in
+/// clickable warm gold (`#FFE066`), returning `(optional_styled_text, unique_mentioned_names)`.
+pub fn style_player_message_with_mentions(
+    raw: &str,
+    base_color: Option<u32>,
+    may_scramble: bool,
+    online_names: &[String],
+) -> (Option<Text>, Vec<String>) {
+    let base = player_text(raw, base_color, may_scramble);
+    if !raw.contains('@') || online_names.is_empty() {
+        return (base, Vec::new());
+    }
+    // Sort longest first so `@AlexPro` matches before `@Alex`.
+    let mut sorted_names: Vec<&str> = online_names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !n.is_empty())
+        .collect();
+    sorted_names.sort_by_key(|a| std::cmp::Reverse(a.len()));
+
+    let mut mentioned: Vec<String> = Vec::new();
+    let source = base.unwrap_or_else(|| Text::literal(raw));
+    let mut any_hit = false;
+
+    fn rewrite_node(
+        node: &Text,
+        names: &[&str],
+        mentioned: &mut Vec<String>,
+        any_hit: &mut bool,
+    ) -> Text {
+        if let mod_api::text::TextContent::Literal(ref s) = node.content
+            && node.children.is_empty()
+            && s.contains('@')
+        {
+            let mut out_parts: Vec<Text> = Vec::new();
+            let mut cursor = 0usize;
+            let bytes = s.as_bytes();
+            while cursor < s.len() {
+                let Some(rel_at) = s[cursor..].find('@') else {
+                    if cursor < s.len() {
+                        out_parts.push(Text::literal(&s[cursor..]).with_style(node.style.clone()));
+                    }
+                    break;
+                };
+                let at = cursor + rel_at;
+                let prev_ok = at == 0
+                    || !s[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                let after = &s[at + 1..];
+                let mut matched: Option<&str> = None;
+                if prev_ok {
+                    for &cand in names {
+                        if after.len() >= cand.len()
+                            && after.is_char_boundary(cand.len())
+                            && after[..cand.len()].eq_ignore_ascii_case(cand)
+                        {
+                            let end_ok = after[cand.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                            if end_ok {
+                                matched = Some(cand);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(canon) = matched {
+                    if at > cursor {
+                        out_parts.push(Text::literal(&s[cursor..at]).with_style(node.style.clone()));
+                    }
+                    let mut mstyle = TextStyle::default();
+                    mstyle.color = Some(chat_hex(0xFFE066));
+                    mstyle.bold = Some(true);
+                    mstyle.click = Some(TextClick::RunCommand(format!("/profile {canon}")));
+                    mstyle.insertion = Some(format!("@{canon} "));
+                    mstyle.hover = Some(TextHover::Text(Box::new(colored(
+                        format!("Profil & actions de {canon}"),
+                        CHAT_TEXT_SOFT,
+                    ))));
+                    out_parts.push(Text::literal(format!("@{canon}")).with_style(mstyle));
+                    if !mentioned.iter().any(|m| m.eq_ignore_ascii_case(canon)) {
+                        mentioned.push(canon.to_owned());
+                    }
+                    *any_hit = true;
+                    cursor = at + 1 + canon.len();
+                } else {
+                    let next_char_len = s[at..].chars().next().map_or(1, char::len_utf8);
+                    let next_pos = (at + next_char_len).min(bytes.len());
+                    out_parts.push(Text::literal(&s[cursor..next_pos]).with_style(node.style.clone()));
+                    cursor = next_pos;
+                }
+            }
+            if !out_parts.is_empty() {
+                return line(out_parts);
+            }
+        }
+        if node.children.is_empty() {
+            return node.clone();
+        }
+        let mut rebuilt = Text::literal("").with_style(node.style.clone());
+        rebuilt.content = node.content.clone();
+        for ch in &node.children {
+            rebuilt = rebuilt.append(rewrite_node(ch, names, mentioned, any_hit));
+        }
+        rebuilt
+    }
+
+    let rewritten = rewrite_node(&source, &sorted_names, &mut mentioned, &mut any_hit);
+    if any_hit {
+        (Some(rewritten), mentioned)
+    } else if player_text(raw, base_color, may_scramble).is_some() {
+        (Some(source), Vec::new())
+    } else {
+        (None, Vec::new())
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -380,27 +841,42 @@ pub fn achievement_card(frame: AchievementFrame, name: &str, title: &str, descri
         AchievementFrame::Goal => (ChatCardKind::Goal, "Objectif", " atteint par "),
         AchievementFrame::Challenge => (ChatCardKind::Challenge, "Défi", " relevé par "),
     };
-    let heading = line([bold(what, kind.accent()), colored(by, CHAT_TEXT_SOFT), name_text(name)]);
+    let heading = line([bold(what, kind.accent()), colored(by, CHAT_TEXT_SOFT), clickable_player_name(name)]);
     card(kind, heading, [title_and_detail(title, description)])
 }
 
-pub fn patch_note_card(note: &PatchNote) -> Text {
+pub fn patch_note_card(note: &PatchNote, fr: bool) -> Text {
     let kind = ChatCardKind::Update;
     let heading = line([
-        bold("Nouveautés", kind.accent()),
-        colored(format!(" · {}", note.heading()), CHAT_TEXT_DIM),
+        bold(if fr { "Nouveautés" } else { "Patch Notes" }, kind.accent()),
+        colored(format!(" · {}", note.heading_localized(fr)), CHAT_TEXT_DIM),
     ]);
-    let read = line([
-        colored("Touche ", CHAT_TEXT_SOFT),
-        colored("N", CHAT_ACTION),
-        colored(" ou ", CHAT_TEXT_SOFT),
-        colored("/patchnotes", CHAT_ACTION),
-        colored(" pour tout lire", CHAT_TEXT_SOFT),
-    ]);
+    let read = if fr {
+        line([
+            colored("Touche ", CHAT_TEXT_SOFT),
+            colored("N", CHAT_ACTION),
+            colored(" ou ", CHAT_TEXT_SOFT),
+            colored("/patchnotes", CHAT_ACTION),
+            colored(" pour tout lire", CHAT_TEXT_SOFT),
+        ])
+    } else {
+        line([
+            colored("Press ", CHAT_TEXT_SOFT),
+            colored("N", CHAT_ACTION),
+            colored(" or ", CHAT_TEXT_SOFT),
+            colored("/patchnotes", CHAT_ACTION),
+            colored(" to read all", CHAT_TEXT_SOFT),
+        ])
+    };
+    let hover = if fr {
+        "Cliquer pour lire les nouveautés"
+    } else {
+        "Click to read patch notes"
+    };
     clickable(
-        card(kind, heading, [colored(note.title, CHAT_TEXT), read]),
+        card(kind, heading, [colored(note.title_localized(fr), CHAT_TEXT), read]),
         TextClick::RunCommand("/patchnotes".into()),
-        "Cliquer pour lire les nouveautés",
+        hover,
     )
 }
 
@@ -810,6 +1286,32 @@ mod tests {
     }
 
     #[test]
+    fn patch_note_card_renders_in_french_and_english() {
+        let note = PatchNote {
+            id: "2026-12-24-journal",
+            date: "2026-12-24",
+            published_at: "2026-12-24T13:00Z",
+            version: "",
+            category: horizon_baf2_proto::PatchNoteCategory::Feature,
+            title: "Journal bilingue",
+            title_en: "Bilingual journal",
+            lines: &["Ligne FR."],
+            lines_en: &["EN line."],
+        };
+        let fr_card = patch_note_card(&note, true);
+        assert_eq!(kind_of(&fr_card), Some(ChatCardKind::Update));
+        assert!(fr_card.plain().contains("Nouveautés · 24 déc. 2026"));
+        assert!(fr_card.plain().contains("Journal bilingue"));
+        assert!(fr_card.plain().contains("Touche N ou /patchnotes"));
+
+        let en_card = patch_note_card(&note, false);
+        assert_eq!(kind_of(&en_card), Some(ChatCardKind::Update));
+        assert!(en_card.plain().contains("Patch Notes · Dec 24, 2026"));
+        assert!(en_card.plain().contains("Bilingual journal"));
+        assert!(en_card.plain().contains("Press N or /patchnotes"));
+    }
+
+    #[test]
     fn every_colour_of_the_palette_is_one_click_away() {
         fn clicks(text: &Text, out: &mut Vec<String>) {
             if let Some(TextClick::RunCommand(command)) = &text.style.click {
@@ -826,5 +1328,46 @@ mod tests {
             assert!(matches!(target, "pseudo" | "texte" | "reset"));
             assert!(value.is_none_or(|v| ChatColor::parse(v).is_some()), "{command}");
         }
+    }
+
+    #[test]
+    fn clickable_social_lines_emit_profile_and_action_commands() {
+        let mut disp = Text::literal("Alice");
+        disp.style.click = Some(TextClick::SuggestCommand("/tell Alice ".into()));
+        apply_player_profile_click("Alice", &mut disp);
+        assert_eq!(disp.style.click, Some(TextClick::RunCommand("/profile Alice".into())));
+        assert_eq!(disp.style.insertion.as_deref(), Some("@Alice "));
+
+        let tpa = tpa_received_line("Alice", false);
+        assert!(tpa.plain().contains("[TPA] Alice"));
+        assert!(tpa.plain().contains("[✓ Accepter]"));
+        assert!(tpa.plain().contains("[✕ Refuser]"));
+
+        let visit = visit_received_line("Bob", "Île de Alice");
+        assert!(visit.plain().contains("[Visite] Bob"));
+        assert!(visit.plain().contains("[✓ Accepter]"));
+
+        let trade = trade_received_line("Bob");
+        assert!(trade.plain().contains("[Trade] Bob"));
+        assert!(trade.plain().contains("[✓ Accepter]"));
+
+        let mp = whisper_line(true, "Alice", "Alice", "salut", false);
+        assert!(mp.plain().contains("[MP] de Alice » salut [↩ Répondre]"));
+    }
+
+    #[test]
+    fn mentions_highlight_online_players_with_word_boundaries() {
+        let online = vec!["Alex".to_owned(), "AlexPro".to_owned()];
+        let (styled, hits) = style_player_message_with_mentions(
+            "Salut @alexpro et @Alex! pas mail@alex.com",
+            None,
+            false,
+            &online,
+        );
+        assert_eq!(hits, vec!["AlexPro".to_owned(), "Alex".to_owned()]);
+        let txt = styled.expect("styled mentions");
+        assert!(txt.plain().contains("@AlexPro"));
+        assert!(txt.plain().contains("@Alex"));
+        assert!(txt.plain().contains("mail@alex.com"));
     }
 }

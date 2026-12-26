@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Connexion en jeu fluide sans recharger la partie
 ---

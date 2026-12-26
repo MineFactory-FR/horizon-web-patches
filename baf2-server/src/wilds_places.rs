@@ -217,9 +217,9 @@ const TABLET_LINES: [&str; 20] = [
     "« Il y a un nid tout en haut. N'y montez que si vous savez redescendre. »",
 ];
 
-/// What the tablet at `pos` says: one time in two the way to a wonder or to another kind of
-/// place, otherwise a line the old workers left. The same for everyone during a cycle.
-pub fn tablet_text(plan: &Plan, pos: [i32; 3]) -> String {
+/// What the tablet at `pos` says, plus the pointed site `(site_id, kind, [x, y, z])` when it
+/// gives directions — allowing 1-click `[📍 Suivre]` waypoints and Wonder discovery on the minimap.
+pub fn tablet_hint(plan: &Plan, pos: [i32; 3]) -> (String, Option<(u16, SiteKind, [i32; 3])>) {
     let roll = chest_roll(plan.seed, pos, 0x007A_B1E7);
     let here = plan.site_at(pos[0], pos[2]).map(|s| s.id);
     if roll.is_multiple_of(2) {
@@ -235,10 +235,23 @@ pub fn tablet_text(plan: &Plan, pos: [i32; 3]) -> String {
         if let Some((site, distance)) = target {
             let way = wind(f64::from(site.x - pos[0]), f64::from(site.z - pos[2]));
             let far = ((distance / 10.0).round() * 10.0) as i32;
-            return format!("« Pour qui cherche {} : {far} blocs {way}. »", site.kind.name());
+            return (
+                format!("« Pour qui cherche {} : {far} blocs {way}. »", site.kind.name()),
+                Some((site.id, site.kind, [site.x, site.level + 2, site.z])),
+            );
         }
     }
-    TABLET_LINES[((roll >> 8) % TABLET_LINES.len() as u64) as usize].to_owned()
+    (
+        TABLET_LINES[((roll >> 8) % TABLET_LINES.len() as u64) as usize].to_owned(),
+        None,
+    )
+}
+
+/// What the tablet at `pos` says: one time in two the way to a wonder or to another kind of
+/// place, otherwise a line the old workers left. The same for everyone during a cycle.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn tablet_text(plan: &Plan, pos: [i32; 3]) -> String {
+    tablet_hint(plan, pos).0
 }
 
 #[cfg(test)]

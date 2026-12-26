@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Commande /discord, touche AZERTY et sauvegardes fluides
 ---

@@ -92,7 +92,7 @@ CLIENT_ONLY_TARGET_RE = re.compile(
     r"crates/horizon-os/src/(web|net)\.rs$|"
     r"crates/horizon-client/assets/horizon/lang/|"
     r"crates/horizon-client/src/title(\.rs|/)|"
-    r"crates/horizon-client/src/game/interface/(auth_screen|skin_screen|startup_menu|render_settings|perspective|play_keys|screens|pointer_capture|ime|shader_packs|debug_options|render_tick)\.rs$|"
+    r"crates/horizon-client/src/game/interface/(auth_screen|issue_report_screen|skin_screen|startup_menu|render_settings|perspective|play_keys|screens|pointer_capture|ime|shader_packs|debug_options|render_tick)\.rs$|"
     r"crates/horizon-client/src/game/interface/(extras|pad_menu)/|"
     r"crates/horizon-client/src/game/runtime/(loading_screen|window_handler|event_loop|resource_loader|resource_tables)\.rs$"
     r")"

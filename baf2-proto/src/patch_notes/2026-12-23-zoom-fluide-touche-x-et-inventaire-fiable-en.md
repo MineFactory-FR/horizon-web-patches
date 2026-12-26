@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Zoom fluide (touche X) et inventaire fiable en zone protégée
 ---

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Missions : une carte lisible et un guide jusqu'au bon bloc
 ---

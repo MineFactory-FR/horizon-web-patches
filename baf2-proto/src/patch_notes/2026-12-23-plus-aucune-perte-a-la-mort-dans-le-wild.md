@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Plus aucune perte à la mort dans le Wild
 ---

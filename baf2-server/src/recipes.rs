@@ -519,6 +519,26 @@ pub fn is_belt_block(block_id: &str) -> bool {
     )
 }
 
+/// Storage of the base game a machine, a belt or a loader puts items into and takes them from.
+pub fn is_chest_block(block_id: &str) -> bool {
+    matches!(
+        block_id,
+        "minecraft:chest" | "minecraft:trapped_chest" | "minecraft:barrel"
+    )
+}
+
+/// Storage that takes items as fast as they come, where a belt takes them one behind the other.
+pub fn is_storage_block(block_id: &str) -> bool {
+    is_chest_block(block_id) || matches!(block_id, "baf2:storage_silo" | "baf2:dense_silo")
+}
+
+pub fn is_loader_block(block_id: &str) -> bool {
+    matches!(
+        block_id,
+        "baf2:belt_loader" | "baf2:fast_loader" | "baf2:express_loader"
+    )
+}
+
 #[allow(dead_code)]
 pub fn is_directional_baf2_block(block_id: &str) -> bool {
     is_belt_block(block_id)
@@ -1214,7 +1234,7 @@ pub(crate) fn quest_fr(id: &str) -> Option<(&'static str, &'static str)> {
         "t3_core_t4" => ("Améliorer le Cœur au Palier 4", "Palier 4 : île agrandie, Voltite, Moteur Voltite, Extracteurs Célestes, chaîne profonde et Jetpack Céleste."),
         "t4_voltite" => ("Énergie Voltite", "Les Cellules de Voltite concentrent une immense énergie, raffinée à partir de votre nouveau gisement de Voltite : posez-y une foreuse."),
         "t4_volt_engine" => ("Le Moteur Voltite", "Faites brûler une Cellule Voltite dans un Moteur Voltite, bien plus puissant qu'un Générateur, et posez un Accumulateur de Charge pour garder plus de courant."),
-        "t4_sky_tap" => ("Un Extracteur Céleste", "Un Extracteur Céleste remonte Voltite brute, Or brut et Diamants depuis le Wild sans quitter votre île."),
+        "t4_sky_tap" => ("Un Extracteur Céleste", "Posé au-dessus du vide, au bord de votre île, un Extracteur Céleste remonte Voltite brute, Or brut et Diamants."),
         "t4_deep_line" => ("La chaîne profonde", "Posez une Foreuse Profonde, un Concasseur Avancé et un Convoyeur Rapide : le fer sort bien plus vite, et le Palier 5 réclame beaucoup d'Acier."),
         "t4_moonstone" => ("Pierre de Lune", "Le Palier 5 demande de la Pierre de Lune et des Diamants. La Lentille à Minerai montre le minerai autour de vous dans le Wild : cherchez le diamant dans les Monts Fendus, un Briseur de Filon en main. La Pierre de Lune est la récompense de cette quête."),
         "t4_core_t5" => ("Améliorer le Cœur au Palier 5", "Palier 5 : île agrandie, Cuve Cristalline, Alliage Stellaire, comètes et Foreuse Stellaire."),

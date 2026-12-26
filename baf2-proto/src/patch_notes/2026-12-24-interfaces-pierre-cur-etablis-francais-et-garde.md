@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Interfaces pierre, Cœur, établis, français et garde mobile
 ---

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: La Balise de Rappel se fabrique, elle n'est plus offerte
 ---

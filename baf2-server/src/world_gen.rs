@@ -10,7 +10,7 @@
 //! - Community Hub Plaza is built once inside the dedicated `baf2_engine:hub` dimension.
 
 use crate::island_store::SlotCoord;
-use horizon_baf2_proto::{MAX_CORE_TIER, island_radius_for_tier};
+use horizon_baf2_proto::{ISLAND_BUILD_MIN_Y, MAX_CORE_TIER, island_radius_for_tier};
 use mod_api::{
     BlockUpdateFlags, ChunkRequestTicket, ChunkTicketState, LevelRef, ServerHost, TicketController,
 };
@@ -574,6 +574,7 @@ pub fn provision_island(host: &mut dyn ServerHost, level: LevelRef, index: u8) -
         host.commands().run_command("setworldspawn 0 65 4");
         host.commands().run_command("gamerule keep_inventory true");
         host.commands().run_command("gamerule advance_weather false");
+        host.commands().run_command("weather clear 1000000");
         host.commands().run_command("gamerule spawn_mobs false");
         host.commands().run_command("time set 6000");
     }
@@ -590,6 +591,7 @@ pub fn configure_global_gamerules(host: &mut dyn ServerHost) {
     // fire spread, vine spread, and mob griefing.
     host.commands().run_command("gamerule natural_health_regeneration true");
     host.commands().run_command("gamerule advance_weather false");
+    host.commands().run_command("weather clear 1000000");
     host.commands().run_command("gamerule spawn_mobs false");
     host.commands().run_command("gamerule allow_entering_nether_using_portals false");
     host.commands().run_command("gamerule tnt_explodes false");
@@ -974,6 +976,10 @@ pub fn provision_all_sandbox_at(
     }
     place(host, level, [ox - 10, oy + 1, oz - 2], "baf2:mob_farm[facing=east]");
     place(host, level, [ox - 10, oy + 1, oz - 4], "baf2:recycler[facing=east]");
+    // A Sky Tap works over the void only: the ground is open under this one.
+    for y in ISLAND_BUILD_MIN_Y..=oy {
+        place(host, level, [ox + 1, y, oz + 6], "minecraft:air");
+    }
     place(host, level, [ox + 1, oy + 1, oz + 6], "baf2:sky_tap");
     place(host, level, [ox + 1, oy + 1, oz + 8], "baf2:crystal_vat");
     // Real Particle Collider + 4 Aimed Lasers at distance 2 (N/E/S/W -> 8,000 focus/s!)

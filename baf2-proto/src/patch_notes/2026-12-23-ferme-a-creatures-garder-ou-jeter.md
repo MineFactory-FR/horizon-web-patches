@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Ferme à Créatures : Garder et Jeter visent le bon butin
 ---

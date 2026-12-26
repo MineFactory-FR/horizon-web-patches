@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Missions : validées dès que l'objectif est rempli
 ---

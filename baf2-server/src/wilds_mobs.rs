@@ -10,8 +10,9 @@
 
 use std::collections::HashMap;
 
+use horizon_baf2_proto::WildsMarkerKind;
 use mod_api::{
-    BossBarColor, BossBarRef, Compound, EntityRef, EquipmentSlot, Host, ItemStack, LevelRef, PlayerRef, ServerHost, Text,
+    BossBarColor, BossBarRef, Compound, EntityRef, EquipmentSlot, GameMode, Host, ItemStack, LevelRef, PlayerRef, ServerHost, Text,
 };
 
 use crate::wilds_expedition::{self, Creature, ELITE_DAMAGE, ELITE_HEALTH};
@@ -120,6 +121,40 @@ impl WildsMobs {
         self.tracked.len()
     }
 
+    /// Returns live tracked Wilds creatures within `max_dist` blocks of `center` for the local
+    /// Wilds minimap, prioritized by Boss > Elite > Hostile > Farm Animal.
+    pub fn minimap_mobs(
+        &self,
+        host: &dyn Host,
+        center: [f64; 3],
+        max_dist: f64,
+    ) -> Vec<([i32; 3], WildsMarkerKind)> {
+        let mut items: Vec<(u8, f64, [i32; 3], WildsMarkerKind)> = Vec::new();
+        for (&id, t) in &self.tracked {
+            let Some(pos) = host.entity(id).and_then(|e| e.position(host)) else {
+                continue;
+            };
+            let dist = (pos[0] - center[0]).hypot(pos[2] - center[2]);
+            if dist > max_dist {
+                continue;
+            }
+            let (prio, kind) = match t.role {
+                Role::Boss { .. } => (0, WildsMarkerKind::MobBoss),
+                Role::Elite => (1, WildsMarkerKind::MobElite),
+                Role::Guard | Role::Roamer | Role::Ambush => (2, WildsMarkerKind::MobHostile),
+                Role::Animal { .. } => (3, WildsMarkerKind::MobAnimal),
+            };
+            items.push((
+                prio,
+                dist,
+                [pos[0].floor() as i32, pos[1].floor() as i32, pos[2].floor() as i32],
+                kind,
+            ));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        items.into_iter().map(|(_, _, pos, kind)| (pos, kind)).collect()
+    }
+
     /// The keepers still standing whose post is within `radius` blocks of `pos`.
     pub fn keepers_near(&self, pos: [i32; 3], radius: i32) -> usize {
         self.tracked
@@ -221,6 +256,18 @@ impl WildsMobs {
         }
         for ent in to_discard {
             let _ = ent.discard(host);
+        }
+    }
+
+    /// Takes the masters' bars away from the players who left the Wild. The director itself only
+    /// runs while the Wild ticks, which it no longer does once its last player is gone.
+    pub fn hide_bars_from_absent(&self, host: &mut dyn ServerHost) {
+        for bar in self.bars.values() {
+            for player in bar.players(&*host).unwrap_or_default() {
+                if crate::player_dim_id(&*host, player) != self.dim {
+                    bar.remove_player(host, player);
+                }
+            }
         }
     }
 
@@ -361,33 +408,33 @@ impl WildsMobs {
                     }
                     self.fallen.remove(&(site.id, post));
                 }
-                if !is_open(&*host, level, mark.pos) {
+                let Some(stand) = post_stand(mark.pos, |p| level.block(&*host, p).map(|b| b.id(&*host) == "minecraft:air")) else {
                     continue;
-                }
+                };
                 let roll = hash_u64(i32::from(site.id), post as i32, 0, seed ^ 0x4755_4152_4453);
                 let (id, name, leash) = match role {
                     Role::Animal { kind } => {
                         let kind = usize::from(kind).min(ANIMALS.len() - 1);
-                        (spawn_animal(host, dim, ANIMALS[kind], mark.pos), wilds_expedition::ANIMAL_YIELDS[kind].name, 6)
+                        (spawn_animal(host, dim, ANIMALS[kind], stand), wilds_expedition::ANIMAL_YIELDS[kind].name, 6)
                     }
                     Role::Boss { wonder } => {
                         let boss = wilds_expedition::boss_of(site.biome, wonder);
-                        (spawn(host, dim, boss.creature, 1.0, 1.0, boss.scale, true, mark.pos), boss.creature.name, 14)
+                        (spawn(host, dim, boss.creature, 1.0, 1.0, boss.scale, true, stand), boss.creature.name, 14)
                     }
                     Role::Elite => {
                         let creature = wilds_expedition::pick_creature(site.biome, 1);
-                        (spawn(host, dim, creature, ELITE_HEALTH, ELITE_DAMAGE, 1.15, true, mark.pos), creature.elite_name, 12)
+                        (spawn(host, dim, creature, ELITE_HEALTH, ELITE_DAMAGE, 1.15, true, stand), creature.elite_name, 12)
                     }
                     _ => {
                         let creature = wilds_expedition::pick_creature(site.biome, roll);
-                        (spawn(host, dim, creature, 1.0, 1.0, 1.0, false, mark.pos), creature.name, 10)
+                        (spawn(host, dim, creature, 1.0, 1.0, 1.0, false, stand), creature.name, 10)
                     }
                 };
                 let Some(id) = id else {
                     continue;
                 };
                 if let Some(mob) = host.entity(id).and_then(|e| host.mob(e)) {
-                    mob.restrict_to(host, mark.pos, leash);
+                    mob.restrict_to(host, stand, leash);
                 }
                 if matches!(role, Role::Boss { .. })
                     && let Ok(Some(bar)) = host.create_boss_bar(&format!("{BOSS_BAR_PREFIX}{id}"), Text::literal(name))
@@ -426,8 +473,19 @@ impl WildsMobs {
         for id in stray {
             self.remove(host, id);
         }
+        let staff = crate::shared_staff();
+        let is_targetable_player = |host: &dyn ServerHost, p: PlayerRef| -> bool {
+            if staff.is_mob_immune_staff(p.uuid()) {
+                return false;
+            }
+            !matches!(
+                p.game_mode(host),
+                Some(GameMode::Creative | GameMode::Spectator)
+            )
+        };
         for (index, (player, at, settled)) in players.iter().enumerate() {
             if !settled
+                || !is_targetable_player(&*host, *player)
                 || self.tracked.len() >= WILD_CAP
                 || self.count_role_group(2) >= ROAM_CAP
             {
@@ -469,7 +527,8 @@ impl WildsMobs {
             }
         }
 
-        // Every hostile creature goes for the nearest player in reach, and a master shows its bar.
+        // Every hostile creature goes for the nearest targetable player in reach, drops aggro on
+        // `/staff` / Creative / Spectator players immediately, and a master shows its bar.
         for (&id, t) in &self.tracked {
             if !t.role.hostile() {
                 continue;
@@ -480,18 +539,26 @@ impl WildsMobs {
             let Some(at) = ent.position(&*host) else {
                 continue;
             };
-            let nearest = players
-                .iter()
-                .filter(|(_, _, settled)| *settled)
-                .map(|(p, pat, _)| (*p, (pat[0] - at[0]).hypot(pat[2] - at[2]), (pat[1] - at[1]).abs()))
-                .filter(|(_, d, dy)| *d <= AGGRO_RADIUS && *dy <= 10.0)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((player, _, _)) = nearest
-                && let Some(mob) = host.mob(ent)
-                && mob.target(&*host).is_none()
-                && let Some(target) = host.living(EntityRef::from(player))
-            {
-                mob.set_target(host, Some(target));
+            if let Some(mob) = host.mob(ent) {
+                let current_target_immune = mob
+                    .target(&*host)
+                    .is_some_and(|tgt| staff.is_entity_mob_immune(tgt.entity().id()));
+                if current_target_immune {
+                    mob.set_target(host, None);
+                }
+                if mob.target(&*host).is_none() {
+                    let nearest = players
+                        .iter()
+                        .filter(|(p, _, settled)| *settled && is_targetable_player(&*host, *p))
+                        .map(|(p, pat, _)| (*p, (pat[0] - at[0]).hypot(pat[2] - at[2]), (pat[1] - at[1]).abs()))
+                        .filter(|(_, d, dy)| *d <= AGGRO_RADIUS && *dy <= 10.0)
+                        .min_by(|a, b| a.1.total_cmp(&b.1));
+                    if let Some((player, _, _)) = nearest
+                        && let Some(target) = host.living(EntityRef::from(player))
+                    {
+                        mob.set_target(host, Some(target));
+                    }
+                }
             }
             if let Some(bar) = self.bars.get(&id).copied() {
                 if let Some(living) = host.living(ent) {
@@ -562,6 +629,34 @@ fn distance(at: [f64; 3], pos: [i32; 3]) -> f64 {
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
+/// How far from its post a creature may stand when something fills the post itself.
+const POST_SLACK: i32 = 3;
+
+/// Where the creature of the post `at` stands: the post, or the nearest place with room for it
+/// and a floor when a rail, a torch or a piece of the decor is on the post. `air` says whether a
+/// block is air, and nothing when it is not loaded. A post nobody could take would keep the
+/// chests of its place sealed for a whole cycle.
+fn post_stand(at: [i32; 3], air: impl Fn([i32; 3]) -> Option<bool>) -> Option<[i32; 3]> {
+    let room = |[x, y, z]: [i32; 3]| air([x, y, z]) == Some(true) && air([x, y + 1, z]) == Some(true);
+    if room(at) {
+        return Some(at);
+    }
+    let mut around: Vec<[i32; 3]> = Vec::new();
+    for dx in -POST_SLACK..=POST_SLACK {
+        for dy in -1..=1 {
+            for dz in -POST_SLACK..=POST_SLACK {
+                around.push([dx, dy, dz]);
+            }
+        }
+    }
+    // The same floor first, then the nearest.
+    around.sort_by_key(|[dx, dy, dz]| (dy.abs(), dx * dx + dz * dz));
+    around
+        .into_iter()
+        .map(|[dx, dy, dz]| [at[0] + dx, at[1] + dy, at[2] + dz])
+        .find(|&[x, y, z]| room([x, y, z]) && air([x, y - 1, z]) == Some(false))
+}
+
 /// Whether a creature can stand in the block `pos`: it and the one above are air.
 fn is_open(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> bool {
     [pos, [pos[0], pos[1] + 1, pos[2]]]
@@ -630,6 +725,31 @@ fn spawn_animal(host: &mut dyn ServerHost, dim: &str, kind: &str, pos: [i32; 3])
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_creature_of_a_place_finds_room_at_its_post() {
+        for seed in [1i64, 2, 3, 7_628_271_971_767_618_529] {
+            let plan = Plan::new(seed);
+            let mut chunks: HashMap<(i32, i32), crate::wilds_compose::ChunkBlocks> = HashMap::new();
+            for site in &plan.sites {
+                for mark in plan.marks(site.id) {
+                    if !matches!(mark.kind, MarkKind::Guard | MarkKind::Elite | MarkKind::Boss | MarkKind::Animal { .. }) {
+                        continue;
+                    }
+                    for x in [mark.pos[0] - POST_SLACK, mark.pos[0] + POST_SLACK] {
+                        for z in [mark.pos[2] - POST_SLACK, mark.pos[2] + POST_SLACK] {
+                            let key = (x.div_euclid(16), z.div_euclid(16));
+                            chunks.entry(key).or_insert_with(|| crate::wilds_compose::compose(&plan, key.0, key.1));
+                        }
+                    }
+                    let stand = post_stand(mark.pos, |[x, y, z]| {
+                        chunks.get(&(x.div_euclid(16), z.div_euclid(16))).map(|c| c.get(x.rem_euclid(16), y, z.rem_euclid(16)) == 0)
+                    });
+                    assert!(stand.is_some(), "seed {seed}: no room for {:?} of {:?} at {:?}", mark.kind, site.kind, mark.pos);
+                }
+            }
+        }
+    }
 
     #[test]
     fn partitioned_caps_and_unfallen_keepers_seal_chests_before_spawn() {

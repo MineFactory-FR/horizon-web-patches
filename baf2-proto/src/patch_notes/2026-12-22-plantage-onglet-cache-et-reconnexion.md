@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Plus de plantage en changeant d'onglet
 ---

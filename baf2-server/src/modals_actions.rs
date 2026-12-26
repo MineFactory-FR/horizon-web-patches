@@ -69,7 +69,6 @@ impl Baf2Engine {
     pub(crate) fn craft_recipe_for_player(
         &self,
         host: &mut dyn ServerHost,
-        level: LevelRef,
         rt: &mut FactoryRuntime,
         player: PlayerRef,
         bench_id: &str,
@@ -90,24 +89,33 @@ impl Baf2Engine {
             );
             return;
         }
-        let requested = times.clamp(1, 64);
+        let allowed = recipe
+            .ingredients
+            .iter()
+            .map(|&(id, need)| count_item_in_inventory(&*host, player, id) / need.max(1))
+            .min()
+            .unwrap_or(0);
+        let mut left = times.clamp(1, horizon_baf2_proto::MAX_CRAFT_TIMES).min(allowed);
+        // A stack at a time, for as long as there is room: only what the first stack leaves over
+        // may end up on the ground, however many were asked for.
+        let max_stack = native_slots::item_max_stack_size(&*host, recipe.output_item);
+        let per_round = (max_stack / recipe.output_count.max(1)).max(1);
         let mut crafted = 0u32;
-        for _ in 0..requested {
-            let can = recipe
-                .ingredients
-                .iter()
-                .all(|&(id, need)| count_item_in_inventory(&*host, player, id) >= need);
-            if !can {
+        while left > 0 {
+            let round = left.min(per_round);
+            let made = round * recipe.output_count;
+            if crafted > 0 && room_in_inventory(&*host, player, recipe.output_item) < made {
                 break;
             }
             for &(id, need) in recipe.ingredients {
-                consume_items_from_inventory(host, player, id, need);
+                consume_items_from_inventory(host, player, id, need * round);
             }
-            give_item(host, player, recipe.output_item, recipe.output_count);
-            crafted += 1;
+            give_item(host, player, recipe.output_item, made);
+            crafted += round;
+            left -= round;
         }
+        // No sound of its own: the button already clicks.
         if crafted > 0 {
-            play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.72, 1.08);
             set_toast(
                 rt,
                 player.uuid(),
@@ -206,7 +214,7 @@ impl Baf2Engine {
         Some(bid)
     }
 
-    /// Authorizes Homestead Core actions (`CoreDeliverAll`, `CoreFeedDuskMoss`, `CoreToggleCharge`):
+    /// Authorizes Homestead Core actions (`CoreDeliverAll`, `CoreDeliver`, `CoreFeedDuskMoss`, `CoreToggleCharge`):
     /// allowed either near the player's own island's `baf2:homestead_core` (on an `Active` editable slot)
     /// OR near the Hub's public `baf2:homestead_core` while the player's home island slot is `Active`.
     pub(crate) fn authorize_core_access(
@@ -244,6 +252,36 @@ impl Baf2Engine {
             return Some(SlotCoord::from_world_xz(pos[0], pos[2]));
         }
         None
+    }
+
+    /// Tells the player what the Core took. A tier it completes, a mission or a charge it waits for
+    /// is said by the Core itself, and must not be covered.
+    fn core_answer(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        rt: &mut FactoryRuntime,
+        player: PlayerRef,
+        (slot, tier): (SlotCoord, u32),
+        given: u32,
+    ) {
+        let uuid = player.uuid();
+        if given == 0 {
+            set_toast(rt, uuid, "Vous ne portez rien que le Cœur demande encore.");
+        } else {
+            let prog = rt.slot_progress(slot);
+            let complete = next_tier_spec(prog.core_tier).is_none_or(|next| {
+                next.requirements
+                    .iter()
+                    .all(|&(id, need)| prog.core_delivered.get(id).copied().unwrap_or(0) >= need)
+            });
+            if prog.core_tier == tier && !complete {
+                let noun = if given > 1 { "objets livrés" } else { "objet livré" };
+                set_toast(rt, uuid, format!("Cœur : {given} {noun}."));
+            }
+            play_oneshot(host, level, rt, player, "baf2:core_deliver", 0.8, 1.05);
+        }
+        push_hud_sync(host, level, rt, player);
     }
 
     /// Authorizes Wireless / Pocket Terminal actions (`OpenPocketTerminal`, `TerminalTake`, `TerminalStore`):
@@ -399,7 +437,7 @@ impl Baf2Engine {
                 if !self.authorize_bench_access(host, level, rt, player, &bench_id) {
                     return;
                 }
-                self.craft_recipe_for_player(host, level, rt, player, &bench_id, &recipe_id, times);
+                self.craft_recipe_for_player(host, rt, player, &bench_id, &recipe_id, times);
                 push_hud_sync(host, level, rt, player);
             }
             UiAction::RotateBlock { pos } => {
@@ -417,21 +455,7 @@ impl Baf2Engine {
                 }
                 if let Some(cur) = level.block_property(&*host, pos, "facing") {
                     let next = next_facing(&cur);
-                    let new_state = if is_corner_belt_block(&block_id) {
-                        format!("{block_id}[facing={next},turn=straight]")
-                    } else {
-                        format!("{block_id}[facing={next}]")
-                    };
-                    if let Some(st) = host.block_state_id(&new_state) {
-                        let _ = level.set_block(
-                            host,
-                            pos,
-                            st,
-                            BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE,
-                        );
-                        if is_corner_belt_block(&block_id) || block_id.starts_with("baf2:") {
-                            sync_belt_and_neighbors(host, level, pos, None);
-                        }
+                    if turn_block(host, level, pos, &block_id, next) {
                         play_oneshot(host, level, rt, player, "baf2:wrench_click", 0.75, 1.05);
                         set_toast(rt, uuid, format!("{} -> {next}", short_name(&block_id)));
                     }
@@ -442,28 +466,26 @@ impl Baf2Engine {
                 let Some(slot) = self.authorize_core_access(host, level, rt, player, pos) else {
                     return;
                 };
-                let prog = rt.slot_progress(slot);
+                let tier = rt.slot_progress(slot).core_tier;
                 let mut total = 0u32;
-                if let Some(next) = next_tier_spec(prog.core_tier) {
-                    for &(req_id, req_need) in next.requirements {
-                        let cur = prog.core_delivered.get(req_id).copied().unwrap_or(0);
-                        if cur < req_need {
-                            let have = count_item_in_inventory(&*host, player, req_id);
-                            let take = have.min(req_need - cur);
-                            if take > 0 {
-                                let removed = consume_items_from_inventory(host, player, req_id, take);
-                                total += try_deliver_to_core(host, level, rt, slot, req_id, removed, Some(player));
-                            }
+                if let Some(next) = next_tier_spec(tier) {
+                    for &(req_id, _) in next.requirements {
+                        // The Core grew: what it asks for from now on is another question.
+                        if rt.slot_progress(slot).core_tier != tier {
+                            break;
                         }
+                        total += deliver_carried_to_core(host, level, rt, slot, player, req_id, u32::MAX);
                     }
                 }
-                if total > 0 {
-                    set_toast(rt, uuid, format!("Core: +{total} items livres!"));
-                    play_oneshot(host, level, rt, player, "baf2:core_deliver", 0.8, 1.05);
-                } else {
-                    set_toast(rt, uuid, "Aucun item requis dans votre inventaire.");
-                }
-                push_hud_sync(host, level, rt, player);
+                self.core_answer(host, level, rt, player, (slot, tier), total);
+            }
+            UiAction::CoreDeliver { pos, item_id, amount } => {
+                let Some(slot) = self.authorize_core_access(host, level, rt, player, pos) else {
+                    return;
+                };
+                let tier = rt.slot_progress(slot).core_tier;
+                let given = deliver_carried_to_core(host, level, rt, slot, player, &item_id, amount);
+                self.core_answer(host, level, rt, player, (slot, tier), given);
             }
             UiAction::CoreFeedDuskMoss { pos } => {
                 let Some(slot) = self.authorize_core_access(host, level, rt, player, pos) else {
@@ -555,13 +577,16 @@ impl Baf2Engine {
                 };
                 if let Some(tid) = target_id {
                     let silo_cap = silo_cap_for_id(&silo_bid);
-                    let have = count_item_in_inventory(&*host, player, &tid);
+                    let have = count_unworn_in_inventory(&*host, player, &tid);
+                    if have == 0 && count_item_in_inventory(&*host, player, &tid) > 0 {
+                        set_toast(rt, uuid, gear::WORN_REFUSED);
+                    }
                     let space = silo_cap.saturating_sub(
                         rt.persisted.silos.get(&pos).map(|s| s.count).unwrap_or(0),
                     );
                     let want = if all { have } else { have.min(64) }.min(space);
                     if want > 0 {
-                        let taken = consume_items_from_inventory(host, player, &tid, want);
+                        let taken = consume_unworn_from_inventory(host, player, &tid, want);
                         let new_count = {
                             let entry = rt.persisted.silos.entry(pos).or_default();
                             entry.item = tid.clone();
@@ -1234,26 +1259,58 @@ impl Baf2Engine {
                 // One way into the Wild (docs/WORLDS.md, D-23): a landing drawn for this entry, in
                 // a quiet biome and away from every place. The index the client sends is not read.
                 let _ = biome;
+                self.record_back_location(&*host, rt, player, false);
                 host.close_menu(uuid);
                 rt.open_modals.remove(&uuid);
                 rt.open_machine_pos.remove(&uuid);
                 let cur_tick = rt.tick;
                 let target = rt.wilds_entry_target.remove(&uuid);
-                let landed = rt.wilds.as_mut().and_then(|w| w.sky_drop_player(host, player, uuid, target, cur_tick, 24.0));
-                if let Some(landed) = landed {
-                    let b = wilds_world::wilds_biome_def(landed);
-                    rt.drop_pad_stand.insert(
+                let ctrl = TICKET_CONTROLLER.get().copied();
+                let res = rt.wilds.as_mut().map(|w| {
+                    w.queue_sky_drop_preload(
+                        host,
+                        player,
                         uuid,
-                        DropPadStand {
-                            ticks: 0,
-                            pos: [0, -999, 0],
-                            triggered: true,
-                        },
-                    );
-                    play_oneshot(host, level, rt, player, "baf2:teleport_whoosh", 0.78, 1.0);
-                    set_toast(rt, uuid, format!("Le Wild : {}", b.name));
-                } else {
-                    set_toast(rt, uuid, "Le Wild est en cours de génération : réessayez dans 2 s.");
+                        target,
+                        cur_tick,
+                        WILDS_DROP_PAD_ENTRY_HEIGHT,
+                        -0.35,
+                        Some([0.0, 15.0]),
+                        ctrl,
+                        false,
+                    )
+                });
+                match res {
+                    Some(Ok(Some(landed))) => {
+                        let b = wilds_world::wilds_biome_def(landed);
+                        rt.drop_pad_stand.insert(
+                            uuid,
+                            DropPadStand {
+                                ticks: 0,
+                                pos: [0, -999, 0],
+                                triggered: true,
+                            },
+                        );
+                        play_oneshot(host, level, rt, player, "baf2:teleport_whoosh", 0.78, 1.0);
+                        set_toast(rt, uuid, format!("Descente vers {}", b.name));
+                    }
+                    Some(Ok(None)) => {
+                        rt.drop_pad_stand.insert(
+                            uuid,
+                            DropPadStand {
+                                ticks: 0,
+                                pos: [0, -999, 0],
+                                triggered: true,
+                            },
+                        );
+                        set_toast(rt, uuid, "Préparation de l'atterrissage...");
+                    }
+                    Some(Err(err)) => {
+                        set_toast(rt, uuid, err);
+                    }
+                    None => {
+                        set_toast(rt, uuid, "Le Wild est en cours de génération : réessayez dans 2 s.");
+                    }
                 }
                 push_hud_sync(host, level, rt, player);
             }
@@ -1389,13 +1446,14 @@ impl Baf2Engine {
                 if !rt.security.allow_patch_notes(uuid, cur_tick) {
                     return;
                 }
-                // The client opened its journal itself (N key): answer once, with no modal session
-                // to keep in step. The diff cache is left alone, the regular HUD sync is unchanged.
-                let mut sync = build_hud_sync(&*host, level, rt, uuid);
-                sync.patch_notes = patch_note_entries();
-                if let Ok(bytes) = serde_json::to_vec(&sync) {
-                    let _ = host.send_payload_to_players(&[player], &sync_payload_id(), PayloadBytes(bytes));
+                if let Some(note) = latest_patch_note() {
+                    rt.patch_note_hinted.insert(uuid);
+                    if let Some(db) = shared_world_db() {
+                        let _ = db.set_last_seen_patch_note_id(&format_uuid_dashed(uuid), note.id);
+                    }
                 }
+                // Answer once with the authoritative manifest; periodic 2 Hz HUD sync stays lightweight.
+                send_patch_notes_once(host, level, rt, player);
             }
             UiAction::Admin(admin_action) => {
                 self.handle_admin_ui_action(host, level, rt, player, admin_action);
@@ -1551,28 +1609,31 @@ impl Baf2Engine {
                 if !recipes::is_electrifiable_machine(&bid) {
                     set_toast(rt, uuid, "This machine does not take a Power Coupler.");
                 } else {
-                    let chosen = [
-                        ("baf2:nova_coupler", 3u8),
-                        ("baf2:advanced_coupler", 2u8),
-                        ("baf2:power_coupler", 1u8),
-                    ]
-                    .into_iter()
-                    .find(|&(cid, _)| count_item_in_inventory(&*host, player, cid) > 0);
-                    if let Some((cid, new_lvl)) = chosen {
-                        let old_lvl = rt.persisted.coupler_levels.get(&pos).copied().unwrap_or(0);
-                        if let Some(old_id) = recipes::coupler_item_for_level(old_lvl) {
-                            give_item(host, player, old_id, 1);
+                    // The one the player holds on the cursor is the one they chose.
+                    let fitted = machine_ops::coupler_level_at(rt, pos);
+                    let on_cursor = cursor_item(&*host, player)
+                        .filter(|id| recipes::coupler_spec_for_item(id).is_some());
+                    let coupler = on_cursor.clone().or_else(|| {
+                        ["baf2:nova_coupler", "baf2:advanced_coupler", "baf2:power_coupler"]
+                            .into_iter()
+                            .find(|id| count_item_in_inventory(&*host, player, id) > 0)
+                            .map(str::to_owned)
+                    });
+                    match coupler {
+                        None => set_toast(rt, uuid, "Craft a Power / Advanced / Nova Coupler first!"),
+                        Some(id) if recipes::coupler_spec_for_item(&id).is_some_and(|c| c.0 == fitted) => {
+                            set_toast(rt, uuid, format!("Deja equipe: {}.", short_name(&id)));
                         }
-                        consume_items_from_inventory(host, player, cid, 1);
-                        clear_and_refund_fuel_slot(host, level, player, pos, &bid);
-                        rt.persisted.electrified.insert(pos);
-                        rt.persisted.coupler_levels.insert(pos, new_lvl);
-                        rt.dirty = true;
-                        let (div, w) = recipes::coupler_divisor_and_power(new_lvl);
-                        play_oneshot(host, level, rt, player, "baf2:power_pulse", 0.75, 1.25);
-                        set_toast(rt, uuid, format!("{} installed ({div}x speed, {} W/s)!", short_name(cid), w as u32));
-                    } else {
-                        set_toast(rt, uuid, "Craft a Power / Advanced / Nova Coupler first!");
+                        Some(id) => {
+                            let taken = if on_cursor.is_some() {
+                                take_one_from_cursor(host, player)
+                            } else {
+                                consume_items_from_inventory(host, player, &id, 1) > 0
+                            };
+                            if taken {
+                                fit_coupler(host, level, rt, player, pos, &bid, &id);
+                            }
+                        }
                     }
                 }
                 push_hud_sync(host, level, rt, player);
@@ -1894,7 +1955,10 @@ impl Baf2Engine {
                 let Some(slot) = self.authorize_terminal_access(host, level, rt, player, false) else {
                     return;
                 };
-                let have = count_item_in_inventory(&*host, player, &item_id);
+                let have = count_unworn_in_inventory(&*host, player, &item_id);
+                if have == 0 && count_item_in_inventory(&*host, player, &item_id) > 0 {
+                    set_toast(rt, uuid, gear::WORN_REFUSED);
+                }
                 let want = if all { have } else { have.min(64) };
                 if want > 0 {
                     let mut left = want;
@@ -1926,7 +1990,7 @@ impl Baf2Engine {
                         }
                     }
                     if stored_total > 0 {
-                        consume_items_from_inventory(host, player, &item_id, stored_total);
+                        consume_unworn_from_inventory(host, player, &item_id, stored_total);
                         rt.dirty = true;
                         set_toast(rt, uuid, format!("Terminal: stored {stored_total}x {}", short_name(&item_id)));
                     }
@@ -2078,6 +2142,26 @@ impl Baf2Engine {
                 } else {
                     rt.quest_sounds_muted.insert(uuid);
                 }
+            }
+            UiAction::SetWildsMinimapMode { mode } => {
+                let cur_tick = rt.tick;
+                if !rt.security.allow_pref_write(uuid, cur_tick) {
+                    return;
+                }
+                let clamped = mode.min(2);
+                rt.player_wilds_minimap_mode.insert(uuid, clamped);
+                if let Some(db) = shared_world_db() {
+                    let pname = player.name(&*host).unwrap_or_default();
+                    let _ = db.update_player_prefs(
+                        &format_uuid_dashed(uuid),
+                        &pname,
+                        world_db::PlayerPrefsPatch {
+                            wilds_minimap_mode: Some(clamped),
+                            ..Default::default()
+                        },
+                    );
+                }
+                push_hud_sync(host, level, rt, player);
             }
             UiAction::ReactorPlanResize { pos, axis, delta } => {
                 let Some(bid) =
@@ -2320,6 +2404,44 @@ impl Baf2Engine {
                         amount: 512,
                     },
                 );
+            }
+            UiAction::OpenPlayerProfile { target } => {
+                self.open_player_profile_modal(host, level, rt, player, &target);
+            }
+            UiAction::SocialVisitPlayer { target } => {
+                self.social_request_visit(host, level, rt, player, &target);
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::SocialTpaPlayer { target, here } => {
+                self.social_send_tpa(host, level, rt, player, &target, here);
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::SocialTradePlayer { target } => {
+                self.social_request_trade(host, level, rt, player, &target);
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::SocialCoopInvite => {
+                self.social_create_coop_invite(host, level, rt, player);
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::SocialCoopKick { target } => {
+                self.social_kick_coop_member(host, level, rt, player, &target);
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::SocialToggleIgnore { target } => {
+                self.social_toggle_ignore(host, rt, player, &target);
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::SocialReportPlayer { target, reason } => {
+                match self.social_submit_report(host, player, &target, &reason) {
+                    Ok(rid) => set_toast(rt, uuid, format!("Signalement #{rid} envoyé au Staff.")),
+                    Err(e) => set_toast(rt, uuid, e),
+                }
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::SocialSetIslandPrivacy { public } => {
+                self.social_set_island_privacy(host, level, rt, player, public);
+                push_hud_sync(host, level, rt, player);
             }
         }
     }

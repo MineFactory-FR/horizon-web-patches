@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Hub communautaire v1, Podium Top 10 et hologrammes live
 ---

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Correctif ouverture des machines et stabilité serveur
 ---

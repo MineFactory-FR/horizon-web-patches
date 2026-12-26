@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Reprise exacte de votre position après reconnexion
 ---

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Annonce de redémarrage avant mise à jour
 ---

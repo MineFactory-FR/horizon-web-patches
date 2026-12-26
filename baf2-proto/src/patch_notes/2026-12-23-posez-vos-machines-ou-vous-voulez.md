@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Posez vos machines où vous voulez
 ---

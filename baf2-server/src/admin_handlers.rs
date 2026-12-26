@@ -322,10 +322,16 @@ impl Baf2Engine {
                 Flow::Cancel
             }
             "staff" => {
-                let mode = match event.command.argument("mode") {
-                    Some(CommandArgumentValue::String(s)) => s.trim().to_ascii_lowercase(),
-                    _ => String::new(),
-                };
+                let mode = event
+                    .command
+                    .literals
+                    .get(1)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .or_else(|| match event.command.argument("mode") {
+                        Some(CommandArgumentValue::String(s)) => Some(s.trim().to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
                 let Some(db) = shared_world_db() else {
                     return Flow::Cancel;
                 };
@@ -516,10 +522,16 @@ impl Baf2Engine {
     ) -> Flow {
         let uuid = player.uuid();
         let pname = player.name(&*host).unwrap_or_else(|| "Staff".into());
-        let sub = match event.command.argument("sub") {
-            Some(CommandArgumentValue::String(s)) => s.trim().to_ascii_lowercase(),
-            _ => "panel".to_owned(),
-        };
+        let sub = event
+            .command
+            .literals
+            .get(1)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .or_else(|| match event.command.argument("sub") {
+                Some(CommandArgumentValue::String(s)) => Some(s.trim().to_ascii_lowercase()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "panel".to_owned());
         let arg = match event.command.argument("arg") {
             Some(CommandArgumentValue::String(s)) => s.trim().to_owned(),
             _ => String::new(),
@@ -1230,9 +1242,14 @@ impl Baf2Engine {
         // 3. Atomically wipe `baf2-world.sqlite` gameplay tables
         let wiped_tables = db.wipe_world_for_reset()?;
 
-        // 4. Delete Horizon per-player `.dat` files (`players/data/` and `playerdata/`)
+        // 4. Delete Horizon per-player `.dat` files (Horizon 26.3 `baf2_skyblock/players/data/` + legacy fallbacks)
         let mut playerdata_removed = 0usize;
-        for sub in ["players/data", "playerdata"] {
+        for sub in [
+            "baf2_skyblock/players/data",
+            "baf2_skyblock/playerdata",
+            "players/data",
+            "playerdata",
+        ] {
             let dir = world_dir.join(sub);
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for entry in entries.flatten() {
@@ -2878,6 +2895,7 @@ impl Baf2Engine {
                             pvp_opt_in: Some(pr.pvp_opt_in),
                             auto_step: Some(pr.auto_step),
                             dynamic_render_distance: Some(pr.dynamic_render_distance),
+                            wilds_minimap_mode: Some(pr.wilds_minimap_mode.min(2)),
                         },
                     );
                 }

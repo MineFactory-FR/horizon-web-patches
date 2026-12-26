@@ -346,6 +346,9 @@ pub struct StaffInner {
     pub admin_preset_ids: HashMap<u128, String>,
     pub admin_vault_flags: HashMap<u128, u8>,
     pub admin_vault_summaries: HashMap<u128, StaffVaultSummary>,
+    /// Fast entity-id -> player UUID mirror so `living_change_target` can enforce Creative-like
+    /// mob immunity for `/staff` without touching `FactoryRuntime`'s mutex!
+    pub player_entity_to_uuid: HashMap<u32, u128>,
 }
 
 #[derive(Clone, Default)]
@@ -825,11 +828,85 @@ impl StaffRuntime {
             .unwrap_or(false)
     }
 
+    /// Returns `true` when `uuid` is in `/staff` mode, Admin Lab, or God mode — all mobs must
+    /// ignore them completely just like Creative mode (zero target acquisition, zero aggro, zero traps).
+    pub fn is_mob_immune_staff(&self, uuid: u128) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.sessions.get(&uuid).map(|s| s.staff_mode || s.in_admin_lab || s.god_mode))
+            .unwrap_or(false)
+    }
+
+    pub fn register_player_entity(&self, entity_id: u32, uuid: u128) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.player_entity_to_uuid.insert(entity_id, uuid);
+        }
+    }
+
+    /// Lock-safe check used directly inside `Hooks::living_change_target` and mob AI loops.
+    pub fn is_entity_mob_immune(&self, entity_id: u32) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| {
+                let uuid = *g.player_entity_to_uuid.get(&entity_id)?;
+                g.sessions
+                    .get(&uuid)
+                    .map(|s| s.staff_mode || s.in_admin_lab || s.god_mode)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Immediately drops aggro on every mob within 48 blocks currently targeting `player`
+    /// (called on entering `/staff` or enabling `/god`).
+    pub fn pacify_mobs_targeting_player(host: &mut dyn ServerHost, player: PlayerRef) {
+        let ent = EntityRef::from(player);
+        let target_id = ent.id();
+        let Some(level) = ent.level(&*host) else {
+            return;
+        };
+        let Some(pos) = ent.position(&*host) else {
+            return;
+        };
+        let min = [pos[0] - 48.0, pos[1] - 32.0, pos[2] - 48.0];
+        let max = [pos[0] + 48.0, pos[1] + 32.0, pos[2] + 48.0];
+        let Some(nearby) = level.entities_in(&*host, min, max) else {
+            return;
+        };
+        for e in nearby {
+            if let Some(mob) = host.mob(e)
+                && mob.target(&*host).is_some_and(|t| t.entity().id() == target_id)
+            {
+                mob.set_target(host, None);
+            }
+        }
+    }
+
     pub fn is_eco_frozen(&self, uuid: u128) -> bool {
         self.inner
             .lock()
             .ok()
             .is_some_and(|g| g.eco_frozen.contains(&uuid))
+    }
+
+    pub fn is_vanished(&self, uuid: u128) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.sessions.get(&uuid).map(|s| s.vanished))
+            .unwrap_or(false)
+    }
+
+    pub fn is_muted_now(&self, uuid: u128, now_unix: i64) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|g| {
+                g.muted_until
+                    .get(&uuid)
+                    .is_some_and(|opt| opt.is_none_or(|until| until > now_unix))
+            })
     }
 
     pub fn is_island_quarantined(&self, island_id: &str) -> Option<String> {
@@ -1018,6 +1095,7 @@ impl StaffRuntime {
             g.admin_preset_ids.remove(&uuid);
             g.admin_vault_flags.remove(&uuid);
             g.admin_vault_summaries.remove(&uuid);
+            g.player_entity_to_uuid.retain(|_, &mut u| u != uuid);
         }
     }
 
@@ -1121,7 +1199,9 @@ impl StaffRuntime {
             sess.flying = true;
             sess.god_mode = true;
             sess.speed_tier = 1;
+            g.player_entity_to_uuid.insert(EntityRef::from(player).id(), uuid);
         }
+        Self::pacify_mobs_targeting_player(host, player);
         if notify {
             let _ = player.tell(
                 host,
@@ -1343,6 +1423,9 @@ impl StaffRuntime {
         let _ = player.set_abilities(host, ab);
         if let Ok(mut g) = self.inner.lock() {
             g.sessions.entry(uuid).or_default().god_mode = next;
+        }
+        if next {
+            Self::pacify_mobs_targeting_player(host, player);
         }
         let _ = player.tell(
             host,

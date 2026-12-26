@@ -1,3 +1,16 @@
+diff --git a/crates/horizon-assets/Cargo.toml b/crates/horizon-assets/Cargo.toml
+index 20e0fad..5803259 100644
+--- a/crates/horizon-assets/Cargo.toml
++++ b/crates/horizon-assets/Cargo.toml
+@@ -15,7 +15,7 @@ serde = "1.0.229"
+ serde_json = { version = "1.0.151", features = ["raw_value"] }
+ 
+ # Archives everywhere but in wasm mods: the browser's build (atomics) reads zips too.
+-[target.'cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))'.dependencies]
++[target.'cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))'.dependencies]
+ zip = { version = "9.1.3", default-features = false, features = ["deflate"] }
+ 
+ [lints]
 diff --git a/crates/horizon-assets/src/item_bake.rs b/crates/horizon-assets/src/item_bake.rs
 index e869470..882a761 100644
 --- a/crates/horizon-assets/src/item_bake.rs
@@ -13,6 +26,146 @@ index e869470..882a761 100644
      let uv = match direction {
          Direction::South => [u0, v0, u1, v1],
          _ => [u1, v0, u0, v1],
+diff --git a/crates/horizon-assets/src/lib.rs b/crates/horizon-assets/src/lib.rs
+index 23ab378..94e41c3 100644
+--- a/crates/horizon-assets/src/lib.rs
++++ b/crates/horizon-assets/src/lib.rs
+@@ -15,7 +15,7 @@ pub mod obj;
+ pub mod palette;
+ pub mod resolve;
+ pub mod resource_source;
+-#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+ pub mod zip;
+ 
+ pub use json::DecodeError;
+diff --git a/crates/horizon-assets/src/resource_source.rs b/crates/horizon-assets/src/resource_source.rs
+index d888f6b..d7a55c6 100644
+--- a/crates/horizon-assets/src/resource_source.rs
++++ b/crates/horizon-assets/src/resource_source.rs
+@@ -1,7 +1,7 @@
+ //! Open resource layers, shared by asset packs and passive mod data.
+ //! Archive layers retain one reader and never materialize their entries.
+ //! Diverges from upstream: asset and passive jar-data layers share this source.
+-#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++#[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+ use crate::zip::Zip;
+ use horizon_os::fs::{self, PathExt};
+ use std::{
+@@ -62,7 +62,7 @@ type Guard = Option<Arc<dyn std::any::Any + Send + Sync>>;
+ enum Storage {
+     /// A folder, and what its owner keeps alive while it is read.
+     Directory(PathBuf, Guard),
+-    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+     Archive(Zip),
+     Prefix {
+         source: ResourceSource,
+@@ -123,7 +123,7 @@ impl std::fmt::Debug for ResourceSource {
+     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+         let kind = match self.0.as_ref() {
+             Storage::Directory(..) => "Directory",
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(_) => "Archive",
+             Storage::Prefix { .. } => "Prefix",
+             Storage::Index(..) => "Index",
+@@ -321,7 +321,7 @@ impl ResourceSource {
+                 .collect()
+         }
+         match self.0.as_ref() {
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => {
+                 collect(archive.names().filter(|name| stays_inside(name)), top)
+             }
+@@ -356,12 +356,12 @@ impl ResourceSource {
+     pub fn directory_holding(root: PathBuf, guard: Box<dyn std::any::Any + Send + Sync>) -> Self {
+         Self(Arc::new(Storage::Directory(root, Some(Arc::from(guard)))))
+     }
+-    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+     pub fn archive(path: &Path) -> io::Result<Self> {
+         Ok(Self::opened_archive(Zip::open(path)?))
+     }
+     /// Share an archive that was already opened while discovering its metadata.
+-    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++    #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+     pub fn opened_archive(archive: Zip) -> Self {
+         Self(Arc::new(Storage::Archive(archive)))
+     }
+@@ -429,7 +429,7 @@ impl ResourceSource {
+         }
+         match self.0.as_ref() {
+             Storage::Directory(root, _) => horizon_core::prepared_files::read(&root.join(name)),
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => archive.read(name),
+             Storage::Prefix { source, prefix } => source.read(&format!("{prefix}{name}")),
+             Storage::Index(files, _) => files
+@@ -450,7 +450,7 @@ impl ResourceSource {
+         }
+         match self.0.as_ref() {
+             Storage::Directory(root, _) => root.join(name).fs_is_file().then(|| root.clone()),
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(_) => None,
+             Storage::Prefix { source, prefix } => source.folder_of(&format!("{prefix}{name}")),
+             Storage::Index(files, _) => match &files.get(name)?.0 {
+@@ -474,7 +474,7 @@ impl ResourceSource {
+             ));
+         }
+         match self.0.as_ref() {
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => archive.copy_to(name, out, budget).map(|_| ()),
+             Storage::Prefix { source, prefix } => {
+                 source.copy_to(&format!("{prefix}{name}"), out, budget)
+@@ -514,7 +514,7 @@ impl ResourceSource {
+             Storage::Directory(root, _) => {
+                 horizon_core::prepared_files::read_head(&root.join(name), max)
+             }
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => archive.read_head(name, max),
+             Storage::Prefix { source, prefix } => source.read_head(&format!("{prefix}{name}"), max),
+             Storage::Index(files, _) => match &files
+@@ -547,7 +547,7 @@ impl ResourceSource {
+                     path.fs_is_file()
+                 }
+             }
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => archive.contains(name),
+             Storage::Prefix { source, prefix } => source.contains(&format!("{prefix}{name}")),
+             Storage::Index(files, _) => files.contains_key(name),
+@@ -570,7 +570,7 @@ impl ResourceSource {
+             Storage::Directory(root, _) => {
+                 horizon_core::prepared_files::read_head(&root.join(name), max.saturating_add(1))?
+             }
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => return archive.read_limited(name, max),
+             Storage::Prefix { source, prefix } => {
+                 return source.read_limited(&format!("{prefix}{name}"), max);
+@@ -623,7 +623,7 @@ impl ResourceSource {
+                 out.sort();
+                 out
+             }
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => archive
+                 .names()
+                 .filter(|name| name.starts_with(prefix) && stays_inside(name))
+@@ -708,7 +708,7 @@ impl ResourceSource {
+             Storage::Directory(root, _) => {
+                 metadata_fingerprint(&fs::metadata(root.join(name)).ok()?).ok()
+             }
+-            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics"))]
++            #[cfg(any(not(target_arch = "wasm32"), target_feature = "atomics", horizon_web_single_thread))]
+             Storage::Archive(archive) => {
+                 let key = Arc::as_ptr(&self.0) as usize;
+                 let fingerprint = match archives.get(&key) {
 diff --git a/crates/horizon-client-input/src/clipboard.rs b/crates/horizon-client-input/src/clipboard.rs
 index 286a98b..e46cc2d 100644
 --- a/crates/horizon-client-input/src/clipboard.rs
@@ -45,6 +198,197 @@ index 286a98b..e46cc2d 100644
          #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
          {
              let mut system = self.system();
+diff --git a/crates/horizon-client-input/src/window.rs b/crates/horizon-client-input/src/window.rs
+index 73a9ab3..d17e56b 100644
+--- a/crates/horizon-client-input/src/window.rs
++++ b/crates/horizon-client-input/src/window.rs
+@@ -115,6 +115,21 @@ pub fn framerate_limit(option_limit: i32, c: FrameContext) -> i32 {
+     }
+ }
+ 
++/// Adaptive web multitasking framerate cap:
++/// - Hidden tab (`document.visibilityState === "hidden"`): drop to <= 10 FPS (browser stops RAF
++///   while Worker keeps WebSocket keep-alive running).
++/// - Visible but unfocused (e.g. 2nd monitor while user chats on Discord or reads wiki):
++///   gently cap to <= 30 FPS so external tasks get GPU/CPU headroom with zero focus theft.
++pub fn web_multitask_fps_cap(limit: i32, page_hidden: bool, focused: bool) -> i32 {
++    if page_hidden {
++        limit.min(10)
++    } else if !focused {
++        limit.min(30)
++    } else {
++        limit
++    }
++}
++
+ /// `isHeavilyThrottled`.
+ pub fn heavily_throttled(reason: ThrottleReason) -> bool {
+     matches!(
+@@ -432,21 +447,47 @@ impl FullscreenState {
+         preferred: Option<VideoMode>,
+         in_video_screen: bool,
+     ) {
+-        let request = self.request(wanted);
+-        let reapply = self.set_exclusive(exclusive);
+-        self.set_preferred_mode(preferred);
+-        let mode_change = !in_video_screen && self.take_mode_change();
+-        match request {
+-            Some(false) => window.set_fullscreen(None),
+-            Some(true) => enter_fullscreen(
+-                window,
+-                fullscreen_request(window, exclusive, preferred.as_ref()),
+-            ),
+-            None if reapply || mode_change => enter_fullscreen(
+-                window,
+-                fullscreen_request(window, exclusive, preferred.as_ref()),
+-            ),
+-            None => {}
++        self.apply_with_source(window, wanted, exclusive, preferred, in_video_screen, false);
++    }
++
++    /// Same as [`FullscreenState::apply`], carrying whether a gamepad triggered the request so
++    /// the web controller can display a calm hint if the browser blocks gamepad user-activation.
++    pub fn apply_with_source(
++        &mut self,
++        window: &winit::window::Window,
++        wanted: bool,
++        exclusive: bool,
++        preferred: Option<VideoMode>,
++        in_video_screen: bool,
++        from_gamepad: bool,
++    ) {
++        #[cfg(target_arch = "wasm32")]
++        {
++            let _ = (window, exclusive, preferred, in_video_screen);
++            if let Some(target) = self.request(wanted) {
++                horizon_os::web::set_fullscreen(target, from_gamepad);
++            }
++            return;
++        }
++        #[cfg(not(target_arch = "wasm32"))]
++        {
++            let _ = from_gamepad;
++            let request = self.request(wanted);
++            let reapply = self.set_exclusive(exclusive);
++            self.set_preferred_mode(preferred);
++            let mode_change = !in_video_screen && self.take_mode_change();
++            match request {
++                Some(false) => window.set_fullscreen(None),
++                Some(true) => enter_fullscreen(
++                    window,
++                    fullscreen_request(window, exclusive, preferred.as_ref()),
++                ),
++                None if reapply || mode_change => enter_fullscreen(
++                    window,
++                    fullscreen_request(window, exclusive, preferred.as_ref()),
++                ),
++                None => {}
++            }
+         }
+     }
+ 
+@@ -494,6 +535,24 @@ impl FullscreenState {
+             now
+         })
+     }
++
++    /// Reconciles an async browser fullscreen request with the real document state:
++    /// - If `now != actual`, adopts `now` immediately (external enter/exit).
++    /// - If `!transitioning && self.requested != now`, the async browser request settled
++    ///   without reaching `self.requested` (rejected, denied by webview, or blocked without
++    ///   user activation) -> resets `requested = now` and returns `Some(now)` so Options
++    ///   never gets stuck checked `[✓]` and the next F11/click works on the first try.
++    pub fn observe_reconciled(&mut self, now: bool, transitioning: bool) -> Option<bool> {
++        if let Some(changed) = self.observe(now) {
++            return Some(changed);
++        }
++        if !transitioning && self.requested != now {
++            self.actual = now;
++            self.requested = now;
++            return Some(now);
++        }
++        None
++    }
+ }
+ 
+ /// `VideoMode`: one display mode of a monitor, as `fullscreenResolution` in options.txt keeps it.
+@@ -628,13 +687,35 @@ fn monitor_current_mode(
+ /// state first: winit keeps a maximized window's client area inside the work area, so a
+ /// borderless fullscreen kept the taskbar over its bottom and pushed its top off screen (#9984).
+ pub fn enter_fullscreen(window: &winit::window::Window, fullscreen: winit::window::Fullscreen) {
++    #[cfg(target_arch = "wasm32")]
++    {
++        let _ = (window, fullscreen);
++        horizon_os::web::set_fullscreen(true, false);
++        return;
++    }
+     #[cfg(target_os = "windows")]
+     if window.is_maximized() {
+         window.set_maximized(false);
+     }
++    #[cfg(not(target_arch = "wasm32"))]
+     window.set_fullscreen(Some(fullscreen));
+ }
+ 
++/// True when the window is currently fullscreen. On `wasm32` reads the SSOT document-level
++/// fullscreen state (`fullscreenElement` + `display-mode: fullscreen`), never `winit`'s
++/// `<canvas>`-only fullscreen flag.
++pub fn is_window_fullscreen(window: &winit::window::Window) -> bool {
++    #[cfg(target_arch = "wasm32")]
++    {
++        let _ = window;
++        horizon_os::web::is_fullscreen()
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        window.fullscreen().is_some()
++    }
++}
++
+ /// Borderless fullscreen on the window's own monitor (the primary one when it has none).
+ pub fn borderless_fullscreen(window: &winit::window::Window) -> winit::window::Fullscreen {
+     winit::window::Fullscreen::Borderless(
+@@ -1177,6 +1258,40 @@ mod tests {
+             )))
+         );
+     }
++
++    #[test]
++    fn web_multitask_fps_cap_throttles_hidden_and_unfocused_without_raising_cap() {
++        // Active foreground keeps the player's full limit.
++        assert_eq!(web_multitask_fps_cap(120, false, true), 120);
++        // Visible on a second monitor while unfocused gently caps to 30 FPS.
++        assert_eq!(web_multitask_fps_cap(120, false, false), 30);
++        // Never raises a player's lower manual FPS cap.
++        assert_eq!(web_multitask_fps_cap(20, false, false), 20);
++        // Hidden tab drops to <= 10 FPS (browser pauses RAF; worker keeps WebSocket alive).
++        assert_eq!(web_multitask_fps_cap(120, true, false), 10);
++        assert_eq!(web_multitask_fps_cap(120, true, true), 10);
++        assert_eq!(web_multitask_fps_cap(5, true, false), 5);
++    }
++
++    #[test]
++    fn fullscreen_observe_reconciled_recovers_from_rejected_browser_requests() {
++        let mut f = FullscreenState::new(false);
++        // Request fullscreen; while async browser promise/WebKit retry is in flight, hold state.
++        assert_eq!(f.request(true), Some(true));
++        assert_eq!(f.observe_reconciled(false, true), None);
++
++        // Once transition settles without entering fullscreen (rejected/webview denied),
++        // reconcile immediately back to false so Options never stays stuck `[✓]` and the
++        // very next click/F11 triggers a fresh request on the first try.
++        assert_eq!(f.observe_reconciled(false, false), Some(false));
++        assert_eq!(f.observe_reconciled(false, false), None);
++        assert_eq!(f.request(true), Some(true));
++
++        // Successful enter -> stays true; external Esc/OS exit -> adopts false.
++        assert_eq!(f.observe_reconciled(true, false), Some(true));
++        assert_eq!(f.observe_reconciled(true, false), None);
++        assert_eq!(f.observe_reconciled(false, false), Some(false));
++    }
+ }
+ 
+ #[cfg(test)]
 diff --git a/crates/horizon-narrator/src/speech.rs b/crates/horizon-narrator/src/speech.rs
 index 52f74f8..087a15b 100644
 --- a/crates/horizon-narrator/src/speech.rs
@@ -103,11 +447,128 @@ index 52f74f8..087a15b 100644
                  log::error!("Error while loading the narrator: {e}");
                  let _ = opened.send(false);
                  return;
+diff --git a/crates/horizon-os/Cargo.toml b/crates/horizon-os/Cargo.toml
+index 254cfee..ebb1c96 100644
+--- a/crates/horizon-os/Cargo.toml
++++ b/crates/horizon-os/Cargo.toml
+@@ -6,20 +6,34 @@ license.workspace = true
+ rust-version = "1.85"
+ description = "The files, clocks and process environment the game uses: std's on native, a virtual filesystem and the browser's clocks on the web"
+ 
+-[target.'cfg(not(all(target_arch = "wasm32", target_feature = "atomics")))'.dependencies]
++[features]
++default = []
++# Enables browser virtual FS, clock, WebSocket & web bridge even on Tier 2 single-thread wasm32
++# (without `+atomics` / SharedArrayBuffer, ADR-0019).
++browser-client = ["dep:web-time", "dep:wasm-bindgen", "dep:js-sys", "dep:chrono", "dep:flate2"]
++
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ pollster = "0.4"
+ 
+-# The browser's game (build.rs's `horizon_browser`); a wasm mod (no atomics) gets std's own, as native.
+-[target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
+-# The browser heap (alloc.rs): std's own allocator there, with a cache per thread in front.
+-dlmalloc = "0.2.14"
++# Optional browser runtime crates shared by Tier 1 (+atomics) and Tier 2 (browser-client, single-thread).
++[target.'cfg(target_arch = "wasm32")'.dependencies]
++web-time = { version = "1.1", optional = true }
++wasm-bindgen = { version = "0.2.129", optional = true }
++js-sys = { version = "0.3.106", optional = true }
++chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"], optional = true }
++flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"], optional = true }
++
++# Browser game builds (Tier 1 +atomics OR Tier 2 --cfg horizon_web_single_thread): automatic browser deps.
++[target.'cfg(all(target_arch = "wasm32", any(target_feature = "atomics", horizon_web_single_thread)))'.dependencies]
+ web-time = "1.1"
+ wasm-bindgen = "0.2.129"
+ js-sys = "0.3.106"
+-# chrono's clock reads the browser's Date (std's clock panics on the web).
+ chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
+-# Unpacks the resource packs fetched when one of their files is first read.
+ flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+ 
++# Tier 1 threaded browser build (+atomics): enables dlmalloc per-thread heap cache.
++[target.'cfg(all(target_arch = "wasm32", target_feature = "atomics"))'.dependencies]
++dlmalloc = "0.2.14"
++
+ [lints]
+ workspace = true
+diff --git a/crates/horizon-os/build.rs b/crates/horizon-os/build.rs
+index 19a0392..91703ba 100644
+--- a/crates/horizon-os/build.rs
++++ b/crates/horizon-os/build.rs
+@@ -1,11 +1,20 @@
+-//! `cfg(horizon_browser)`: the browser's game, wasm built with atomics (web/build.sh). A wasm mod is
+-//! wasm without them, and for it horizon-os is std's own, as on native.
++//! `cfg(horizon_browser)`: the browser's game (either Tier 1 threaded `+atomics` or Tier 2
++//! single-thread with `--features browser-client`, ADR-0019). A wasm mod compiles without either,
++//! so it gets std's own, as on native.
++//! `cfg(horizon_browser_threads)`: Tier 1 browser build with `+atomics` / SharedArrayBuffer workers.
+ fn main() {
+     println!("cargo:rustc-check-cfg=cfg(horizon_browser)");
++    println!("cargo:rustc-check-cfg=cfg(horizon_browser_threads)");
++    println!("cargo:rustc-check-cfg=cfg(horizon_web_single_thread)");
+     let wasm = std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "wasm32");
+     let atomics = std::env::var("CARGO_CFG_TARGET_FEATURE")
+         .is_ok_and(|features| features.split(',').any(|feature| feature == "atomics"));
+-    if wasm && atomics {
++    let browser_feature = std::env::var_os("CARGO_FEATURE_BROWSER_CLIENT").is_some();
++    let single_thread = std::env::var_os("CARGO_CFG_HORIZON_WEB_SINGLE_THREAD").is_some();
++    if wasm && (atomics || browser_feature || single_thread) {
+         println!("cargo:rustc-cfg=horizon_browser");
+     }
++    if wasm && atomics {
++        println!("cargo:rustc-cfg=horizon_browser_threads");
++    }
+ }
 diff --git a/crates/horizon-os/src/fs.rs b/crates/horizon-os/src/fs.rs
-index 609aa1f..9aedfd4 100644
+index 609aa1f..9f66166 100644
 --- a/crates/horizon-os/src/fs.rs
 +++ b/crates/horizon-os/src/fs.rs
-@@ -116,6 +116,8 @@ export function horizon_fetch_sync(url) {
+@@ -28,6 +28,29 @@ pub fn is_file(path: impl AsRef<std::path::Path>) -> bool {
+     path.as_ref().is_file()
+ }
+ 
++#[cfg(not(horizon_browser))]
++pub fn mark_startup_resources_loaded() {}
++
++#[cfg(not(horizon_browser))]
++pub fn evict_uploaded_assets() -> usize {
++    0
++}
++
++#[cfg(not(horizon_browser))]
++pub fn evict_path_to_remote(_path: impl AsRef<std::path::Path>) -> usize {
++    0
++}
++
++#[cfg(not(horizon_browser))]
++pub fn read_shared(path: impl AsRef<std::path::Path>) -> std::io::Result<std::sync::Arc<Vec<u8>>> {
++    std::fs::read(path).map(std::sync::Arc::new)
++}
++
++#[cfg(not(horizon_browser))]
++pub fn write_owned(path: impl AsRef<std::path::Path>, contents: Vec<u8>) -> std::io::Result<()> {
++    std::fs::write(path, contents)
++}
++
+ /// `Path::exists`, `is_dir`, `is_file` and `metadata` that see the web's
+ /// virtual filesystem (std's own see no files there).
+ pub trait PathExt {
+@@ -108,14 +131,20 @@ export function horizon_fetch_sync(url) {
+     enum Node {
+         Dir,
+         File {
+-            data: Vec<u8>,
++            data: Arc<Vec<u8>>,
+             modified: SystemTime,
++            /// Relative path under `REMOTE.0` when installed from a bundle or remote manifest,
++            /// preserved across zero-copy `hard_link` so `evict_uploaded_assets()` can losslessly
++            /// revert unmodified blobs back to on-demand `Node::Remote`.
++            remote_rel: Option<Arc<str>>,
+         },
+         /// Listed by the manifest, fetched on first read: alone, or with the
+         /// rest of its pack (a `.tar.gz` of many files, one request).
          Remote {
              len: u64,
              pack: Option<Arc<str>>,
@@ -116,7 +577,7 @@ index 609aa1f..9aedfd4 100644
          },
      }
  
-@@ -130,7 +132,7 @@ export function horizon_fetch_sync(url) {
+@@ -130,7 +159,7 @@ export function horizon_fetch_sync(url) {
      /// Scratch files and the prepared resources aren't the player's: they stay
      /// out of the browser's storage.
      fn persisted(key: &str) -> bool {
@@ -125,7 +586,7 @@ index 609aa1f..9aedfd4 100644
              .iter()
              .any(|root| key == *root || key.starts_with(&format!("{root}/")))
      }
-@@ -159,15 +161,30 @@ export function horizon_fetch_sync(url) {
+@@ -159,27 +188,49 @@ export function horizon_fetch_sync(url) {
      /// Fetches a manifest file before it is read, without holding the
      /// filesystem's lock: another thread's reads go on during the request.
      fn prefetch(key: &str) {
@@ -151,9 +612,14 @@ index 609aa1f..9aedfd4 100644
 +                let orig_key = format!("{}/{}", root.trim_end_matches('/'), rel.trim_start_matches('/'));
 +                let mut vfs = vfs();
 +                if matches!(vfs.nodes.get(key), Some(Node::Remote { .. }))
-+                    && let Some(Node::File { data, modified }) = vfs.nodes.get(&orig_key).cloned()
++                    && let Some(Node::File { data, modified, remote_rel }) = vfs.nodes.get(&orig_key)
 +                {
-+                    vfs.nodes.insert(key.to_owned(), Node::File { data, modified });
++                    let cloned = Node::File {
++                        data: Arc::clone(data),
++                        modified: *modified,
++                        remote_rel: remote_rel.clone().or_else(|| Some(rel.clone())),
++                    };
++                    vfs.nodes.insert(key.to_owned(), cloned);
 +                    return;
 +                }
 +            } else {
@@ -162,7 +628,37 @@ index 609aa1f..9aedfd4 100644
          }
          let Some(url) = remote_url(&vfs(), key) else {
              return;
-@@ -226,11 +243,10 @@ export function horizon_fetch_sync(url) {
+         };
+         if let Some(data) = horizon_fetch_sync(&url) {
+             let mut vfs = vfs();
+-            if matches!(vfs.nodes.get(key), Some(Node::Remote { .. })) {
++            if let Some(Node::Remote { rel, .. }) = vfs.nodes.get(key) {
++                let rel = rel.clone();
+                 vfs.nodes.insert(
+                     key.to_owned(),
+                     Node::File {
+-                        data,
++                        data: Arc::new(data),
+                         modified: SystemTime::now(),
++                        remote_rel: Some(rel),
+                     },
+                 );
+             }
+@@ -213,12 +264,7 @@ export function horizon_fetch_sync(url) {
+         let Some(gz) = horizon_fetch_sync(&url) else {
+             return;
+         };
+-        let mut tar = Vec::new();
+-        if let Err(e) = flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut tar) {
+-            crate::web::console(2, &format!("Horizon: {url}: {e}"));
+-            return;
+-        }
+-        match install_tar_files(&root, &tar, true) {
++        match install_tar_gz_files(&root, &gz, true) {
+             Ok(_) => *failed = false,
+             Err(e) => crate::web::console(2, &format!("Horizon: {url}: {e}")),
+         }
+@@ -226,11 +272,10 @@ export function horizon_fetch_sync(url) {
  
      /// Where a manifest file not fetched yet is fetched from.
      fn remote_url(vfs: &Vfs, key: &str) -> Option<String> {
@@ -176,7 +672,276 @@ index 609aa1f..9aedfd4 100644
          Some(format!("{}{}", remote.1, rel.trim_start_matches('/')))
      }
  
-@@ -436,7 +452,14 @@ export function horizon_fetch_sync(url) {
+@@ -297,17 +342,17 @@ export function horizon_fetch_sync(url) {
+             }
+             self.nodes.insert(key, node);
+         }
+-        /// The file's bytes, fetching a manifest file the first time.
+-        fn data(&mut self, key: &str, path: &Path) -> io::Result<&mut Vec<u8>> {
++        /// Ensures a file node is materialized in memory (fetching `Node::Remote` on first read)
++        /// without cloning or detaching its shared `Arc<Vec<u8>>`.
++        fn ensure_materialized(&mut self, key: &str, path: &Path) -> io::Result<()> {
+             match self.nodes.get(key) {
+-                None => return Err(not_found(path)),
+-                Some(Node::Dir) => {
+-                    return Err(io::Error::new(
+-                        io::ErrorKind::IsADirectory,
+-                        format!("{}: is a directory", path.display()),
+-                    ));
+-                }
+-                Some(Node::Remote { .. }) => {
++                None => Err(not_found(path)),
++                Some(Node::Dir) => Err(io::Error::new(
++                    io::ErrorKind::IsADirectory,
++                    format!("{}: is a directory", path.display()),
++                )),
++                Some(Node::Remote { rel, .. }) => {
++                    let rel = rel.clone();
+                     let url = remote_url(self, key).unwrap_or_default();
+                     let data = horizon_fetch_sync(&url).ok_or_else(|| {
+                         io::Error::new(io::ErrorKind::NotFound, format!("could not fetch {url}"))
+@@ -315,15 +360,35 @@ export function horizon_fetch_sync(url) {
+                     self.nodes.insert(
+                         key.to_owned(),
+                         Node::File {
+-                            data,
++                            data: Arc::new(data),
+                             modified: SystemTime::now(),
++                            remote_rel: Some(rel),
+                         },
+                     );
++                    Ok(())
+                 }
+-                Some(Node::File { .. }) => {}
++                Some(Node::File { .. }) => Ok(()),
++            }
++        }
++        /// Read-only view of the file's bytes, never detaching `Arc<Vec<u8>>`.
++        fn data_ref(&mut self, key: &str, path: &Path) -> io::Result<&[u8]> {
++            self.ensure_materialized(key, path)?;
++            match self.nodes.get(key) {
++                Some(Node::File { data, .. }) => Ok(data.as_slice()),
++                _ => unreachable!(),
+             }
++        }
++        /// Copy-on-write mutable access to the file's bytes; clears `remote_rel` because the
++        /// file is now locally modified and can no longer be evicted to `Node::Remote`.
++        fn data_mut(&mut self, key: &str, path: &Path) -> io::Result<&mut Vec<u8>> {
++            self.ensure_materialized(key, path)?;
+             match self.nodes.get_mut(key) {
+-                Some(Node::File { data, .. }) => Ok(data),
++                Some(Node::File {
++                    data, remote_rel, ..
++                }) => {
++                    *remote_rel = None;
++                    Ok(Arc::make_mut(data))
++                }
+                 _ => unreachable!(),
+             }
+         }
+@@ -342,6 +407,132 @@ export function horizon_fetch_sync(url) {
+         }
+     }
+ 
++    /// Files generated strictly for native desktop disk-I/O speed (`horizon-data.bin` duplicates
++    /// all 22,000 prepared files for Windows Defender avoidance and is unused on wasm32 because its
++    /// embedded canonical root never matches the browser VFS). Skipping them at tar ingest avoids
++    /// allocating ~120 MiB of dead RAM on iOS/mobile and Tier 2.
++    fn is_browser_ignored_asset(name: &str) -> bool {
++        let base = name.rsplit('/').next().unwrap_or(name);
++        matches!(base, "horizon-data.bin" | "horizon-sprites.cache")
++    }
++
++    fn tar_field(b: &[u8]) -> String {
++        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
++        String::from_utf8_lossy(&b[..end]).into_owned()
++    }
++
++    fn tar_octal(b: &[u8]) -> io::Result<u64> {
++        let s = tar_field(b);
++        u64::from_str_radix(s.trim(), 8)
++            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad tar size"))
++    }
++
++    fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
++        let mut filled = 0;
++        while filled < buf.len() {
++            match r.read(&mut buf[filled..]) {
++                Ok(0) => {
++                    if filled == 0 {
++                        return Ok(false);
++                    }
++                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated tar"));
++                }
++                Ok(n) => filled += n,
++                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
++                Err(e) => return Err(e),
++            }
++        }
++        Ok(true)
++    }
++
++    fn skip_exact(r: &mut impl Read, mut remaining: usize) -> io::Result<()> {
++        let mut scratch = [0u8; 4096];
++        while remaining > 0 {
++            let chunk = remaining.min(scratch.len());
++            r.read_exact(&mut scratch[..chunk])?;
++            remaining -= chunk;
++        }
++        Ok(())
++    }
++
++    /// Streams every file of a `.tar.gz` archive (ustar/GNU) directly into VFS under `root`
++    /// without ever materializing the full uncompressed tar buffer in memory.
++    pub fn install_tar_gz(root: &str, gz: &[u8]) -> io::Result<usize> {
++        install_tar_gz_files(root, gz, false)
++    }
++
++    fn install_tar_gz_files(root: &str, gz: &[u8], only_remote: bool) -> io::Result<usize> {
++        let mut dec = flate2::read::GzDecoder::new(gz);
++        let mut header = [0u8; 512];
++        let mut count = 0usize;
++        let mut long_name: Option<String> = None;
++        let root_path = Path::new(root);
++
++        while read_exact_or_eof(&mut dec, &mut header)? {
++            if header.iter().all(|&b| b == 0) {
++                break;
++            }
++            let size = tar_octal(&header[124..136])? as usize;
++            let pad = (512 - (size % 512)) % 512;
++            let kind = header[156];
++            let name = match long_name.take() {
++                Some(name) => name,
++                None => {
++                    let name = tar_field(&header[0..100]);
++                    let prefix = tar_field(&header[345..500]);
++                    if prefix.is_empty() {
++                        name
++                    } else {
++                        format!("{prefix}/{name}")
++                    }
++                }
++            };
++            match kind {
++                b'L' => {
++                    let mut buf = vec![0u8; size];
++                    dec.read_exact(&mut buf)?;
++                    skip_exact(&mut dec, pad)?;
++                    long_name = Some(tar_field(&buf));
++                }
++                b'0' | 0 => {
++                    if is_browser_ignored_asset(&name) {
++                        skip_exact(&mut dec, size + pad)?;
++                        continue;
++                    }
++                    let k = key(&root_path.join(&name));
++                    if only_remote {
++                        let want = matches!(vfs().nodes.get(&k), Some(Node::Remote { .. }));
++                        if !want {
++                            skip_exact(&mut dec, size + pad)?;
++                            continue;
++                        }
++                    }
++                    let mut data = vec![0u8; size];
++                    dec.read_exact(&mut data)?;
++                    skip_exact(&mut dec, pad)?;
++                    let clean_rel = name.trim_start_matches("./").trim_start_matches('/');
++                    vfs().put(
++                        k,
++                        Node::File {
++                            data: Arc::new(data),
++                            modified: SystemTime::now(),
++                            remote_rel: Some(Arc::from(clean_rel)),
++                        },
++                    );
++                    count += 1;
++                }
++                b'5' => {
++                    skip_exact(&mut dec, size + pad)?;
++                    vfs().mkdirs(&key(&root_path.join(&name)));
++                }
++                _ => {
++                    skip_exact(&mut dec, size + pad)?;
++                }
++            }
++        }
++        Ok(count)
++    }
++
+     /// Adds every file of a tar archive (ustar, as `tar -c` writes it) under
+     /// `root`.
+     pub fn install_tar(root: &str, tar: &[u8]) -> io::Result<usize> {
+@@ -352,14 +543,6 @@ export function horizon_fetch_sync(url) {
+     /// fetched, so none the game wrote or already has is replaced.
+     fn install_tar_files(root: &str, tar: &[u8], only_remote: bool) -> io::Result<usize> {
+         let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
+-        let field = |b: &[u8]| {
+-            let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+-            String::from_utf8_lossy(&b[..end]).into_owned()
+-        };
+-        let octal = |b: &[u8]| {
+-            let s = field(b);
+-            u64::from_str_radix(s.trim(), 8).map_err(|_| invalid("bad tar size"))
+-        };
+         let mut vfs = vfs();
+         let mut at = 0;
+         let mut count = 0;
+@@ -369,7 +552,7 @@ export function horizon_fetch_sync(url) {
+             if header.iter().all(|&b| b == 0) {
+                 break;
+             }
+-            let size = octal(&header[124..136])? as usize;
++            let size = tar_octal(&header[124..136])? as usize;
+             let kind = header[156];
+             let body = at + 512;
+             if body + size > tar.len() {
+@@ -379,8 +562,8 @@ export function horizon_fetch_sync(url) {
+             let name = match long_name.take() {
+                 Some(name) => name,
+                 None => {
+-                    let name = field(&header[0..100]);
+-                    let prefix = field(&header[345..500]);
++                    let name = tar_field(&header[0..100]);
++                    let prefix = tar_field(&header[345..500]);
+                     if prefix.is_empty() {
+                         name
+                     } else {
+@@ -389,18 +572,22 @@ export function horizon_fetch_sync(url) {
+                 }
+             };
+             match kind {
+-                b'L' => long_name = Some(field(content)),
++                b'L' => long_name = Some(tar_field(content)),
+                 b'0' | 0 => {
+-                    let k = key(&Path::new(root).join(&name));
+-                    if !only_remote || matches!(vfs.nodes.get(&k), Some(Node::Remote { .. })) {
+-                        vfs.put(
+-                            k,
+-                            Node::File {
+-                                data: content.to_vec(),
+-                                modified: SystemTime::now(),
+-                            },
+-                        );
+-                        count += 1;
++                    if !is_browser_ignored_asset(&name) {
++                        let k = key(&Path::new(root).join(&name));
++                        if !only_remote || matches!(vfs.nodes.get(&k), Some(Node::Remote { .. })) {
++                            let clean_rel = name.trim_start_matches("./").trim_start_matches('/');
++                            vfs.put(
++                                k,
++                                Node::File {
++                                    data: Arc::new(content.to_vec()),
++                                    modified: SystemTime::now(),
++                                    remote_rel: Some(Arc::from(clean_rel)),
++                                },
++                            );
++                            count += 1;
++                        }
+                     }
+                 }
+                 b'5' => vfs.mkdirs(&key(&Path::new(root).join(&name))),
+@@ -436,7 +623,14 @@ export function horizon_fetch_sync(url) {
                  });
              let k = key(&Path::new(root).join(path));
              if !vfs.nodes.contains_key(&k) {
@@ -192,10 +957,21 @@ index 609aa1f..9aedfd4 100644
              }
          }
      }
-@@ -447,6 +470,20 @@ export function horizon_fetch_sync(url) {
-         vfs().put(key(Path::new(path)), Node::File { data, modified });
-     }
- 
+@@ -444,7 +638,203 @@ export function horizon_fetch_sync(url) {
+     /// A file the page saved in the browser's storage, back in place.
+     pub fn install_saved_file(path: &str, data: Vec<u8>, modified_ms: f64) {
+         let modified = SystemTime::UNIX_EPOCH + Duration::from_millis(modified_ms.max(0.0) as u64);
+-        vfs().put(key(Path::new(path)), Node::File { data, modified });
++        vfs().put(
++            key(Path::new(path)),
++            Node::File {
++                data: Arc::new(data),
++                modified,
++                remote_rel: None,
++            },
++        );
++    }
++
 +    /// Removes a file from the virtual filesystem WITHOUT marking `dirty` (used when
 +    /// hydrating a different account's settings or resetting to clean Guest defaults on Sign Out).
 +    pub fn remove_saved_file(path: &str) {
@@ -210,10 +986,241 @@ index 609aa1f..9aedfd4 100644
 +        vfs().dirty.clear();
 +    }
 +
++    fn is_evictable_startup_asset(k: &str) -> bool {
++        let lower = k.to_ascii_lowercase();
++        let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
++        matches!(
++            base,
++            "horizon-data.bin"
++                | "gameplay-facts.json"
++                | "facts.json"
++                | "occlusion.nbt"
++                | "cached-collision.nbt"
++                | "movement-properties.nbt"
++                | "model-states.json"
++                | "entity-models.json"
++                | "block-behaviours.json"
++                | "items.json"
++                | "mob-data.json"
++        ) || lower.ends_with(".png")
++            || lower.ends_with(".ogg")
++            || lower.ends_with(".wav")
++            || lower.ends_with(".tga")
++    }
++
++    static STARTUP_EVICTION_READY: std::sync::atomic::AtomicBool =
++        std::sync::atomic::AtomicBool::new(false);
++
++    /// Called by Rust (`startup_menu.rs` / `game.rs`) immediately after `load_resources` completes,
++    /// unlocking eviction so external JS callers can never evict startup tables mid-load.
++    pub fn mark_startup_resources_loaded() {
++        STARTUP_EVICTION_READY.store(true, std::sync::atomic::Ordering::Release);
++    }
++
++    pub fn is_startup_resources_loaded() -> bool {
++        STARTUP_EVICTION_READY.load(std::sync::atomic::Ordering::Acquire)
++    }
++
++    /// Losslessly converts unmodified startup-only tables (`gameplay-facts.json`, `facts.json`,
++    /// `*.nbt`, etc.) and already-uploaded texture/audio blobs under `/.local` and `/.horizon-cache`
++    /// back into lazy `Node::Remote` entries, and drops regenerated startup tables inside
++    /// `/.horizon-cache/mod-content/` along with their stamp so a future resource-pack reload
++    /// rebuilds them cleanly on demand. Reclaims ~180+ MiB immediately after `load_resources`.
++    /// Preserves all player configs, options, saves, and mod `.hmod` packages.
++    pub fn evict_uploaded_assets() -> usize {
++        let has_remote_base = !crate::sync::lock(&REMOTE)
++            .unwrap_or_else(|e| e.into_inner())
++            .1
++            .is_empty();
++        if !has_remote_base {
++            return 0;
++        }
++        let mut vfs = vfs();
++        let mut seen_ptrs = std::collections::BTreeSet::<usize>::new();
++        let mut freed_bytes = 0usize;
++        let mut to_revert: Vec<(String, u64, Arc<str>)> = Vec::new();
++        let mut to_drop: Vec<String> = Vec::new();
++        let mut invalidate_mod_cache_roots = std::collections::BTreeSet::<String>::new();
++        for (k, n) in vfs.nodes.iter() {
++            let Node::File {
++                data, remote_rel, ..
++            } = n
++            else {
++                continue;
++            };
++            if persisted(k) || data.len() < 4096 || !is_evictable_startup_asset(k) {
++                continue;
++            }
++            if let Some(rel) = remote_rel {
++                if seen_ptrs.insert(Arc::as_ptr(data) as usize) {
++                    freed_bytes = freed_bytes.saturating_add(data.len());
++                }
++                to_revert.push((k.clone(), data.len() as u64, rel.clone()));
++            } else if let Some(rest) = k.strip_prefix("/.horizon-cache/mod-content/") {
++                if seen_ptrs.insert(Arc::as_ptr(data) as usize) {
++                    freed_bytes = freed_bytes.saturating_add(data.len());
++                }
++                to_drop.push(k.clone());
++                if let Some(hash_dir) = rest.split('/').next()
++                    && !hash_dir.is_empty()
++                {
++                    invalidate_mod_cache_roots
++                        .insert(format!("/.horizon-cache/mod-content/{hash_dir}/horizon-mod-content.stamp"));
++                }
++            }
++        }
++        for (k, len, rel) in to_revert {
++            vfs.nodes.insert(
++                k,
++                Node::Remote {
++                    len,
++                    pack: None,
++                    rel,
++                },
++            );
++        }
++        for k in to_drop {
++            vfs.nodes.remove(&k);
++        }
++        for stamp in invalidate_mod_cache_roots {
++            vfs.nodes.remove(&stamp);
++        }
++        if freed_bytes > 0 {
++            let linear_mib = (core::arch::wasm32::memory_size(0) as f64) / 16.0;
++            crate::web::console(
++                3,
++                &format!(
++                    "Horizon: evicted {:.1} MiB of startup VFS assets to lazy remote (wasm linear: {:.0} MiB)",
++                    freed_bytes as f64 / (1024.0 * 1024.0),
++                    linear_mib
++                ),
++            );
++        }
++        freed_bytes
++    }
++
++    /// Incrementally evicts a single startup table from the browser VFS immediately after its
++    /// consumer has finished reading it: unmodified vanilla files with `remote_rel: Some` revert
++    /// losslessly to `Node::Remote`, and rewritten `/.horizon-cache/mod-content/` copies are
++    /// dropped along with their stamp so `dlmalloc` reuses their memory before later loaders run.
++    pub fn evict_path_to_remote(path: impl AsRef<Path>) -> usize {
++        let has_remote_base = !crate::sync::lock(&REMOTE)
++            .unwrap_or_else(|e| e.into_inner())
++            .1
++            .is_empty();
++        if !has_remote_base {
++            return 0;
++        }
++        let k = key(path.as_ref());
++        if persisted(&k) {
++            return 0;
++        }
++        let mut vfs = vfs();
++        let action = match vfs.nodes.get(&k) {
++            Some(Node::File {
++                data,
++                remote_rel: Some(rel),
++                ..
++            }) => Some((data.len(), Some(rel.clone()), None)),
++            Some(Node::File {
++                data,
++                remote_rel: None,
++                ..
++            }) => {
++                if let Some(rest) = k.strip_prefix("/.horizon-cache/mod-content/") {
++                    let stamp = rest
++                        .split('/')
++                        .next()
++                        .filter(|h| !h.is_empty())
++                        .map(|h| format!("/.horizon-cache/mod-content/{h}/horizon-mod-content.stamp"));
++                    Some((data.len(), None, stamp))
++                } else {
++                    None
++                }
++            }
++            _ => None,
++        };
++        let Some((len, rel, stamp)) = action else {
++            return 0;
++        };
++        if let Some(rel) = rel {
++            vfs.nodes.insert(
++                k,
++                Node::Remote {
++                    len: len as u64,
++                    pack: None,
++                    rel,
++                },
++            );
++        } else {
++            vfs.nodes.remove(&k);
++            if let Some(stamp) = stamp {
++                vfs.nodes.remove(&stamp);
++            }
++        }
++        len
+     }
+ 
      /// A folder the page saved in the browser's storage, back in place.
-     pub fn install_saved_dir(path: &str) {
-         vfs().mkdirs(&key(Path::new(path)));
-@@ -658,9 +695,26 @@ export function horizon_fetch_sync(url) {
+@@ -461,7 +851,7 @@ export function horizon_fetch_sync(url) {
+             .into_iter()
+             .map(|(key, clear)| {
+                 let change = match vfs.nodes.get(&key) {
+-                    Some(Node::File { data, .. }) => Change::File(data.clone()),
++                    Some(Node::File { data, .. }) => Change::File((**data).clone()),
+                     Some(Node::Dir) => Change::Dir { clear },
+                     Some(Node::Remote { .. }) | None => Change::Gone,
+                 };
+@@ -489,7 +879,23 @@ export function horizon_fetch_sync(url) {
+         let path = path.as_ref();
+         let k = key(path);
+         prefetch(&k);
+-        vfs().data(&k, path).cloned()
++        vfs().data_ref(&k, path).map(|b| b.to_vec())
++    }
++
++    /// Zero-copy read from the browser VFS: returns an `Arc` handle to the stored bytes
++    /// without cloning multi-megabyte tables such as `gameplay-facts.json` (55.7 MiB).
++    pub fn read_shared(path: impl AsRef<Path>) -> io::Result<Arc<Vec<u8>>> {
++        let path = path.as_ref();
++        let k = key(path);
++        prefetch(&k);
++        match vfs().nodes.get(&k) {
++            Some(Node::File { data, .. }) => Ok(Arc::clone(data)),
++            Some(Node::Dir) => Err(io::Error::new(
++                io::ErrorKind::IsADirectory,
++                "is a directory",
++            )),
++            _ => Err(not_found(path)),
++        }
+     }
+ 
+     pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
+@@ -497,6 +903,12 @@ export function horizon_fetch_sync(url) {
+     }
+ 
+     pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
++        write_owned(path, contents.as_ref().to_vec())
++    }
++
++    /// Zero-copy write into the browser VFS: moves `contents` directly into `Arc<Vec<u8>>`
++    /// without duplicating large rewritten startup tables (`gameplay-facts.json`, `facts.json`).
++    pub fn write_owned(path: impl AsRef<Path>, contents: Vec<u8>) -> io::Result<()> {
+         let path = path.as_ref();
+         let k = key(path);
+         let mut vfs = vfs();
+@@ -514,8 +926,9 @@ export function horizon_fetch_sync(url) {
+         vfs.nodes.insert(
+             k,
+             Node::File {
+-                data: contents.as_ref().to_vec(),
++                data: Arc::new(contents),
+                 modified: SystemTime::now(),
++                remote_rel: None,
+             },
+         );
+         Ok(())
+@@ -658,9 +1071,26 @@ export function horizon_fetch_sync(url) {
          ))
      }
  
@@ -242,15 +1249,145 @@ index 609aa1f..9aedfd4 100644
      }
  
      pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
+@@ -672,7 +1102,7 @@ export function horizon_fetch_sync(url) {
+                 len: 0,
+                 modified: SystemTime::UNIX_EPOCH,
+             }),
+-            Some(Node::File { data, modified }) => Ok(Metadata {
++            Some(Node::File { data, modified, .. }) => Ok(Metadata {
+                 dir: false,
+                 len: data.len() as u64,
+                 modified: *modified,
+@@ -908,19 +1338,23 @@ export function horizon_fetch_sync(url) {
+                 vfs.nodes.insert(
+                     k.clone(),
+                     Node::File {
+-                        data: Vec::new(),
++                        data: Arc::new(Vec::new()),
+                         modified: SystemTime::now(),
++                        remote_rel: None,
+                     },
+                 );
+             }
+             if !present || (self.truncate && (self.write || self.append)) {
+                 vfs.touch(&k, false);
+             }
+-            let data = vfs.data(&k, path)?;
+-            if self.truncate && (self.write || self.append) {
++            let pos = if self.truncate && (self.write || self.append) {
++                let data = vfs.data_mut(&k, path)?;
+                 data.clear();
+-            }
+-            let pos = if self.append { data.len() as u64 } else { 0 };
++                0
++            } else {
++                let len = vfs.data_ref(&k, path)?.len() as u64;
++                if self.append { len } else { 0 }
++            };
+             Ok(File {
+                 key: k,
+                 path: path.to_path_buf(),
+@@ -968,7 +1402,7 @@ export function horizon_fetch_sync(url) {
+         pub fn set_len(&self, len: u64) -> io::Result<()> {
+             let mut vfs = vfs();
+             vfs.touch(&self.key, false);
+-            vfs.data(&self.key, &self.path)?.resize(len as usize, 0);
++            vfs.data_mut(&self.key, &self.path)?.resize(len as usize, 0);
+             Ok(())
+         }
+         pub fn sync_all(&self) -> io::Result<()> {
+@@ -1021,7 +1455,7 @@ export function horizon_fetch_sync(url) {
+     impl Read for File {
+         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+             let mut vfs = vfs();
+-            let data = vfs.data(&self.key, &self.path)?;
++            let data = vfs.data_ref(&self.key, &self.path)?;
+             let start = (self.pos as usize).min(data.len());
+             let n = buf.len().min(data.len() - start);
+             buf[..n].copy_from_slice(&data[start..start + n]);
+@@ -1033,7 +1467,7 @@ export function horizon_fetch_sync(url) {
+         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+             // A shared reference has no cursor of its own: read from the start.
+             let mut vfs = vfs();
+-            let data = vfs.data(&self.key, &self.path)?;
++            let data = vfs.data_ref(&self.key, &self.path)?;
+             let n = buf.len().min(data.len());
+             buf[..n].copy_from_slice(&data[..n]);
+             Ok(n)
+@@ -1049,7 +1483,7 @@ export function horizon_fetch_sync(url) {
+             }
+             let mut vfs = vfs();
+             vfs.touch(&self.key, false);
+-            let data = vfs.data(&self.key, &self.path)?;
++            let data = vfs.data_mut(&self.key, &self.path)?;
+             if self.append {
+                 self.pos = data.len() as u64;
+             }
+@@ -1069,7 +1503,7 @@ export function horizon_fetch_sync(url) {
+         fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+             let len = {
+                 let mut vfs = vfs();
+-                vfs.data(&self.key, &self.path)?.len() as i64
++                vfs.data_ref(&self.key, &self.path)?.len() as i64
+             };
+             let next = match pos {
+                 SeekFrom::Start(p) => p as i64,
 diff --git a/crates/horizon-os/src/lib.rs b/crates/horizon-os/src/lib.rs
-index 6f37f31..7061b90 100644
+index 6f37f31..ee65241 100644
 --- a/crates/horizon-os/src/lib.rs
 +++ b/crates/horizon-os/src/lib.rs
-@@ -18,6 +18,242 @@ pub mod web;
+@@ -3,30 +3,761 @@
+ //! filesystem and its clocks panic, they are a virtual filesystem (backed by
+ //! files fetched from the page's origin) and the browser's clocks, with the
+ //! same API so call sites read the same on both.
+-// The browser heap's per-thread caches (alloc.rs): the web build is on nightly.
+-#![cfg_attr(horizon_browser, feature(thread_local, stdarch_wasm_atomic_wait))]
++// The browser heap's per-thread caches (alloc.rs): only the Tier 1 `+atomics` build uses nightly.
++#![cfg_attr(horizon_browser_threads, feature(thread_local, stdarch_wasm_atomic_wait))]
+ 
+-#[cfg(horizon_browser)]
++#[cfg(horizon_browser_threads)]
+ pub mod alloc;
++#[cfg(all(horizon_browser, not(horizon_browser_threads)))]
++pub mod alloc {
++    //! Single-thread Tier 2 browser allocator: delegates directly to Rust's default `wasm32`
++    //! `dlmalloc`-backed `std::alloc::System` with zero shared-memory overhead (`ADR-0019`).
++    use std::alloc::{GlobalAlloc, Layout, System};
++
++    pub struct Heap;
++
++    unsafe impl GlobalAlloc for Heap {
++        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++            unsafe { System.alloc(layout) }
++        }
++        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
++            unsafe { System.dealloc(ptr, layout) }
++        }
++        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++            unsafe { System.alloc_zeroed(layout) }
++        }
++        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
++            unsafe { System.realloc(ptr, layout, new_size) }
++        }
++    }
++
++    pub fn this_thread_may_wait() {}
++    pub fn release_thread_cache() {}
++}
+ pub mod env;
+ pub mod fs;
+ #[cfg(horizon_browser)]
+ pub mod net;
++#[cfg(horizon_browser_threads)]
+ mod size_classes;
+ #[cfg(horizon_browser)]
+ pub mod web;
  #[cfg(horizon_browser)]
  pub mod workers;
  
 +static MOD_TEXT_INPUT_ACTIVE: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++static MOD_SCREEN_SCROLLABLE: std::sync::atomic::AtomicBool =
 +    std::sync::atomic::AtomicBool::new(false);
 +static DYNAMIC_RENDER_DISTANCE_PREF: std::sync::atomic::AtomicBool =
 +    std::sync::atomic::AtomicBool::new(true);
@@ -282,6 +1419,7 @@ index 6f37f31..7061b90 100644
 +    pub hud_power_strip: bool,
 +    pub hud_quests: bool,
 +    pub hud_wilds_badge: bool,
++    pub hud_wilds_minimap: bool,
 +    pub hud_hotkeys: bool,
 +    pub quest_guide_3d: bool,
 +    pub antigrief_toasts: bool,
@@ -304,6 +1442,7 @@ index 6f37f31..7061b90 100644
 +            hud_power_strip: true,
 +            hud_quests: true,
 +            hud_wilds_badge: true,
++            hud_wilds_minimap: true,
 +            hud_hotkeys: true,
 +            quest_guide_3d: true,
 +            antigrief_toasts: true,
@@ -327,6 +1466,7 @@ index 6f37f31..7061b90 100644
 +        | (1 << 9) // antigrief_toasts
 +        | (1 << 10) // quest_sounds
 +        | (1 << 11) // staff_confirm_destructive
++        | (1 << 12) // hud_wilds_minimap
 +        | (32u64 << 16); // zoom_default_tenths = 32 (3.2x)
 +
 +    pub fn pack(self) -> u64 {
@@ -343,6 +1483,7 @@ index 6f37f31..7061b90 100644
 +        if self.antigrief_toasts { bits |= 1 << 9; }
 +        if self.quest_sounds { bits |= 1 << 10; }
 +        if self.staff_confirm_destructive { bits |= 1 << 11; }
++        if self.hud_wilds_minimap { bits |= 1 << 12; }
 +        let tenths = (self.zoom_default_tenths.clamp(18, 80)) as u64;
 +        let pill = (self.staff_pill_mode.min(2)) as u64;
 +        let zone = (self.staff_default_lab_zone.min(4)) as u64;
@@ -359,6 +1500,7 @@ index 6f37f31..7061b90 100644
 +            hud_power_strip: (bits & (1 << 4)) != 0,
 +            hud_quests: (bits & (1 << 5)) != 0,
 +            hud_wilds_badge: (bits & (1 << 6)) != 0,
++            hud_wilds_minimap: (bits & (1 << 12)) != 0,
 +            hud_hotkeys: (bits & (1 << 7)) != 0,
 +            quest_guide_3d: (bits & (1 << 8)) != 0,
 +            antigrief_toasts: (bits & (1 << 9)) != 0,
@@ -434,6 +1576,18 @@ index 6f37f31..7061b90 100644
 +    MOD_TEXT_INPUT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 +}
 +
++/// Reports whether the currently visible mod modal or machine drawer has scrollable overflow
++/// (`max_scroll > 0.5`), so `TouchPointerTranslator` only interprets vertical thumb drags as
++/// scrolling when scrolling actually exists (preventing non-scrollable modals like Drop Pad from
++/// swallowing button taps as no-op scrolls).
++pub fn set_mod_screen_scrollable(scrollable: bool) {
++    MOD_SCREEN_SCROLLABLE.store(scrollable, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn mod_screen_scrollable() -> bool {
++    MOD_SCREEN_SCROLLABLE.load(std::sync::atomic::Ordering::Relaxed)
++}
++
 +/// Shared client-setting mirror for Dynamic Render Distance (`horizon-graphics.txt`),
 +/// synced to `baf2-server` via `baf2-ui` whenever toggled in Video Settings or loaded non-default.
 +pub fn set_dynamic_render_distance_pref(enabled: bool, bump_generation: bool) {
@@ -486,14 +1640,598 @@ index 6f37f31..7061b90 100644
 +    }
 +}
 +
++// ---------------------------------------------------------------------------
++// ADR-0019 Universal Input, Display, Touch, IME, Gamepad, TV & WebGL2 Recovery State
++// ---------------------------------------------------------------------------
++
++pub const INPUT_MODE_KBM: u8 = 0;
++pub const INPUT_MODE_TOUCH: u8 = 1;
++pub const INPUT_MODE_GAMEPAD: u8 = 2;
++pub const INPUT_MODE_TV_REMOTE: u8 = 3;
++pub const INPUT_MODE_PEN: u8 = 4;
++
++pub const GAMEPAD_BRAND_GENERIC: u8 = 0;
++pub const GAMEPAD_BRAND_XBOX: u8 = 1;
++pub const GAMEPAD_BRAND_PLAYSTATION: u8 = 2;
++pub const GAMEPAD_BRAND_NINTENDO: u8 = 3;
++
++pub const TOUCH_BTN_ATTACK: u32 = 1 << 0;
++pub const TOUCH_BTN_USE: u32 = 1 << 1;
++pub const TOUCH_BTN_JUMP: u32 = 1 << 2;
++pub const TOUCH_BTN_SNEAK: u32 = 1 << 3;
++pub const TOUCH_BTN_SPRINT: u32 = 1 << 4;
++pub const TOUCH_BTN_INVENTORY: u32 = 1 << 5;
++pub const TOUCH_BTN_DROP: u32 = 1 << 6;
++pub const TOUCH_BTN_CHAT: u32 = 1 << 7;
++pub const TOUCH_BTN_PAUSE: u32 = 1 << 8;
++pub const TOUCH_BTN_QUESTS: u32 = 1 << 9;
++pub const TOUCH_BTN_CRAFT: u32 = 1 << 10;
++pub const TOUCH_BTN_ISLAND: u32 = 1 << 11;
++pub const TOUCH_BTN_HOTBAR_PREV: u32 = 1 << 12;
++pub const TOUCH_BTN_HOTBAR_NEXT: u32 = 1 << 13;
++pub const TOUCH_BTN_CLOSE_MENU: u32 = 1 << 14;
++pub const TOUCH_BTN_DROP_STACK: u32 = 1 << 15;
++pub const TOUCH_BTN_COMMAND: u32 = 1 << 16;
++pub const TOUCH_BTN_OFFHAND: u32 = 1 << 17;
++pub const TOUCH_BTN_PERSPECTIVE: u32 = 1 << 18;
++pub const TOUCH_BTN_PLAYERS: u32 = 1 << 19;
++pub const TOUCH_BTN_PATCH_NOTES: u32 = 1 << 20;
++pub const TOUCH_BTN_ACHIEVEMENTS: u32 = 1 << 21;
++pub const TOUCH_BTN_SMART_TAP: u32 = 1 << 22;
++
++pub const TV_ACTION_UP: u8 = 1;
++pub const TV_ACTION_DOWN: u8 = 2;
++pub const TV_ACTION_LEFT: u8 = 3;
++pub const TV_ACTION_RIGHT: u8 = 4;
++pub const TV_ACTION_CONFIRM: u8 = 5;
++pub const TV_ACTION_BACK: u8 = 6;
++pub const TV_ACTION_MENU: u8 = 7;
++pub const TV_ACTION_PAGE_PREV: u8 = 8;
++pub const TV_ACTION_PAGE_NEXT: u8 = 9;
++pub const TV_ACTION_ISLAND: u8 = 10;
++pub const TV_ACTION_QUESTS: u8 = 11;
++pub const TV_ACTION_CRAFT: u8 = 12;
++pub const TV_ACTION_INVENTORY: u8 = 13;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct TouchInputSnapshot {
++    pub active: bool,
++    pub move_x: f32,
++    pub move_y: f32,
++    pub look_dx: f32,
++    pub look_dy: f32,
++    pub buttons_mask: u32,
++    /// `>= 0` selects a specific hotbar slot (`0..=8`), `-1` leaves unchanged.
++    pub hotbar_select: i8,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct GamepadOverrideSnapshot {
++    pub active: bool,
++    pub left: [f32; 2],
++    pub right: [f32; 2],
++    pub triggers: [f32; 2],
++    pub buttons_mask: u16,
++}
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum ImeBridgeEvent {
++    Text(String),
++    Key(String),
++}
++
++static ACTIVE_INPUT_MODE: std::sync::atomic::AtomicU8 =
++    std::sync::atomic::AtomicU8::new(INPUT_MODE_KBM);
++static GAMEPAD_BRAND: std::sync::atomic::AtomicU8 =
++    std::sync::atomic::AtomicU8::new(GAMEPAD_BRAND_GENERIC);
++static TV_MODE_PACKED: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
++static IME_TEXT_FOCUSED: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++static IME_BOTTOM_INSET_FRAC_BITS: std::sync::atomic::AtomicU32 =
++    std::sync::atomic::AtomicU32::new(0);
++static TOUCH_TOP_INSET_FRAC_BITS: std::sync::atomic::AtomicU32 =
++    std::sync::atomic::AtomicU32::new(0);
++static CHAT_OPEN_PREFILL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
++static WEBGL_CONTEXT_LOST: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++/// Maximum staleness before Rust automatically zeroes a Touch HUD snapshot if the browser's
++/// JS `requestAnimationFrame` loop stalls, suspends, or crashes mid-drag / mid-jump.
++pub const TOUCH_STATE_STALE_TIMEOUT_MS: u64 = 450;
++
++#[derive(Clone, Copy, Debug, Default)]
++struct TouchStateInner {
++    snapshot: TouchInputSnapshot,
++    last_push: Option<crate::time::Instant>,
++}
++
++static TOUCH_STATE: std::sync::Mutex<TouchStateInner> = std::sync::Mutex::new(TouchStateInner {
++    snapshot: TouchInputSnapshot {
++        active: false,
++        move_x: 0.0,
++        move_y: 0.0,
++        look_dx: 0.0,
++        look_dy: 0.0,
++        buttons_mask: 0,
++        hotbar_select: -1,
++    },
++    last_push: None,
++});
++static GAMEPAD_OVERRIDE: std::sync::Mutex<GamepadOverrideSnapshot> =
++    std::sync::Mutex::new(GamepadOverrideSnapshot {
++        active: false,
++        left: [0.0; 2],
++        right: [0.0; 2],
++        triggers: [0.0; 2],
++        buttons_mask: 0,
++    });
++static IME_EVENTS: std::sync::Mutex<Vec<ImeBridgeEvent>> = std::sync::Mutex::new(Vec::new());
++static TV_ACTIONS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
++static HUD_CHAT_CLICK_RECTS: std::sync::Mutex<Vec<[f32; 4]>> = std::sync::Mutex::new(Vec::new());
++static HUD_CHAT_TAP: std::sync::Mutex<Option<[f32; 2]>> = std::sync::Mutex::new(None);
++
++pub fn set_active_input_mode(mode: u8) {
++    let clamped = mode.min(INPUT_MODE_PEN);
++    ACTIVE_INPUT_MODE.store(clamped, std::sync::atomic::Ordering::Release);
++    if clamped != INPUT_MODE_TOUCH {
++        clear_touch_state();
++    }
++}
++
++pub fn active_input_mode() -> u8 {
++    ACTIVE_INPUT_MODE.load(std::sync::atomic::Ordering::Acquire)
++}
++
++pub fn set_gamepad_brand(brand: u8) {
++    GAMEPAD_BRAND.store(
++        brand.min(GAMEPAD_BRAND_NINTENDO),
++        std::sync::atomic::Ordering::Release,
++    );
++}
++
++pub fn gamepad_brand() -> u8 {
++    GAMEPAD_BRAND.load(std::sync::atomic::Ordering::Acquire)
++}
++
++/// Sets Smart TV / 10-Foot UI mode and overscan safe-area percentage (`0..=10`).
++pub fn set_tv_mode(enabled: bool, overscan_pct: u8) {
++    let pct = u16::from(overscan_pct.min(10));
++    let packed = if enabled { 0x0100 | pct } else { 0 };
++    TV_MODE_PACKED.store(packed, std::sync::atomic::Ordering::Release);
++}
++
++pub fn tv_mode() -> (bool, u8) {
++    let packed = TV_MODE_PACKED.load(std::sync::atomic::Ordering::Acquire);
++    ((packed & 0x0100) != 0, (packed & 0x00FF) as u8)
++}
++
++/// Reports whether ANY in-game text box (Horizon chat/auth/search OR `baf2-ui` search/input)
++/// currently holds focus, so mobile/tablet OS virtual keyboards stay synchronized.
++pub fn set_ime_text_focused(focused: bool) {
++    IME_TEXT_FOCUSED.store(focused, std::sync::atomic::Ordering::Release);
++}
++
++pub fn ime_text_focused() -> bool {
++    IME_TEXT_FOCUSED.load(std::sync::atomic::Ordering::Acquire) || mod_text_input_active()
++}
++
++/// Sets the mobile virtual keyboard + chat assist bar bottom inset as a normalized fraction
++/// (`0.0..=0.86`) of the viewport height so Horizon's native `ChatScreen` and chat history
++/// lift cleanly above the OS keyboard even on short Safari iOS Landscape viewports (`~283 CSS px`).
++pub fn set_ime_bottom_inset_frac(frac: f32) {
++    let clamped = if frac.is_finite() {
++        frac.clamp(0.0, 0.86)
++    } else {
++        0.0
++    };
++    IME_BOTTOM_INSET_FRAC_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Release);
++}
++
++pub fn ime_bottom_inset_frac() -> f32 {
++    f32::from_bits(IME_BOTTOM_INSET_FRAC_BITS.load(std::sync::atomic::Ordering::Acquire))
++        .clamp(0.0, 0.86)
++}
++
++/// Sets the mobile top touch navbar clearance as a normalized fraction (`0.0..=0.35`) of the
++/// viewport height so top-center native HUD elements (WAILA, server alerts, narrow quest cards)
++/// sit cleanly below `.mf-touch-topbar` at every DPR, Safari chrome height, and GUI scale.
++pub fn set_touch_top_inset_frac(frac: f32) {
++    let clamped = if frac.is_finite() {
++        frac.clamp(0.0, 0.35)
++    } else {
++        0.0
++    };
++    TOUCH_TOP_INSET_FRAC_BITS.store(clamped.to_bits(), std::sync::atomic::Ordering::Release);
++}
++
++pub fn touch_top_inset_frac() -> f32 {
++    f32::from_bits(TOUCH_TOP_INSET_FRAC_BITS.load(std::sync::atomic::Ordering::Acquire))
++        .clamp(0.0, 0.35)
++}
++
++/// Requests that Horizon open the native `ChatScreen` prefilled with `text` (e.g. `/msg Player `
++/// from a native mod screen or a mobile quick-command chip).
++pub fn request_open_chat_prefill(text: String) {
++    if let Ok(mut guard) = sync::lock(&CHAT_OPEN_PREFILL) {
++        let trimmed: String = text.chars().take(256).collect();
++        *guard = Some(trimmed);
++    }
++}
++
++pub fn take_open_chat_prefill() -> Option<String> {
++    sync::lock(&CHAT_OPEN_PREFILL)
++        .ok()
++        .and_then(|mut guard| guard.take())
++}
++
++/// Publishes the normalized `[x0, y0, x1, y1]` (`0.0..=1.0`) hit boxes of currently visible
++/// clickable chat HUD components (e.g. `[✓ Accepter]`, `[✕ Refuser]`, player links) while
++/// `Screen::Playing` is active so touch players can tap chat events directly without opening chat.
++pub fn set_hud_chat_click_rects(rects: Vec<[f32; 4]>) {
++    if let Ok(mut guard) = sync::lock(&HUD_CHAT_CLICK_RECTS) {
++        if guard.is_empty() && rects.is_empty() {
++            return;
++        }
++        *guard = rects;
++    }
++}
++
++/// Synchronous hit-test used by the mobile touch overlay on `pointerdown` / `pointerup` to check
++/// whether `(norm_x, norm_y)` (`0.0..=1.0`) hits a currently visible clickable HUD chat event.
++pub fn hud_chat_has_clickable_at(norm_x: f32, norm_y: f32) -> bool {
++    if !norm_x.is_finite() || !norm_y.is_finite() {
++        return false;
++    }
++    sync::lock(&HUD_CHAT_CLICK_RECTS).ok().is_some_and(|rects| {
++        rects
++            .iter()
++            .any(|r| norm_x >= r[0] && norm_x <= r[2] && norm_y >= r[1] && norm_y <= r[3])
++    })
++}
++
++/// If `(norm_x, norm_y)` hits a currently visible clickable HUD chat event, queues the tap for
++/// `horizon-client` to execute immediately without opening `Screen::Chat` and returns `true`.
++pub fn try_hud_chat_tap(norm_x: f32, norm_y: f32) -> bool {
++    if !hud_chat_has_clickable_at(norm_x, norm_y) {
++        return false;
++    }
++    if let Ok(mut guard) = sync::lock(&HUD_CHAT_TAP) {
++        *guard = Some([norm_x.clamp(0.0, 1.0), norm_y.clamp(0.0, 1.0)]);
++        true
++    } else {
++        false
++    }
++}
++
++pub fn take_hud_chat_tap() -> Option<[f32; 2]> {
++    sync::lock(&HUD_CHAT_TAP)
++        .ok()
++        .and_then(|mut guard| guard.take())
++}
++
++pub fn mark_webgl_context_lost() {
++    WEBGL_CONTEXT_LOST.store(true, std::sync::atomic::Ordering::Release);
++}
++
++pub fn take_webgl_context_lost() -> bool {
++    WEBGL_CONTEXT_LOST.swap(false, std::sync::atomic::Ordering::AcqRel)
++}
++
++const TOUCH_PULSE_MASK: u32 = TOUCH_BTN_INVENTORY
++    | TOUCH_BTN_DROP
++    | TOUCH_BTN_DROP_STACK
++    | TOUCH_BTN_CHAT
++    | TOUCH_BTN_COMMAND
++    | TOUCH_BTN_PAUSE
++    | TOUCH_BTN_QUESTS
++    | TOUCH_BTN_CRAFT
++    | TOUCH_BTN_ISLAND
++    | TOUCH_BTN_HOTBAR_PREV
++    | TOUCH_BTN_HOTBAR_NEXT
++    | TOUCH_BTN_CLOSE_MENU
++    | TOUCH_BTN_OFFHAND
++    | TOUCH_BTN_PERSPECTIVE
++    | TOUCH_BTN_PATCH_NOTES
++    | TOUCH_BTN_ACHIEVEMENTS;
++
++pub fn push_touch_state(
++    move_x: f32,
++    move_y: f32,
++    look_dx: f32,
++    look_dy: f32,
++    buttons_mask: u32,
++    hotbar_select: i8,
++) {
++    push_touch_state_at(
++        move_x,
++        move_y,
++        look_dx,
++        look_dy,
++        buttons_mask,
++        hotbar_select,
++        crate::time::Instant::now(),
++    );
++}
++
++pub fn push_touch_state_at(
++    move_x: f32,
++    move_y: f32,
++    look_dx: f32,
++    look_dy: f32,
++    buttons_mask: u32,
++    hotbar_select: i8,
++    now: crate::time::Instant,
++) {
++    if let Ok(mut guard) = sync::lock(&TOUCH_STATE) {
++        guard.last_push = Some(now);
++        let snap = &mut guard.snapshot;
++        snap.active = true;
++        snap.move_x = if move_x.is_finite() { move_x.clamp(-1.0, 1.0) } else { 0.0 };
++        snap.move_y = if move_y.is_finite() { move_y.clamp(-1.0, 1.0) } else { 0.0 };
++        if look_dx.is_finite() {
++            snap.look_dx = (snap.look_dx + look_dx).clamp(-1200.0, 1200.0);
++        }
++        if look_dy.is_finite() {
++            snap.look_dy = (snap.look_dy + look_dy).clamp(-1200.0, 1200.0);
++        }
++        // Preserve unconsumed one-shot pulse shortcuts across JS rAF ticks until Rust polls
++        // them once, while updating held gameplay buttons (Jump/Mine/Use/Sneak/Sprint) directly.
++        snap.buttons_mask = (buttons_mask & !TOUCH_PULSE_MASK)
++            | ((snap.buttons_mask | buttons_mask) & TOUCH_PULSE_MASK);
++        if (0..=8).contains(&hotbar_select) {
++            snap.hotbar_select = hotbar_select;
++        }
++    }
++}
++
++/// Atomically resets all mobile Touch HUD input state (stick, camera delta, held buttons,
++/// pending pulses, and hotbar selection) and marks Touch input inactive so stopping the JS
++/// rAF loop, losing focus, opening a modal, or switching away from Touch can never leave
++/// movement, mining, jumping, sneaking, sprinting, or Tab player-list stuck.
++pub fn clear_touch_state() {
++    if let Ok(mut guard) = sync::lock(&TOUCH_STATE) {
++        *guard = TouchStateInner::default();
++    }
++}
++
++pub fn take_touch_state() -> TouchInputSnapshot {
++    take_touch_state_at(crate::time::Instant::now())
++}
++
++pub fn take_touch_state_at(now: crate::time::Instant) -> TouchInputSnapshot {
++    if let Ok(mut guard) = sync::lock(&TOUCH_STATE) {
++        if guard.snapshot.active
++            && guard.last_push.is_some_and(|last| {
++                now.saturating_duration_since(last)
++                    >= std::time::Duration::from_millis(TOUCH_STATE_STALE_TIMEOUT_MS)
++            })
++        {
++            *guard = TouchStateInner::default();
++            return TouchInputSnapshot::default();
++        }
++        let snap = guard.snapshot;
++        guard.snapshot.look_dx = 0.0;
++        guard.snapshot.look_dy = 0.0;
++        guard.snapshot.hotbar_select = -1;
++        guard.snapshot.buttons_mask &= !TOUCH_PULSE_MASK;
++        snap
++    } else {
++        TouchInputSnapshot::default()
++    }
++}
++
++pub fn push_gamepad_override(
++    active: bool,
++    lx: f32,
++    ly: f32,
++    rx: f32,
++    ry: f32,
++    lt: f32,
++    rt: f32,
++    buttons_mask: u16,
++) {
++    if let Ok(mut guard) = sync::lock(&GAMEPAD_OVERRIDE) {
++        guard.active = active;
++        guard.left = [lx.clamp(-1.0, 1.0), ly.clamp(-1.0, 1.0)];
++        guard.right = [rx.clamp(-1.0, 1.0), ry.clamp(-1.0, 1.0)];
++        guard.triggers = [lt.clamp(0.0, 1.0), rt.clamp(0.0, 1.0)];
++        guard.buttons_mask = buttons_mask;
++    }
++}
++
++pub fn gamepad_override() -> GamepadOverrideSnapshot {
++    sync::lock(&GAMEPAD_OVERRIDE)
++        .map(|g| *g)
++        .unwrap_or_default()
++}
++
++pub fn push_ime_text(text: String) {
++    if text.is_empty() {
++        return;
++    }
++    if let Ok(mut guard) = sync::lock(&IME_EVENTS)
++        && guard.len() < 128
++    {
++        guard.push(ImeBridgeEvent::Text(text));
++    }
++}
++
++pub fn push_ime_key(key: String) {
++    if key.is_empty() {
++        return;
++    }
++    if let Ok(mut guard) = sync::lock(&IME_EVENTS)
++        && guard.len() < 128
++    {
++        guard.push(ImeBridgeEvent::Key(key));
++    }
++}
++
++pub fn take_ime_events() -> Vec<ImeBridgeEvent> {
++    sync::lock(&IME_EVENTS)
++        .map(|mut g| std::mem::take(&mut *g))
++        .unwrap_or_default()
++}
++
++pub fn push_tv_action(action: u8) {
++    if action == 0 {
++        return;
++    }
++    if let Ok(mut guard) = sync::lock(&TV_ACTIONS)
++        && guard.len() < 64
++    {
++        guard.push(action);
++    }
++}
++
++pub fn take_tv_actions() -> Vec<u8> {
++    sync::lock(&TV_ACTIONS)
++        .map(|mut g| std::mem::take(&mut *g))
++        .unwrap_or_default()
++}
++
  /// Waits for `future`. On native, as long as it takes; on the web, where the
  /// page's only thread can't wait for the browser, `None` unless the future is
  /// ready on its first poll.
+ pub fn block_on<F: std::future::Future>(future: F) -> Option<F::Output> {
+-    #[cfg(not(horizon_browser))]
++    #[cfg(not(target_arch = "wasm32"))]
+     {
+         Some(pollster::block_on(future))
+     }
+-    #[cfg(horizon_browser)]
++    #[cfg(target_arch = "wasm32")]
+     {
+         use std::task::{Context, Poll, Waker};
+         let mut future = std::pin::pin!(future);
+@@ -319,3 +1050,123 @@ pub mod process {
+         1
+     }
+ }
++
++#[cfg(test)]
++mod web_touch_ime_tests {
++    use super::*;
++
++    #[test]
++    fn touch_drop_stack_pulses_once_and_players_stays_held() {
++        push_touch_state(
++            0.0,
++            0.0,
++            0.0,
++            0.0,
++            TOUCH_BTN_DROP_STACK | TOUCH_BTN_PLAYERS,
++            -1,
++        );
++        let first = take_touch_state();
++        assert_ne!(first.buttons_mask & TOUCH_BTN_DROP_STACK, 0);
++        assert_ne!(first.buttons_mask & TOUCH_BTN_PLAYERS, 0);
++        let second = take_touch_state();
++        assert_eq!(second.buttons_mask & TOUCH_BTN_DROP_STACK, 0);
++        assert_ne!(second.buttons_mask & TOUCH_BTN_PLAYERS, 0);
++        push_touch_state(0.0, 0.0, 0.0, 0.0, TOUCH_BTN_SMART_TAP, -1);
++        let smart_a = take_touch_state();
++        let smart_b = take_touch_state();
++        assert_ne!(smart_a.buttons_mask & TOUCH_BTN_SMART_TAP, 0);
++        assert_ne!(
++            smart_b.buttons_mask & TOUCH_BTN_SMART_TAP,
++            0,
++            "TOUCH_BTN_SMART_TAP stays level-held until JS releases its tap pulse"
++        );
++        push_touch_state(0.0, 0.0, 0.0, 0.0, 0, -1);
++        let _ = take_touch_state();
++    }
++
++    #[test]
++    fn ime_bottom_inset_and_chat_prefill_roundtrip_safely() {
++        set_ime_bottom_inset_frac(0.99);
++        assert!((ime_bottom_inset_frac() - 0.86).abs() < 1e-6);
++        set_ime_bottom_inset_frac(f32::NAN);
++        assert_eq!(ime_bottom_inset_frac(), 0.0);
++
++        set_touch_top_inset_frac(0.16);
++        assert!((touch_top_inset_frac() - 0.16).abs() < 1e-6);
++        set_touch_top_inset_frac(0.95);
++        assert!((touch_top_inset_frac() - 0.35).abs() < 1e-6);
++        set_touch_top_inset_frac(f32::NAN);
++        assert_eq!(touch_top_inset_frac(), 0.0);
++
++        request_open_chat_prefill("/msg Alice ".to_owned());
++        assert_eq!(take_open_chat_prefill().as_deref(), Some("/msg Alice "));
++        assert_eq!(take_open_chat_prefill(), None);
++
++        set_hud_chat_click_rects(vec![[0.02, 0.72, 0.24, 0.78]]);
++        assert!(hud_chat_has_clickable_at(0.10, 0.75));
++        assert!(!hud_chat_has_clickable_at(0.50, 0.50));
++        assert!(!try_hud_chat_tap(0.50, 0.50));
++        assert_eq!(take_hud_chat_tap(), None);
++        assert!(try_hud_chat_tap(0.10, 0.75));
++        assert_eq!(take_hud_chat_tap(), Some([0.10, 0.75]));
++        assert_eq!(take_hud_chat_tap(), None);
++        set_hud_chat_click_rects(Vec::new());
++        assert!(!hud_chat_has_clickable_at(0.10, 0.75));
++    }
++
++    #[test]
++    fn clear_touch_state_and_mode_switch_drop_all_held_touch_inputs() {
++        set_active_input_mode(INPUT_MODE_TOUCH);
++        push_touch_state(
++            0.8,
++            1.0,
++            24.0,
++            -12.0,
++            TOUCH_BTN_ATTACK | TOUCH_BTN_JUMP | TOUCH_BTN_SNEAK | TOUCH_BTN_SPRINT,
++            3,
++        );
++        clear_touch_state();
++        let after_clear = take_touch_state();
++        assert_eq!(after_clear, TouchInputSnapshot::default());
++
++        push_touch_state(
++            -0.5,
++            0.9,
++            10.0,
++            5.0,
++            TOUCH_BTN_USE | TOUCH_BTN_PLAYERS | TOUCH_BTN_SMART_TAP,
++            -1,
++        );
++        set_active_input_mode(INPUT_MODE_KBM);
++        let after_mode_switch = take_touch_state();
++        assert_eq!(after_mode_switch, TouchInputSnapshot::default());
++    }
++
++    #[test]
++    fn stale_touch_state_auto_zeros_after_watchdog_timeout() {
++        let t0 = crate::time::Instant::now();
++        push_touch_state_at(
++            0.75,
++            1.0,
++            12.0,
++            -4.0,
++            TOUCH_BTN_JUMP | TOUCH_BTN_SPRINT | TOUCH_BTN_ATTACK,
++            -1,
++            t0,
++        );
++        // Fresh within timeout: stick + jump/sprint/attack stay active
++        let fresh = take_touch_state_at(t0 + std::time::Duration::from_millis(200));
++        assert!(fresh.active);
++        assert!((fresh.move_x - 0.75).abs() < 1e-6);
++        assert!((fresh.move_y - 1.0).abs() < 1e-6);
++        assert_ne!(fresh.buttons_mask & TOUCH_BTN_JUMP, 0);
++        assert_ne!(fresh.buttons_mask & TOUCH_BTN_SPRINT, 0);
++
++        // Stale past TOUCH_STATE_STALE_TIMEOUT_MS (e.g. JS rAF froze/throttled): auto-zeroes
++        let stale = take_touch_state_at(
++            t0 + std::time::Duration::from_millis(TOUCH_STATE_STALE_TIMEOUT_MS),
++        );
++        assert_eq!(stale, TouchInputSnapshot::default());
++        assert_eq!(take_touch_state_at(t0 + std::time::Duration::from_millis(900)), TouchInputSnapshot::default());
++    }
++}
 diff --git a/crates/horizon-os/src/net.rs b/crates/horizon-os/src/net.rs
-index e97aa3a..2cbc337 100644
+index e97aa3a..71aa58a 100644
 --- a/crates/horizon-os/src/net.rs
 +++ b/crates/horizon-os/src/net.rs
-@@ -35,15 +35,21 @@ let onEvent = null, take = null, onListen = null;
+@@ -35,15 +35,25 @@ let onEvent = null, take = null, onListen = null;
  function open(id, url, host, port, code, relays) {
      if (code) return joinShared(id, code, relays);
      if (!url) {
@@ -515,11 +2253,15 @@ index e97aa3a..2cbc337 100644
      } catch (e) {
 -        onEvent(id, 2, null, String(e.message ?? e));
 +        console.warn("Minefactory: WebSocket open failed:", e);
++        const shell = globalThis.__minefactory;
++        if (shell && typeof shell.reportIncident === "function") {
++            try { shell.reportIncident("ws_transport_error", "in_game", `WebSocket open failed: ${e}`); } catch (_) {}
++        }
 +        onEvent(id, 2, null, "__mf:connection_lost");
          return;
      }
      ws.binaryType = "arraybuffer";
-@@ -52,7 +58,9 @@ function open(id, url, host, port, code, relays) {
+@@ -52,7 +62,9 @@ function open(id, url, host, port, code, relays) {
          send: (data) => ws.send(data),
          close: () => ws.close(),
      });
@@ -529,7 +2271,7 @@ index e97aa3a..2cbc337 100644
          onEvent(id, 0, null, "");
          flush(id);
      };
-@@ -60,15 +68,62 @@ function open(id, url, host, port, code, relays) {
+@@ -60,21 +72,80 @@ function open(id, url, host, port, code, relays) {
          if (data instanceof ArrayBuffer) onEvent(id, 1, new Uint8Array(data), "");
          else onEvent(id, 3, null, data);
      };
@@ -543,6 +2285,18 @@ index e97aa3a..2cbc337 100644
 +        const cleanReason = typeof reason === "string" ? reason.trim() : "";
 +        if (code !== 1000) {
 +            console.warn(`Minefactory: game WebSocket closed (code=${code}, reason=${cleanReason || "none"})`);
++            if (code === 1002 || code === 1003 || code === 1007 || code === 1008 || code === 1009 || code === 1011) {
++                const shell = globalThis.__minefactory;
++                if (shell && typeof shell.reportIncident === "function") {
++                    try {
++                        shell.reportIncident(
++                            "ws_transport_error",
++                            "in_game",
++                            `WebSocket abnormal close code=${code} reason=${cleanReason || "none"}`
++                        );
++                    } catch (_) {}
++                }
++            }
 +        }
 +        let sentinel;
 +        if (cleanReason === "maintenance_mode" || code === 4002) {
@@ -594,16 +2348,139 @@ index e97aa3a..2cbc337 100644
      }
  }
  function close(id) {
+     const socket = sockets.get(id);
+     sockets.delete(id);
+-    socket?.close();
++    if (socket) socket.close();
+ }
+ 
+ // EaglerSPRelay's packets: an id, then the fields; strings are ASCII after
+@@ -174,13 +245,13 @@ function joinShared(id, code, relays) {
+         }
+         ws.binaryType = "arraybuffer";
+         let pc = null, opened = false, answered = false, settled = false, retry = true;
+-        sockets.set(id, { ready: () => false, send() {}, close() { settled = true; ws.close(); pc?.close(); } });
++        sockets.set(id, { ready: () => false, send() {}, close() { settled = true; ws.close(); if (pc) pc.close(); } });
+         const timer = setTimeout(() => {
+             if (!opened) {
+                 retry = false;
+                 why = "Could not reach the shared world (timed out)";
+                 ws.close();
+-                pc?.close();
++                if (pc) pc.close();
+             }
+         }, 25000);
+         // RelayPacket05ClientSuccess once the channel is open and the host's
+@@ -228,14 +299,14 @@ function joinShared(id, code, relays) {
+                 }
+             } catch (e) {
+                 retry = false;
+-                why = String(e.message ?? e);
++                why = String(e && e.message != null ? e.message : e);
+                 ws.close();
+             }
+         };
+         ws.onclose = () => {
+             if (opened || settled) return;
+             clearTimeout(timer);
+-            pc?.close();
++            if (pc) pc.close();
+             if (retry) attempt();
+             else fail(why);
+         };
+@@ -250,7 +321,7 @@ function listen(lid, name, relays) {
+     listeners.set(lid, {
+         close() {
+             closed = true;
+-            ws?.close();
++            if (ws) ws.close();
+             for (const p of peers.values()) if (!p.open) p.pc.close();
+         },
+     });
+@@ -323,7 +394,8 @@ function onPage(data) {
+     else if (data.socket === "flush") flush(data.id);
+     else if (data.socket === "listen") listen(data.id, data.name, data.relays);
+     else if (data.socket === "unlisten") {
+-        listeners.get(data.id)?.close();
++        const listener = listeners.get(data.id);
++        if (listener) listener.close();
+         listeners.delete(data.id);
+     } else close(data.id);
+ }
+@@ -586,7 +658,7 @@ impl WebSocket {
+         };
+         ask("open", id, Some(target));
+         let shared = &socket.handle.shared;
+-        let state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
++        let state = crate::sync::lock(&shared.state).unwrap_or_else(|e| e.into_inner());
+         let (state, timed_out) =
+             crate::sync::wait_timeout_while(&shared.state, &shared.ready, state, timeout, |s| {
+                 !s.open && s.closed.is_none()
+@@ -607,15 +679,44 @@ impl WebSocket {
+         Ok(socket)
+     }
+ 
++    /// Opens a WebSocket non-blockingly on the browser main thread (Tier 2 single-thread mode,
++    /// ADR-0019). Poll [`Self::is_open`], [`Self::closed_reason`], and [`Read::read`] on frames.
++    pub fn open_nonblocking(host: &str, port: u16) -> Self {
++        let id = next_id();
++        let shared = Arc::new(Shared::default());
++        crate::sync::lock(sockets())
++            .unwrap_or_else(|e| e.into_inner())
++            .insert(id, shared.clone());
++        let socket = Self {
++            handle: Arc::new(Handle { id, shared }),
++            timeout: Mutex::new(None),
++        };
++        ask("open", id, Some(Target::Host(host, port)));
++        socket
++    }
++
++    pub fn is_open(&self) -> bool {
++        crate::sync::lock(&self.handle.shared.state)
++            .unwrap_or_else(|e| e.into_inner())
++            .open
++    }
++
++    pub fn closed_reason(&self) -> Option<String> {
++        crate::sync::lock(&self.handle.shared.state)
++            .unwrap_or_else(|e| e.into_inner())
++            .closed
++            .clone()
++    }
++
+     pub fn try_clone(&self) -> Self {
+         Self {
+             handle: self.handle.clone(),
+-            timeout: Mutex::new(*self.timeout.lock().unwrap_or_else(|e| e.into_inner())),
++            timeout: Mutex::new(*crate::sync::lock(&self.timeout).unwrap_or_else(|e| e.into_inner())),
+         }
+     }
+ 
+     pub fn set_read_timeout(&self, timeout: Option<Duration>) {
+-        *self.timeout.lock().unwrap_or_else(|e| e.into_inner()) = timeout;
++        *crate::sync::lock(&self.timeout).unwrap_or_else(|e| e.into_inner()) = timeout;
+     }
+ 
+     /// Closes the socket: reads then see the end of the stream.
+@@ -655,7 +756,7 @@ impl WebSocket {
+         let mut state = crate::sync::lock(&shared.state).unwrap_or_else(|e| e.into_inner());
+         if crate::workers::in_worker() {
+             let pending = |s: &mut State| s.incoming.is_empty() && s.closed.is_none();
+-            match *self.timeout.lock().unwrap_or_else(|e| e.into_inner()) {
++            match *crate::sync::lock(&self.timeout).unwrap_or_else(|e| e.into_inner()) {
+                 None => {
+                     while pending(&mut state) {
+                         state = shared.ready.wait(state).unwrap_or_else(|e| e.into_inner());
 diff --git a/crates/horizon-os/src/web.rs b/crates/horizon-os/src/web.rs
-index 799e6e4..e948983 100644
+index 799e6e4..0099ba5 100644
 --- a/crates/horizon-os/src/web.rs
 +++ b/crates/horizon-os/src/web.rs
-@@ -1,7 +1,11 @@
+@@ -1,7 +1,10 @@
  //! The page's side of the game: what the page calls before and to start the
  //! game, and where the log and panics go (the browser's console).
  
 -use std::sync::Mutex;
-+use std::io::Read;
 +use std::sync::{
 +    Condvar, Mutex,
 +    atomic::{AtomicBool, AtomicU32, Ordering},
@@ -611,7 +2488,26 @@ index 799e6e4..e948983 100644
  use wasm_bindgen::prelude::*;
  
  #[wasm_bindgen(inline_js = r#"
-@@ -107,6 +111,53 @@ export function horizon_console(level, message) {
+@@ -100,15 +103,139 @@ export function horizon_utc_offset_ms() {
+     return -new Date().getTimezoneOffset() * 60000;
+ }
+ export function horizon_open_url(url) {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.notifyExternalNavigation === "function") {
++        try { fs.notifyExternalNavigation(); } catch (_) {}
++    }
+     window.open(url, "_blank", "noopener,noreferrer");
+ }
+ export function horizon_console(level, message) {
+-    if (level <= 1) console.error(message);
++    if (level <= 1) {
++        console.error(message);
++        if (typeof window === "undefined") {
++            try {
++                self.postMessage({ breadcrumb: String(message) });
++            } catch (_) {}
++        }
++    }
      else if (level === 2) console.warn(message);
      else console.log(message);
  }
@@ -624,10 +2520,13 @@ index 799e6e4..e948983 100644
 +// while the page itself still runs are a loop that died without a word (a
 +// trap the browser raised inside a frame), which it reports as it does a panic.
 +let lastFrame = 0;
-+export function horizon_frame_done() {
++export function horizon_frame_done(memMb) {
 +    lastFrame = performance.now();
 +    const shell = globalThis.__minefactory;
-+    if (shell) shell.frames = (shell.frames | 0) + 1;
++    if (shell) {
++        shell.frames = (shell.frames | 0) + 1;
++        if (memMb > 0) shell.wasmMemMb = memMb;
++    }
 +}
 +// A real visible GPU frame was presented to the canvas: dismisses any seamless
 +// reload transition veil without ever exposing an unrendered/black swapchain.
@@ -662,35 +2561,535 @@ index 799e6e4..e948983 100644
 +        }
 +    }
 +}
++// Non-fatal native engine/GPU/network incident telemetry forwarded anonymously to
++// the page shell (works from both main thread and Web Workers).
++export function horizon_report_incident(kind, stage, detail) {
++    const k = String(kind || "native_error");
++    const st = String(stage || "unknown");
++    const d = String(detail || "");
++    if (typeof window === "undefined") {
++        try {
++            self.postMessage({ incident: { kind: k, stage: st, detail: d } });
++        } catch (_) {}
++        return;
++    }
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.reportIncident === "function") {
++        try {
++            shell.reportIncident(k, st, d);
++        } catch (_) {}
++    }
++}
++// Records a native Rust/WASM boot or loading stage checkpoint for silent OS-kill diagnosis.
++export function horizon_record_stage(stage, detail) {
++    const st = String(stage || "unknown");
++    const d = String(detail || "");
++    if (typeof window === "undefined") {
++        try {
++            self.postMessage({ stage: { stage: st, detail: d } });
++        } catch (_) {}
++        return;
++    }
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.recordStage === "function") {
++        try {
++            shell.recordStage(st, d);
++        } catch (_) {}
++    }
++}
++// Headless anonymous in-game issue submission backing Horizon's native `IssueReportScreen`.
++export function horizon_submit_issue_report(kind, category, note, context) {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.submitIssueReport === "function") {
++        try {
++            shell.submitIssueReport(
++                String(kind || "player_bug_report"),
++                String(category || "gameplay"),
++                String(note || ""),
++                String(context || "")
++            );
++        } catch (_) {}
++    }
++}
++export function horizon_reset_issue_report() {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.resetIssueReport === "function") {
++        try {
++            shell.resetIssueReport();
++        } catch (_) {}
++    }
++}
++export function horizon_issue_report_state_json() {
++    const shell = globalThis.__minefactory;
++    return (shell && typeof shell.issueReportStateJson === "string") ? shell.issueReportStateJson : "";
++}
  
  let wantLock = false;
++let lockSeq = 0;
  let lostLock = false;
-@@ -154,6 +205,7 @@ export function horizon_pointer_lock(want) {
-         // it doesn't swing a sword.
-         let swallowUp = false;
+ let hooked = null;
+ export function horizon_pointer_lock_lost() {
+@@ -116,34 +243,125 @@ export function horizon_pointer_lock_lost() {
+     lostLock = false;
+     return lost;
+ }
+-function lock(canvas) {
++function isNonKbmInputMode() {
++    const mode = globalThis.__minefactory && globalThis.__minefactory.activeInputMode;
++    return Boolean(mode && mode !== "kbm" && mode !== 0);
++}
++function safeExitPointerLock() {
++    if (typeof document !== "undefined" && document.pointerLockElement && typeof document.exitPointerLock === "function") {
++        try {
++            const p = document.exitPointerLock();
++            if (p && typeof p.catch === "function") p.catch(() => {});
++        } catch (_) {}
++    }
++}
++function lock(canvas, seq) {
++    // Skip pointer lock completely when driven by touch, gamepad, TV remote, or stylus (ADR-0019),
++    // or if `wantLock` was already cleared before this call fired.
++    if (!wantLock || seq !== lockSeq || isNonKbmInputMode()) {
++        return;
++    }
++    const releaseIfStale = () => {
++        if (!wantLock || seq !== lockSeq || isNonKbmInputMode()) {
++            safeExitPointerLock();
++        }
++    };
+     // Refused outside a click or key press: by a rejected promise, or a throw.
++    // Request raw mouse motion (`unadjustedMovement: true`) on Chrome/Edge for 8 kHz/high-DPI mice,
++    // gracefully falling back to standard `requestPointerLock()` on Safari/Firefox/older Chromium.
+     try {
+-        const p = canvas.requestPointerLock();
+-        if (p && p.catch) p.catch(() => {});
++        let p;
++        try {
++            p = canvas.requestPointerLock({ unadjustedMovement: true });
++        } catch (_) {
++            if (!wantLock || seq !== lockSeq || isNonKbmInputMode()) return;
++            p = canvas.requestPointerLock();
++        }
++        if (p && typeof p.then === "function") {
++            p.then(releaseIfStale, () => {
++                if (!wantLock || seq !== lockSeq || isNonKbmInputMode()) return;
++                try {
++                    const p2 = canvas.requestPointerLock();
++                    if (p2 && typeof p2.then === "function") {
++                        p2.then(releaseIfStale, () => {});
++                    }
++                } catch (_) {}
++            });
++        }
+     } catch (e) {}
+ }
+ // Asked at every mouse motion (hundreds to thousands a second with a fast
+ // mouse): kept from the lock's events, not looked up each time.
+ let lockedCanvas = false;
++let webglContextLostHooked = null;
+ if (typeof document !== "undefined") {
+     document.addEventListener("pointerlockchange", () => {
+-        lockedCanvas = !!document.pointerLockElement &&
+-            document.pointerLockElement === document.querySelector("canvas");
++        const nowEl = document.pointerLockElement;
++        if (nowEl && (!wantLock || isNonKbmInputMode())) {
++            // An asynchronous `requestPointerLock()` resolved after a menu/modal already opened
++            // (e.g. clicking a player name in chat -> PlayerProfile): release it immediately!
++            lockedCanvas = false;
++            safeExitPointerLock();
++            const c = document.querySelector("canvas");
++            if (c && c.style && c.style.cursor === "none") c.style.cursor = "";
++            return;
++        }
++        lockedCanvas = !!nowEl && nowEl === document.querySelector("canvas");
+     });
+ }
+ export function horizon_pointer_locked() {
+     return lockedCanvas;
+ }
+ export function horizon_pointer_lock(want) {
+-    wantLock = want;
++    wantLock = !!want;
++    lockSeq += 1;
++    const seq = lockSeq;
+     const canvas = document.querySelector("canvas");
+-    if (!canvas) return;
++    if (!canvas) {
++        if (!wantLock) safeExitPointerLock();
++        return;
++    }
++    if (webglContextLostHooked !== canvas) {
++        webglContextLostHooked = canvas;
++        canvas.addEventListener("webglcontextlost", (e) => {
++            e.preventDefault();
++            if (typeof globalThis.__mfOnWebglContextLost === "function") {
++                try { globalThis.__mfOnWebglContextLost(); } catch (_) {}
++            }
++        }, false);
++        // Prevent trackpad pinch-zoom (ctrlKey + wheel) from scaling the game canvas page.
++        canvas.addEventListener("wheel", (e) => {
++            if (e.ctrlKey) e.preventDefault();
++        }, { passive: false });
++        // Prevent long-press / right-click browser context menus on mobile and desktop.
++        canvas.addEventListener("contextmenu", (e) => {
++            e.preventDefault();
++        });
++        // Prevent Mouse4/Mouse5 side buttons from triggering browser Back/Forward mid-game.
++        const blockSideNav = (e) => {
++            if (e.button === 3 || e.button === 4) {
++                e.preventDefault();
++            }
++        };
++        window.addEventListener("mouseup", blockSideNav, true);
++        window.addEventListener("auxclick", blockSideNav, true);
++    }
+     if (hooked === null) {
+         // Escape while the pointer is locked only releases the lock: the page
+         // never sees the key, so the game hears of it as a lost lock.
++        // Guard against non-KBM modes (Touch/Gamepad/TV), spurious pointerlockchange
++        // events when the canvas was never locked, and Keyboard Lock (`["Escape"]`)
++        // delivering a real `keydown("Escape")` within 140 ms (anti-double-Escape).
++        let prevLocked = false;
+         document.addEventListener("pointerlockchange", () => {
+-            if (wantLock && !document.pointerLockElement) lostLock = true;
++            const nowLocked = !!document.pointerLockElement;
++            if (prevLocked && !nowLocked && wantLock && !isNonKbmInputMode()) {
++                const lastEsc = globalThis.__minefactory && globalThis.__minefactory.lastKeydownEscMs;
++                if (!(typeof lastEsc === "number" && (performance.now() - lastEsc) <= 140)) {
++                    lostLock = true;
++                }
++            }
++            prevLocked = nowLocked;
+         });
+     }
+     if (hooked !== canvas) {
+@@ -151,42 +369,305 @@ export function horizon_pointer_lock(want) {
+         // Browsers refuse the lock asked with Escape (no user gesture), and for
+         // a moment after Escape let it go: the game then waits for the next
+         // click or key. The click that takes the lock only takes the lock, so
+-        // it doesn't swing a sword.
+-        let swallowUp = false;
++        // it doesn't swing a sword. Track exact `(pointerId, button)` and clear
++        // on cancel/blur/lock-change so a cancelled click can NEVER swallow a
++        // subsequent click's `pointerup` and wedge continuous mining!
++        let swallowUpPointerId = null;
++        let swallowUpButton = -1;
++        const clearSwallowUp = () => {
++            swallowUpPointerId = null;
++            swallowUpButton = -1;
++        };
          window.addEventListener("pointerdown", (e) => {
 +            if (globalThis.__minefactory && globalThis.__minefactory.modalOpen) return;
++            if (e.pointerType && e.pointerType !== "mouse") return;
++            if (isNonKbmInputMode()) return;
              if (wantLock && e.target === canvas && document.pointerLockElement !== canvas) {
-                 lock(canvas);
-                 swallowUp = true;
-@@ -167,6 +219,10 @@ export function horizon_pointer_lock(want) {
+-                lock(canvas);
+-                swallowUp = true;
++                lock(canvas, lockSeq);
++                swallowUpPointerId = e.pointerId;
++                swallowUpButton = e.button;
+                 e.stopImmediatePropagation();
++            } else {
++                clearSwallowUp();
              }
          }, true);
+         window.addEventListener("pointerup", (e) => {
+-            if (swallowUp) {
+-                swallowUp = false;
++            if (swallowUpPointerId !== null && e.pointerId === swallowUpPointerId && e.button === swallowUpButton) {
++                clearSwallowUp();
+                 e.stopImmediatePropagation();
+             }
+         }, true);
++        window.addEventListener("pointercancel", clearSwallowUp, true);
++        window.addEventListener("blur", clearSwallowUp);
++        document.addEventListener("visibilitychange", () => {
++            if (document.visibilityState === "hidden") clearSwallowUp();
++        });
++        document.addEventListener("pointerlockchange", () => {
++            if (!document.pointerLockElement) clearSwallowUp();
++        });
          window.addEventListener("keydown", (e) => {
+-            if (wantLock && e.key !== "Escape" && document.pointerLockElement !== canvas) lock(canvas);
 +            if (globalThis.__minefactory && globalThis.__minefactory.modalOpen) return;
++            if (e.isComposing) return;
 +            if (e.key === "Tab") {
 +                e.preventDefault();
 +            }
-             if (wantLock && e.key !== "Escape" && document.pointerLockElement !== canvas) lock(canvas);
++            if (isNonKbmInputMode()) return;
++            if (wantLock && e.key !== "Escape" && e.key !== "F11" && document.pointerLockElement !== canvas) lock(canvas, lockSeq);
          }, true);
      }
-@@ -207,6 +263,168 @@ export function horizon_take_picked() {
++    if (wantLock) {
++        if (document.pointerLockElement !== canvas) {
++            // Defer by one microtask so rapid screen transitions within a single tick
++            // (e.g. `Chat -> Playing -> Mod` when clicking a player name in chat) coalesce
++            // cleanly and never fire a spurious `requestPointerLock()` before `Mod` opens!
++            Promise.resolve().then(() => {
++                if (wantLock && seq === lockSeq && !isNonKbmInputMode() && document.pointerLockElement !== canvas) {
++                    lock(canvas, seq);
++                }
++            });
++        }
++    } else {
++        safeExitPointerLock();
++        if (canvas.style && canvas.style.cursor === "none") {
++            canvas.style.cursor = "";
++        }
++    }
++}
++export function horizon_set_fullscreen(want, fromGamepad) {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.setFullscreen === "function") {
++        try {
++            fs.setFullscreen(!!want, fromGamepad ? "gamepad" : "user");
++            return;
++        } catch (_) {}
++    }
++    if (typeof document === "undefined") return;
+     if (want) {
+-        if (document.pointerLockElement !== canvas) lock(canvas);
+-    } else if (document.pointerLockElement) {
+-        document.exitPointerLock();
++        const root = document.documentElement;
++        if (!root || document.fullscreenElement || document.webkitFullscreenElement) return;
++        try {
++            if (typeof root.requestFullscreen === "function") {
++                try {
++                    const p = root.requestFullscreen({ navigationUI: "hide" });
++                    if (p && p.catch) p.catch(() => {});
++                } catch (_) {
++                    const p = root.requestFullscreen();
++                    if (p && p.catch) p.catch(() => {});
++                }
++            } else if (typeof root.webkitRequestFullscreen === "function") {
++                root.webkitRequestFullscreen();
++            }
++        } catch (_) {}
++    } else {
++        try {
++            if (document.fullscreenElement && typeof document.exitFullscreen === "function") {
++                const p = document.exitFullscreen();
++                if (p && p.catch) p.catch(() => {});
++            } else if (document.webkitFullscreenElement && typeof document.webkitExitFullscreen === "function") {
++                document.webkitExitFullscreen();
++            }
++        } catch (_) {}
++    }
++}
++export function horizon_is_fullscreen() {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.isActive === "function") {
++        try { return !!fs.isActive(); } catch (_) {}
++    }
++    if (typeof document === "undefined") return false;
++    return !!(document.fullscreenElement || document.webkitFullscreenElement);
++}
++export function horizon_is_fullscreen_transitioning() {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.isTransitioning === "function") {
++        try { return !!fs.isTransitioning(); } catch (_) {}
++    }
++    return false;
++}
++export function horizon_fullscreen_supported() {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.isSupported === "function") {
++        try { return !!fs.isSupported(); } catch (_) {}
++    }
++    if (typeof document === "undefined" || !document.documentElement) return false;
++    const root = document.documentElement;
++    return typeof root.requestFullscreen === "function" || typeof root.webkitRequestFullscreen === "function";
++}
++export function horizon_keyboard_lock_supported() {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.isKeyboardLockSupported === "function") {
++        try { return !!fs.isKeyboardLockSupported(); } catch (_) {}
++    }
++    return false;
++}
++export function horizon_ios_phone_safari() {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.isIosPhoneSafari === "function") {
++        try { return !!fs.isIosPhoneSafari(); } catch (_) {}
++    }
++    return false;
++}
++export function horizon_open_ios_pwa_tip(force) {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.openIosPwaTip === "function") {
++        try { fs.openIosPwaTip(!!force); } catch (_) {}
++    }
++}
++export function horizon_maybe_enter_mobile_fullscreen() {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.maybeEnterOnMobilePlayGesture === "function") {
++        try { fs.maybeEnterOnMobilePlayGesture(); } catch (_) {}
++    }
++}
++export function horizon_set_keep_fullscreen_on_esc(enabled) {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.setKeepFullscreenOnEsc === "function") {
++        try { fs.setKeepFullscreenOnEsc(!!enabled); } catch (_) {}
++    }
++}
++export function horizon_set_mute_in_background(enabled) {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    if (fs && typeof fs.setMuteInBackground === "function") {
++        try { fs.setMuteInBackground(!!enabled); } catch (_) {}
++    }
++}
++export function horizon_set_touch_prefs(leftHanded, sensitivity, hudOpacity, haptics) {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.setTouchPrefs === "function") {
++        try {
++            shell.setTouchPrefs(!!leftHanded, Number(sensitivity) || 1.0, Number(hudOpacity) || 0.85, !!haptics);
++        } catch (_) {}
++    }
++}
++export function horizon_cap_surface_size_packed(width, height) {
++    const fs = globalThis.__minefactory && globalThis.__minefactory.fullscreen;
++    let cw = width | 0;
++    let ch = height | 0;
++    if (fs && typeof fs.capSurfaceSize === "function") {
++        try {
++            const pair = fs.capSurfaceSize(width, height);
++            if (pair && pair.length >= 2) {
++                cw = pair[0] | 0;
++                ch = pair[1] | 0;
++            }
++        } catch (_) {}
++    }
++    cw = Math.max(1, Math.min(65535, cw));
++    ch = Math.max(1, Math.min(65535, ch));
++    return ((cw << 16) | ch) >>> 0;
++}
++let lastReportedInGame = null;
++export function horizon_set_gameplay_active(active, inGame, chatOpen) {
++    const shell = globalThis.__minefactory;
++    if (shell) {
++        const nextInGame = !!inGame;
++        shell.gameplayActive = !!active;
++        shell.inGame = nextInGame;
++        shell.chatOpen = !!chatOpen;
++        if (lastReportedInGame !== nextInGame) {
++            lastReportedInGame = nextInGame;
++            if (typeof shell.onInGameChanged === "function") {
++                try {
++                    shell.onInGameChanged(nextInGame);
++                } catch (_) {}
++            }
++        }
++    }
++}
++export function horizon_set_hud_metrics(guiScale, hotbarWFrac, hotbarHFrac) {
++    if (globalThis.__minefactory) {
++        globalThis.__minefactory.hudGuiScale = guiScale;
++        globalThis.__minefactory.hotbarWFrac = hotbarWFrac;
++        globalThis.__minefactory.hotbarHFrac = hotbarHFrac;
++    }
++}
++export function horizon_set_touch_smart_tap_attack(isAttack) {
++    if (globalThis.__minefactory) {
++        globalThis.__minefactory.smartTapIsAttack = !!isAttack;
++    }
++}
++export function horizon_normalize_pointer_x(rawX, surfaceW) {
++    if (typeof document === "undefined" || !(surfaceW > 0)) return rawX;
++    const canvas = document.querySelector("canvas");
++    if (!canvas) return rawX;
++    const rect = canvas.getBoundingClientRect();
++    const dpr = (typeof window !== "undefined" && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
++    const expectedW = rect.width * dpr;
++    if (!(expectedW > 1)) return rawX;
++    const ratio = surfaceW / expectedW;
++    if (Math.abs(ratio - 1) < 0.005) return rawX;
++    return rawX * ratio;
++}
++export function horizon_normalize_pointer_y(rawY, surfaceH) {
++    if (typeof document === "undefined" || !(surfaceH > 0)) return rawY;
++    const canvas = document.querySelector("canvas");
++    if (!canvas) return rawY;
++    const rect = canvas.getBoundingClientRect();
++    const dpr = (typeof window !== "undefined" && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
++    const expectedH = rect.height * dpr;
++    if (!(expectedH > 1)) return rawY;
++    const ratio = surfaceH / expectedH;
++    if (Math.abs(ratio - 1) < 0.005) return rawY;
++    return rawY * ratio;
++}
++export function horizon_rumble_gamepad(strong, weak, durationMs) {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.rumbleGamepad === "function") {
++        try {
++            shell.rumbleGamepad(strong, weak, durationMs);
++        } catch (_) {}
+     }
+ }
++export function horizon_auth_device_start() {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.deviceAuthStart === "function") {
++        try {
++            shell.deviceAuthStart();
++        } catch (_) {}
++    }
++}
++export function horizon_auth_device_cancel() {
++    const shell = globalThis.__minefactory;
++    if (shell && typeof shell.deviceAuthCancel === "function") {
++        try {
++            shell.deviceAuthCancel();
++        } catch (_) {}
++    }
++}
++export function horizon_auth_device_state_json() {
++    const shell = globalThis.__minefactory;
++    return (shell && typeof shell.deviceAuthStateJson === "string") ? shell.deviceAuthStateJson : "";
++}
++export function horizon_install_webgl_lost_hook(cb) {
++    globalThis.__mfOnWebglContextLost = cb;
++}
+ 
+ let picked = null;
+ export function horizon_pick_file(kind, accept) {
+     const input = document.createElement("input");
+     input.type = "file";
+     input.accept = accept;
++    input.style.display = "none";
++    let removed = false;
++    const cleanup = () => {
++        if (removed) return;
++        removed = true;
++        if (input.parentNode) input.parentNode.removeChild(input);
++    };
+     input.onchange = async () => {
+-        const file = input.files && input.files[0];
+-        if (file) picked = [kind, new Uint8Array(await file.arrayBuffer()), file.name];
++        try {
++            const file = input.files && input.files[0];
++            if (file) picked = [kind, new Uint8Array(await file.arrayBuffer()), file.name];
++        } finally {
++            cleanup();
++        }
+     };
++    input.addEventListener("cancel", cleanup);
++    if (document.body) {
++        document.body.appendChild(input);
++    }
+     input.click();
++    setTimeout(cleanup, 600000);
+ }
+ export function horizon_function_key_chords() {
+     let asked = null;
+@@ -207,6 +688,165 @@ export function horizon_take_picked() {
  export function horizon_picked_kind() {
      return picked ? picked[0] : undefined;
  }
-+const reducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
++const reducedMotion = typeof globalThis.matchMedia === "function"
++    ? globalThis.matchMedia("(prefers-reduced-motion: reduce)")
++    : null;
 +export function horizon_reduced_motion() {
-+    return !!reducedMotion?.matches;
++    return !!(reducedMotion && reducedMotion.matches);
 +}
 +export function horizon_auth_signed_in() {
 +    return !!(globalThis.__minefactory && globalThis.__minefactory.signedIn);
@@ -738,11 +3137,6 @@ index 799e6e4..e948983 100644
 +export function horizon_auth_submit_invite(code) {
 +    if (globalThis.__minefactory && typeof globalThis.__minefactory.submitInvite === "function") {
 +        globalThis.__minefactory.submitInvite(code);
-+    }
-+}
-+export function horizon_auth_resolve_merge(mergeToken, strategy) {
-+    if (globalThis.__minefactory && typeof globalThis.__minefactory.resolveMerge === "function") {
-+        globalThis.__minefactory.resolveMerge(mergeToken, strategy);
 +    }
 +}
 +export function horizon_auth_clear_feedback() {
@@ -853,7 +3247,7 @@ index 799e6e4..e948983 100644
  "#)]
  extern "C" {
      fn horizon_download(name: &str, bytes: &[u8]);
-@@ -230,7 +448,43 @@ extern "C" {
+@@ -230,10 +870,72 @@ extern "C" {
      fn horizon_function_key_chords() -> bool;
      fn horizon_take_picked() -> JsValue;
      fn horizon_picked_kind() -> Option<String>;
@@ -868,7 +3262,6 @@ index 799e6e4..e948983 100644
 +    fn horizon_auth_refresh_passkeys();
 +    fn horizon_auth_oauth_start(provider: &str);
 +    fn horizon_auth_submit_invite(code: &str);
-+    fn horizon_auth_resolve_merge(merge_token: &str, strategy: &str);
 +    fn horizon_auth_clear_feedback();
 +    fn horizon_auth_rename_username(username: &str);
 +    fn horizon_sign_out();
@@ -890,14 +3283,69 @@ index 799e6e4..e948983 100644
 +    fn horizon_reload_page();
      fn horizon_console(level: u32, message: &str);
 +    fn horizon_page_hidden() -> bool;
-+    fn horizon_frame_done();
++    fn horizon_frame_done(mem_mb: u32);
 +    fn horizon_frame_presented();
 +    fn horizon_frame_overdue() -> bool;
 +    fn horizon_fatal(message: &str);
++    fn horizon_report_incident(kind: &str, stage: &str, detail: &str);
++    fn horizon_record_stage(stage: &str, detail: &str);
++    fn horizon_submit_issue_report(kind: &str, category: &str, note: &str, context: &str);
++    fn horizon_reset_issue_report();
++    fn horizon_issue_report_state_json() -> String;
      fn horizon_pointer_lock(want: bool);
      fn horizon_pointer_lock_lost() -> bool;
      fn horizon_pointer_locked() -> bool;
-@@ -266,6 +520,32 @@ pub fn horizon_install_saved_file(path: &str, data: Vec<u8>, modified: f64) {
++    fn horizon_set_fullscreen(want: bool, from_gamepad: bool);
++    fn horizon_is_fullscreen() -> bool;
++    fn horizon_is_fullscreen_transitioning() -> bool;
++    fn horizon_fullscreen_supported() -> bool;
++    fn horizon_keyboard_lock_supported() -> bool;
++    fn horizon_ios_phone_safari() -> bool;
++    fn horizon_open_ios_pwa_tip(force: bool);
++    fn horizon_maybe_enter_mobile_fullscreen();
++    fn horizon_set_keep_fullscreen_on_esc(enabled: bool);
++    fn horizon_set_mute_in_background(enabled: bool);
++    fn horizon_set_touch_prefs(left_handed: bool, sensitivity: f32, hud_opacity: f32, haptics: bool);
++    fn horizon_cap_surface_size_packed(width: u32, height: u32) -> u32;
++    fn horizon_set_gameplay_active(active: bool, in_game: bool, chat_open: bool);
++    fn horizon_set_hud_metrics(gui_scale: f32, hotbar_w_frac: f32, hotbar_h_frac: f32);
++    fn horizon_set_touch_smart_tap_attack(is_attack: bool);
++    fn horizon_normalize_pointer_x(raw_x: f64, surface_w: u32) -> f64;
++    fn horizon_normalize_pointer_y(raw_y: f64, surface_h: u32) -> f64;
++    fn horizon_rumble_gamepad(strong: f32, weak: f32, duration_ms: u32);
++    fn horizon_auth_device_start();
++    fn horizon_auth_device_cancel();
++    fn horizon_auth_device_state_json() -> String;
++    fn horizon_install_webgl_lost_hook(cb: &JsValue);
+ }
+ 
+ static START: Mutex<Option<fn()>> = Mutex::new(None);
+@@ -243,7 +945,7 @@ static ARGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+ /// the game itself starts once the page has installed its files and calls
+ /// `horizon_start`.
+ pub fn on_start(start: fn()) {
+-    *START.lock().unwrap_or_else(|e| e.into_inner()) = Some(start);
++    *crate::sync::lock(&START).unwrap_or_else(|e| e.into_inner()) = Some(start);
+ }
+ 
+ /// Adds the files of a tar archive under `root` in the virtual filesystem.
+@@ -252,6 +954,15 @@ pub fn horizon_install_tar(root: &str, tar: &[u8]) -> Result<usize, JsValue> {
+     crate::fs::install_tar(root, tar).map_err(|e| JsValue::from_str(&e.to_string()))
+ }
+ 
++/// Streams a `.tar.gz` archive directly into the virtual filesystem under `root`
++/// without allocating a full uncompressed tar buffer in JS or WASM memory.
++#[wasm_bindgen]
++pub fn horizon_install_tar_gz(root: &str, gz: Vec<u8>) -> Result<usize, JsValue> {
++    let res = crate::fs::install_tar_gz(root, &gz).map_err(|e| JsValue::from_str(&e.to_string()));
++    drop(gz);
++    res
++}
++
+ /// Lists files under `root` to fetch from `base` when first read (one
+ /// `path<TAB>length` per line).
+ #[wasm_bindgen]
+@@ -266,6 +977,32 @@ pub fn horizon_install_saved_file(path: &str, data: Vec<u8>, modified: f64) {
      crate::fs::install_saved_file(path, data, modified);
  }
  
@@ -930,31 +3378,142 @@ index 799e6e4..e948983 100644
  /// A folder the page kept in the browser's storage.
  #[wasm_bindgen]
  pub fn horizon_install_saved_dir(path: &str) {
-@@ -304,7 +584,9 @@ pub fn horizon_take_changes() -> js_sys::Array {
+@@ -302,12 +1039,19 @@ pub fn horizon_take_changes() -> js_sys::Array {
+ /// native takes on its command line).
+ #[wasm_bindgen]
  pub fn horizon_start(args: Vec<String>) {
-     *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
+-    *ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
++    *crate::sync::lock(&ARGS).unwrap_or_else(|e| e.into_inner()) = args;
      std::panic::set_hook(Box::new(|info| {
 -        horizon_console(1, &format!("Horizon panicked: {info}"));
 +        let message = format!("Horizon panicked: {info}");
 +        horizon_console(1, &message);
 +        horizon_fatal(&message);
      }));
++    let lost_cb = Closure::<dyn FnMut()>::new(|| {
++        crate::mark_webgl_context_lost();
++    });
++    horizon_install_webgl_lost_hook(lost_cb.as_ref());
++    lost_cb.forget();
      crate::net::install();
-     let start = START.lock().unwrap_or_else(|e| e.into_inner()).take();
-@@ -409,6 +691,35 @@ pub fn pointer_lock_lost() -> bool {
+-    let start = START.lock().unwrap_or_else(|e| e.into_inner()).take();
++    let start = crate::sync::lock(&START).unwrap_or_else(|e| e.into_inner()).take();
+     match start {
+         Some(start) => start(),
+         None => horizon_console(1, "Horizon: no game registered to start"),
+@@ -316,7 +1060,7 @@ pub fn horizon_start(args: Vec<String>) {
+ 
+ /// The arguments the page passed to [`horizon_start`].
+ pub(crate) fn args() -> Vec<String> {
+-    ARGS.lock().unwrap_or_else(|e| e.into_inner()).clone()
++    crate::sync::lock(&ARGS).unwrap_or_else(|e| e.into_inner()).clone()
+ }
+ 
+ /// Whether F then a digit should type a function key: on ChromeOS, whose keyboards have no
+@@ -409,6 +1153,152 @@ pub fn pointer_lock_lost() -> bool {
      horizon_pointer_lock_lost()
  }
  
++/// Requests or exits fullscreen on `document.documentElement` (never `<canvas>` alone)
++/// via the SSOT `fullscreenController.ts` shell bridge.
++pub fn set_fullscreen(want: bool, from_gamepad: bool) {
++    horizon_set_fullscreen(want, from_gamepad);
++}
++
++/// Whether the document is currently in fullscreen (DOM Fullscreen, WebKit Fullscreen,
++/// installed PWA, or browser/OS `display-mode: fullscreen`).
++pub fn is_fullscreen() -> bool {
++    horizon_is_fullscreen()
++}
++
++/// True while an async browser fullscreen request/exit or WebKit release-retry is in flight.
++pub fn is_fullscreen_transitioning() -> bool {
++    horizon_is_fullscreen_transitioning()
++}
++
++/// Whether the current device/browser exposes a useful fullscreen toggle (false on iPhone Safari,
++/// installed PWA, and Smart TV / Console where viewport is already native fullscreen).
++pub fn fullscreen_supported() -> bool {
++    horizon_fullscreen_supported()
++}
++
++/// Whether Desktop `navigator.keyboard.lock(["Escape"])` is available on this browser.
++pub fn keyboard_lock_supported() -> bool {
++    horizon_keyboard_lock_supported()
++}
++
++/// True on iPhone/iPod iOS Safari outside installed PWA (where Apple exposes no DOM Fullscreen).
++pub fn is_ios_phone_safari() -> bool {
++    horizon_ios_phone_safari()
++}
++
++/// Shows the calm iPhone Safari PWA fullscreen tip banner (`force = true` overrides dismissal).
++pub fn open_ios_pwa_tip(force: bool) {
++    horizon_open_ios_pwa_tip(force);
++}
++
++/// On Android/iPadOS touch devices, enters fullscreen cleanly on the user's "Play" tap;
++/// on iPhone Safari (non-PWA), triggers the 1-time dismissible PWA fullscreen tip.
++pub fn maybe_enter_mobile_fullscreen() {
++    horizon_maybe_enter_mobile_fullscreen();
++}
++
++/// Updates the `keepFullscreenOnEsc` Keyboard Lock policy on the shell controller.
++pub fn set_keep_fullscreen_on_esc(enabled: bool) {
++    horizon_set_keep_fullscreen_on_esc(enabled);
++}
++
++/// Updates the `muteInBackground` multitasking audio policy on the shell controller.
++pub fn set_mute_in_background(enabled: bool) {
++    horizon_set_mute_in_background(enabled);
++}
++
++/// Pushes native Horizon `Options -> Controls` touch preferences live to `TouchController`.
++pub fn set_touch_prefs(left_handed: bool, sensitivity: f32, hud_opacity: f32, haptics: bool) {
++    horizon_set_touch_prefs(left_handed, sensitivity, hud_opacity, haptics);
++}
++
++/// Clamps backing swapchain pixel dimensions to the active ADR-0019 tier pixel ceiling
++/// (`900p` t2_lite / `1440p` t2 / `4K` t1) preserving aspect ratio.
++pub fn cap_surface_size(width: u32, height: u32) -> (u32, u32) {
++    let packed = horizon_cap_surface_size_packed(width, height);
++    let cw = (packed >> 16).max(1);
++    let ch = (packed & 0xFFFF).max(1);
++    (cw, ch)
++}
++
++pub fn set_gameplay_active(active: bool, in_game: bool, chat_open: bool) {
++    horizon_set_gameplay_active(active, in_game, chat_open);
++}
++
++pub fn set_hud_metrics(gui_scale: f32, hotbar_w_frac: f32, hotbar_h_frac: f32) {
++    horizon_set_hud_metrics(gui_scale, hotbar_w_frac, hotbar_h_frac);
++}
++
++pub fn set_touch_smart_tap_attack(is_attack: bool) {
++    horizon_set_touch_smart_tap_attack(is_attack);
++}
++
++/// Maps `winit`'s web pointer coordinates (`offset * window.devicePixelRatio`) into the
++/// renderer's actual backing surface pixel space whenever canvas DPR/CSS sizing diverges.
++pub fn normalize_pointer(x: f64, y: f64, surface: [u32; 2]) -> (f64, f64) {
++    (
++        horizon_normalize_pointer_x(x, surface[0]),
++        horizon_normalize_pointer_y(y, surface[1]),
++    )
++}
++
 +/// Whether the tab is hidden (another tab in front, a minimised or covered
 +/// window): the browser then sends it no animation frame at all.
 +pub fn page_hidden() -> bool {
 +    horizon_page_hidden()
 +}
 +
-+/// A frame of the game ended: the page's shell watches the count to tell a
-+/// game that stopped without an error from one that is running.
++/// A frame of the game ended: the page's shell watches the count and exact
++/// WASM linear memory footprint (`memory.size(0)`) to diagnose stalls and OOMs.
 +pub fn frame_done() {
-+    horizon_frame_done();
++    let mem_mb = (core::arch::wasm32::memory_size(0) / 16) as u32;
++    horizon_frame_done(mem_mb);
 +}
 +
 +/// Signals the page shell that a real non-black GPU frame has been presented.
@@ -974,10 +3533,37 @@ index 799e6e4..e948983 100644
 +    horizon_fatal(message);
 +}
 +
++/// Reports a non-fatal native engine, GPU, worker, or network protocol incident
++/// anonymously to the centralized crash diagnostics bridge.
++pub fn report_incident(kind: &str, stage: &str, detail: &str) {
++    horizon_report_incident(kind, stage, detail);
++}
++
++/// Updates the active native loading stage checkpoint so silent OS/Jetsam kills
++/// pinpoint the exact Rust startup phase (`mod_content`, `load_core`, `renderer`).
++pub fn record_stage(stage: &str, detail: &str) {
++    horizon_record_stage(stage, detail);
++}
++
++/// Submits an anonymous in-game issue report from Horizon's native `IssueReportScreen`.
++pub fn submit_issue_report(kind: &str, category: &str, note: &str, context: &str) {
++    horizon_submit_issue_report(kind, category, note, context);
++}
++
++/// Resets the headless issue reporter state back to idle.
++pub fn reset_issue_report() {
++    horizon_reset_issue_report();
++}
++
++/// Returns the JSON status snapshot of the headless issue reporter.
++pub fn issue_report_state_json() -> String {
++    horizon_issue_report_state_json()
++}
++
  /// Asks the player for a file (`accept`: the file chooser's types). Browsers
  /// open the chooser only during a click or a key press; the file comes later
  /// from [`take_picked_file`], with `kind` to tell requests apart.
-@@ -455,3 +766,258 @@ pub fn set_status(status: String) {
+@@ -455,3 +1345,390 @@ pub fn set_status(status: String) {
  pub fn horizon_status() -> String {
      STATUS.with(|s| s.borrow().clone())
  }
@@ -1076,24 +3662,27 @@ index 799e6e4..e948983 100644
 +            .take()
 +            .ok_or_else(|| "world pack submission missing".to_owned())??
 +    };
-+    if !submission.gz.is_empty() {
-+        WORLD_PACK_PCT.store(88, Ordering::Relaxed);
-+        let mut tar = Vec::new();
-+        flate2::read::GzDecoder::new(&submission.gz[..])
-+            .read_to_end(&mut tar)
-+            .map_err(|e| format!("failed to decompress world-boot.tar.gz: {e}"))?;
-+        WORLD_PACK_PCT.store(94, Ordering::Relaxed);
-+        crate::fs::install_tar(&submission.root, &tar)
-+            .map_err(|e| format!("failed to install world-boot tar: {e}"))?;
++    let WorldPackSubmission {
++        root,
++        gz,
++        base,
++        manifest,
++        hmod,
++    } = submission;
++    if !gz.is_empty() {
++        WORLD_PACK_PCT.store(90, Ordering::Relaxed);
++        crate::fs::install_tar_gz(&root, &gz)
++            .map_err(|e| format!("failed to install world-boot.tar.gz: {e}"))?;
++        drop(gz);
 +        WORLD_PACK_PCT.store(98, Ordering::Relaxed);
 +    }
-+    if !submission.manifest.is_empty() {
-+        crate::fs::install_manifest(&submission.root, &submission.base, &submission.manifest);
++    if !manifest.is_empty() {
++        crate::fs::install_manifest(&root, &base, &manifest);
 +    }
-+    if !submission.hmod.is_empty() {
++    if !hmod.is_empty() {
 +        let now = js_sys::Date::now();
 +        crate::fs::install_saved_dir("horizon-mods");
-+        crate::fs::install_saved_file("horizon-mods/baf2.hmod", submission.hmod, now);
++        crate::fs::install_saved_file("horizon-mods/baf2.hmod", hmod, now);
 +        crate::fs::install_saved_file(
 +            "horizon-mods.txt",
 +            b"mod.baf2:true\nmod.baf2_ui:true\n".to_vec(),
@@ -1160,10 +3749,6 @@ index 799e6e4..e948983 100644
 +
 +pub fn auth_submit_invite(code: &str) {
 +    horizon_auth_submit_invite(code);
-+}
-+
-+pub fn auth_resolve_merge(merge_token: &str, strategy: &str) {
-+    horizon_auth_resolve_merge(merge_token, strategy);
 +}
 +
 +pub fn auth_clear_feedback() {
@@ -1236,11 +3821,153 @@ index 799e6e4..e948983 100644
 +pub fn reload_page() {
 +    horizon_reload_page();
 +}
++
++pub fn rumble_gamepad(strong: f32, weak: f32, duration_ms: u32) {
++    horizon_rumble_gamepad(strong, weak, duration_ms);
++}
++
++pub fn auth_device_start() {
++    horizon_auth_device_start();
++}
++
++pub fn auth_device_cancel() {
++    horizon_auth_device_cancel();
++}
++
++pub fn auth_device_state_json() -> String {
++    horizon_auth_device_state_json()
++}
++
++// --- ADR-0019 Universal Web Overlay -> WASM Bindgen Exports ---
++
++#[wasm_bindgen]
++pub fn horizon_set_input_mode(mode: u8) {
++    crate::set_active_input_mode(mode);
++}
++
++#[wasm_bindgen]
++pub fn horizon_set_gamepad_brand(brand: u8) {
++    crate::set_gamepad_brand(brand);
++}
++
++#[wasm_bindgen]
++pub fn horizon_set_tv_mode(enabled: bool, overscan_pct: u8) {
++    crate::set_tv_mode(enabled, overscan_pct);
++}
++
++#[wasm_bindgen]
++pub fn horizon_push_touch_state(
++    move_x: f32,
++    move_y: f32,
++    look_dx: f32,
++    look_dy: f32,
++    buttons_mask: u32,
++    hotbar_select: i8,
++) {
++    crate::push_touch_state(move_x, move_y, look_dx, look_dy, buttons_mask, hotbar_select);
++}
++
++#[wasm_bindgen]
++pub fn horizon_clear_touch_state() {
++    crate::clear_touch_state();
++}
++
++#[wasm_bindgen]
++pub fn horizon_push_gamepad_override(
++    active: bool,
++    lx: f32,
++    ly: f32,
++    rx: f32,
++    ry: f32,
++    lt: f32,
++    rt: f32,
++    buttons_mask: u16,
++) {
++    crate::push_gamepad_override(active, lx, ly, rx, ry, lt, rt, buttons_mask);
++}
++
++#[wasm_bindgen]
++pub fn horizon_text_input_active() -> bool {
++    crate::ime_text_focused()
++}
++
++#[wasm_bindgen]
++pub fn horizon_push_ime_text(text: &str) {
++    crate::push_ime_text(text.to_owned());
++}
++
++#[wasm_bindgen]
++pub fn horizon_push_ime_key(key: &str) {
++    crate::push_ime_key(key.to_owned());
++}
++
++#[wasm_bindgen]
++pub fn horizon_set_ime_inset_frac(frac: f32) {
++    crate::set_ime_bottom_inset_frac(frac);
++}
++
++#[wasm_bindgen]
++pub fn horizon_set_touch_top_inset_frac(frac: f32) {
++    crate::set_touch_top_inset_frac(frac);
++}
++
++#[wasm_bindgen]
++pub fn horizon_open_chat_prefill(text: &str) {
++    crate::request_open_chat_prefill(text.to_owned());
++}
++
++#[wasm_bindgen]
++pub fn horizon_hud_chat_has_clickable_at(norm_x: f32, norm_y: f32) -> bool {
++    crate::hud_chat_has_clickable_at(norm_x, norm_y)
++}
++
++#[wasm_bindgen]
++pub fn horizon_try_hud_chat_tap(norm_x: f32, norm_y: f32) -> bool {
++    crate::try_hud_chat_tap(norm_x, norm_y)
++}
++
++#[wasm_bindgen]
++pub fn horizon_push_tv_action(action: &str) {
++    let code = match action {
++        "ArrowUp" | "up" => crate::TV_ACTION_UP,
++        "ArrowDown" | "down" => crate::TV_ACTION_DOWN,
++        "ArrowLeft" | "left" => crate::TV_ACTION_LEFT,
++        "ArrowRight" | "right" => crate::TV_ACTION_RIGHT,
++        "Enter" | "confirm" => crate::TV_ACTION_CONFIRM,
++        "Escape" | "back" => crate::TV_ACTION_BACK,
++        "Tab" | "menu" => crate::TV_ACTION_MENU,
++        "PageUp" | "page_prev" => crate::TV_ACTION_PAGE_PREV,
++        "PageDown" | "page_next" => crate::TV_ACTION_PAGE_NEXT,
++        "Island" | "island" => crate::TV_ACTION_ISLAND,
++        "Quests" | "quests" => crate::TV_ACTION_QUESTS,
++        "Craft" | "craft" => crate::TV_ACTION_CRAFT,
++        "Inventory" | "inventory" => crate::TV_ACTION_INVENTORY,
++        _ => 0,
++    };
++    crate::push_tv_action(code);
++}
++
++#[wasm_bindgen]
++pub fn horizon_evict_uploaded_assets() -> usize {
++    if !crate::fs::is_startup_resources_loaded() {
++        return 0;
++    }
++    crate::fs::evict_uploaded_assets()
++}
 diff --git a/crates/horizon-os/src/workers.rs b/crates/horizon-os/src/workers.rs
-index 8d88067..29a44a9 100644
+index 8d88067..63dc05b 100644
 --- a/crates/horizon-os/src/workers.rs
 +++ b/crates/horizon-os/src/workers.rs
-@@ -22,15 +22,42 @@ pub use std::thread::Result;
+@@ -7,6 +7,8 @@
+ //! `memory.atomic.wait32` there): `sleep` returns at once, and `join` on the
+ //! page spins instead of parking.
+ 
++#[cfg(horizon_browser_threads)]
++mod threaded {
+ use std::{
+     cell::Cell,
+     io,
+@@ -22,15 +24,71 @@ pub use std::thread::Result;
  
  #[wasm_bindgen(inline_js = r#"
  let pageModule, pageMemory;
@@ -1267,12 +3994,41 @@ index 8d88067..29a44a9 100644
 +    // it is started again until it loads.
 +    const again = (why) => {
 +        worker.terminate();
++        const online = typeof navigator === "undefined" || navigator.onLine !== false;
++        if (tries >= 6 && online) {
++            const msg = `Horizon: thread ${name} failed to load after ${tries + 1} attempts (${why})`;
++            console.error(msg);
++            const shell = globalThis.__minefactory;
++            if (shell && typeof shell.reportIncident === "function") {
++                try { shell.reportIncident("worker_load_failed", "wasm_init", msg); } catch (_) {}
++            }
++            fatal(msg);
++            return;
++        }
 +        const after = Math.min(250 * 2 ** tries, 4000);
 +        console.warn(`Horizon: thread ${name} did not load (${why}), again in ${after} ms`);
 +        setTimeout(start, after, ptr, name, stack, tries + 1);
 +    };
 +    worker.onmessage = ({ data }) => {
 +        if (data.fatal) fatal(data.fatal);
++        else if (data.incident) {
++            const shell = globalThis.__minefactory;
++            if (shell && typeof shell.reportIncident === "function") {
++                try { shell.reportIncident(data.incident.kind, data.incident.stage, data.incident.detail); } catch (_) {}
++            }
++        }
++        else if (data.stage) {
++            const shell = globalThis.__minefactory;
++            if (shell && typeof shell.recordStage === "function") {
++                try { shell.recordStage(data.stage.stage, data.stage.detail); } catch (_) {}
++            }
++        }
++        else if (data.breadcrumb) {
++            const shell = globalThis.__minefactory;
++            if (shell && typeof shell.pushBreadcrumb === "function") {
++                try { shell.pushBreadcrumb(data.breadcrumb); } catch (_) {}
++            }
++        }
 +        else if (data.unloaded) again(data.unloaded);
 +        else if (data.socket) globalThis.horizonSocket(data);
 +        else start(data.ptr, data.name, data.stack);
@@ -1287,3 +4043,140 @@ index 8d88067..29a44a9 100644
      worker.postMessage({ module: pageModule, memory: pageMemory, ptr, name, stack });
  }
  export function horizon_spawn_worker(module, memory, ptr, name, stack) {
+@@ -43,7 +101,13 @@ export function horizon_spawn_worker(module, memory, ptr, name, stack) {
+     }
+ }
+ export function horizon_hardware_concurrency() {
+-    return navigator.hardwareConcurrency || 1;
++    var raw = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 1;
++    var ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
++    var isMobile = /iPhone|iPad|iPod|Android.*Mobile|Mobile Safari/i.test(ua);
++    if (!isMobile && typeof navigator !== "undefined" && navigator.maxTouchPoints > 1 && /Macintosh/i.test(ua)) {
++        isMobile = true;
++    }
++    return isMobile ? 1 : raw;
+ }
+ "#)]
+ extern "C" {
+@@ -256,3 +320,121 @@ pub fn sleep(dur: std::time::Duration) {
+ pub fn available_parallelism() -> io::Result<NonZeroUsize> {
+     Ok(NonZeroUsize::new(horizon_hardware_concurrency() as usize).unwrap_or(NonZeroUsize::MIN))
+ }
++} // mod threaded
++
++#[cfg(horizon_browser_threads)]
++pub use threaded::*;
++
++/// Cooperative single-thread browser runtime for Tier 2 (`WebGL2 + WASM MVP`, without `+atomics`
++/// / `SharedArrayBuffer`, ADR-0019). `Builder::spawn` returns `Unsupported` so `horizon-threads`
++/// automatically schedules jobs via `Pool::pump` on animation frames and networking runs via
++/// non-blocking polling on the main thread.
++#[cfg(all(horizon_browser, not(horizon_browser_threads)))]
++mod single_thread {
++    use std::{io, marker::PhantomData, num::NonZeroUsize};
++
++    pub use std::thread::Result;
++
++    pub fn in_worker() -> bool {
++        false
++    }
++
++    #[derive(Clone, Debug, Default)]
++    pub struct Thread;
++
++    impl Thread {
++        pub fn unpark(&self) {}
++        pub fn name(&self) -> Option<&str> {
++            Some("main")
++        }
++        pub fn id(&self) -> Option<std::thread::ThreadId> {
++            None
++        }
++    }
++
++    pub struct JoinHandle<T> {
++        result: Option<T>,
++        thread: Thread,
++        _marker: PhantomData<T>,
++    }
++
++    impl<T> JoinHandle<T> {
++        pub fn completed(value: T) -> Self {
++            Self {
++                result: Some(value),
++                thread: Thread,
++                _marker: PhantomData,
++            }
++        }
++        pub fn join(mut self) -> Result<T> {
++            match self.result.take() {
++                Some(v) => Ok(v),
++                None => Err(Box::new("single-thread worker had no result")),
++            }
++        }
++        pub fn is_finished(&self) -> bool {
++            self.result.is_some()
++        }
++        pub fn thread(&self) -> &Thread {
++            &self.thread
++        }
++    }
++
++    #[derive(Debug, Default)]
++    pub struct Builder {
++        _name: Option<String>,
++        _stack_size: Option<usize>,
++    }
++
++    impl Builder {
++        pub fn new() -> Self {
++            Self::default()
++        }
++        pub fn name(mut self, name: String) -> Self {
++            self._name = Some(name);
++            self
++        }
++        pub fn stack_size(mut self, size: usize) -> Self {
++            self._stack_size = Some(size);
++            self
++        }
++        pub fn spawn_scoped<'scope, 'env, F, T>(
++            self,
++            scope: &'scope crate::thread::Scope<'scope, 'env>,
++            f: F,
++        ) -> io::Result<crate::thread::ScopedJoinHandle<'scope, T>>
++        where
++            F: FnOnce() -> T + Send + 'scope,
++            T: Send + 'scope,
++        {
++            Ok(scope.spawn(f))
++        }
++        pub fn spawn<F, T>(self, _f: F) -> io::Result<JoinHandle<T>>
++        where
++            F: FnOnce() -> T + Send + 'static,
++            T: Send + 'static,
++        {
++            Err(io::Error::new(
++                io::ErrorKind::Unsupported,
++                "single-thread web tier runs tasks cooperatively on main thread",
++            ))
++        }
++    }
++
++    pub fn spawn<F, T>(f: F) -> JoinHandle<T>
++    where
++        F: FnOnce() -> T + Send + 'static,
++        T: Send + 'static,
++    {
++        JoinHandle::completed(f())
++    }
++
++    pub fn sleep(_dur: std::time::Duration) {}
++
++    pub fn available_parallelism() -> io::Result<NonZeroUsize> {
++        Ok(NonZeroUsize::MIN)
++    }
++}
++
++#[cfg(all(horizon_browser, not(horizon_browser_threads)))]
++pub use single_thread::*;

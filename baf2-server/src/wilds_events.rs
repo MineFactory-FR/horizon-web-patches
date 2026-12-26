@@ -1,24 +1,21 @@
-//! What happens in the Wild by itself (`docs/WORLDS.md`, D-28): storms, falling stars and supply
-//! drops. Nothing here is stored: an event that was running when the server stopped is gone,
+//! What happens in the Wild by itself (`docs/WORLDS.md`, D-28): falling stars and supply
+//! drops (rain and thunderstorms are permanently disabled across all Minefactory worlds).
+//! Nothing here is stored: an event that was running when the server stopped is gone,
 //! and the blocks a star or a drop left stay until the cycle ends, like the rest of the map.
 //!
-//! A storm darkens the sky, strikes lightning around the players (and the Struck Tree, every
-//! time) and makes the roaming creatures restless. A falling star lands near one player and
-//! leaves ore to harvest. A supply drop lands on open ground, is told to everyone in the Wild
-//! and is kept by an ambush; its chest holds a share for each player, like every chest.
+//! A falling star lands near one player and leaves ore to harvest. A supply drop lands on open
+//! ground, is told to everyone in the Wild and is kept by an ambush; its chest holds a share
+//! for each player, like every chest.
 
+use horizon_baf2_proto::WildsWaypointKind;
 use mod_api::{BlockUpdateFlags, PlayerRef, ServerHost, SoundSource};
 
-use crate::wilds_plan::{Plan, SiteKind, biome_tier};
+use crate::wilds_plan::{Plan, biome_tier};
 use crate::wilds_places::wind;
 
 const SECOND: u64 = 20;
 const MINUTE: u64 = 60 * SECOND;
-/// A storm lasts this long.
-const STORM_TICKS: u64 = 4 * MINUTE;
-/// Between two storms, between two falling stars and between two supply drops: at least and
-/// at most this long.
-const STORM_GAP: [u64; 2] = [14 * MINUTE, 26 * MINUTE];
+/// Between two falling stars and between two supply drops: at least and at most this long.
 const STAR_GAP: [u64; 2] = [5 * MINUTE, 11 * MINUTE];
 const DROP_GAP: [u64; 2] = [12 * MINUTE, 20 * MINUTE];
 /// A star is seen falling for this long before it lands.
@@ -35,14 +32,18 @@ const DROP_CHEST: &str = "baf2:wilds_chest_2";
 /// Supply drops that wait for their players at once.
 const DROP_MAX: usize = 3;
 
-struct Storm {
-    until: u64,
-}
+/// How long a landed shooting star stays highlighted on the Wilds minimap & `/wp star` (5 min).
+const STAR_RECENT_TICKS: u64 = 5 * MINUTE;
 
 struct Star {
     at: [i32; 3],
     lands: u64,
     biome: u8,
+}
+
+struct LandedStar {
+    at: [i32; 3],
+    landed_tick: u64,
 }
 
 struct Drop {
@@ -52,15 +53,24 @@ struct Drop {
     kept: bool,
 }
 
+/// Interactive Wilds event alert sent in chat with a 1-click `[📍 Suivre]` waypoint button.
+#[derive(Clone, Debug)]
+pub struct WildsEventAlert {
+    pub recipient: u128,
+    pub message: String,
+    pub kind: WildsWaypointKind,
+    pub pos: [i32; 3],
+    pub label: String,
+}
+
 #[derive(Default)]
 pub struct WildsEvents {
     seed: i64,
     rng: u64,
-    storm: Option<Storm>,
-    next_storm: u64,
     next_star: u64,
     next_drop: u64,
     stars: Vec<Star>,
+    landed_stars: Vec<LandedStar>,
     drops: Vec<Drop>,
     ambushes: Vec<(u8, [i32; 3])>,
 }
@@ -78,14 +88,44 @@ pub fn star_ore(tier: u8) -> [&'static str; 3] {
 }
 
 impl WildsEvents {
-    /// Whether a storm is over the Wild: the roaming creatures are twice as many.
+    /// Rain and storms are disabled across all Minefactory worlds.
     pub fn storming(&self) -> bool {
-        self.storm.is_some()
+        false
     }
 
     /// The ambushes the events woke since the last call: the biome and where.
     pub fn take_ambushes(&mut self) -> Vec<(u8, [i32; 3])> {
         std::mem::take(&mut self.ambushes)
+    }
+
+    /// Falling and recently landed shooting stars (`(pos, still_falling)`) for the Wilds minimap.
+    pub fn active_stars(&self) -> Vec<([i32; 3], bool)> {
+        let mut out = Vec::with_capacity(self.stars.len() + self.landed_stars.len());
+        for s in &self.stars {
+            out.push((s.at, true));
+        }
+        for s in &self.landed_stars {
+            out.push((s.at, false));
+        }
+        out
+    }
+
+    /// Active supply drops (`(pos, chest_placed)`) for the Wilds minimap.
+    pub fn active_drops(&self) -> Vec<([i32; 3], bool)> {
+        self.drops.iter().map(|d| (d.pos, d.placed)).collect()
+    }
+
+    /// Most recent active supply drop position for `/wp drop`.
+    pub fn latest_drop(&self) -> Option<[i32; 3]> {
+        self.drops.last().map(|d| d.pos)
+    }
+
+    /// Most recent falling or recently landed shooting star position for `/wp star`.
+    pub fn latest_star(&self) -> Option<[i32; 3]> {
+        self.stars
+            .last()
+            .map(|s| s.at)
+            .or_else(|| self.landed_stars.last().map(|s| s.at))
     }
 
     fn roll(&mut self) -> u64 {
@@ -101,7 +141,7 @@ impl WildsEvents {
     }
 
     /// One pass, once a second. `players` are the players in the Wild's active dimension `dim`
-    /// with where they stand and whether they have landed. Returns what to tell whom.
+    /// with where they stand and whether they have landed. Returns clickable event alerts.
     pub fn tick(
         &mut self,
         host: &mut dyn ServerHost,
@@ -109,67 +149,27 @@ impl WildsEvents {
         seed: i64,
         tick: u64,
         players: &[(PlayerRef, [f64; 3], bool)],
-    ) -> Vec<(u128, String)> {
+    ) -> Vec<WildsEventAlert> {
         let mut notes = Vec::new();
-        if self.seed != seed || self.next_storm == 0 {
-            // A new cycle: a new sky, and nothing left of the events of the old map.
+        if self.seed != seed || self.next_star == 0 {
+            // A new cycle: a clear sky, and nothing left of the events of the old map.
             *self = Self { seed, rng: (seed as u64) ^ tick.rotate_left(17), ..Self::default() };
-            self.next_storm = self.after(tick, [6 * MINUTE, 14 * MINUTE]);
             self.next_star = self.after(tick, [2 * MINUTE, 5 * MINUTE]);
             self.next_drop = self.after(tick, [6 * MINUTE, 12 * MINUTE]);
         }
+        self.landed_stars
+            .retain(|s| tick.saturating_sub(s.landed_tick) <= STAR_RECENT_TICKS);
         let Some(level) = host.level(dim) else {
             return notes;
         };
         let settled: Vec<(PlayerRef, [f64; 3])> = players.iter().filter(|(_, _, s)| *s).map(|(p, at, _)| (*p, *at)).collect();
         if settled.is_empty() {
             // Nobody to see anything: the next events wait for the players.
-            self.next_storm = self.next_storm.max(tick + MINUTE);
             self.next_star = self.next_star.max(tick + MINUTE);
             self.next_drop = self.next_drop.max(tick + 2 * MINUTE);
-            if self.storm.take().is_some() {
-                level.set_weather(host, 12_000, 0, false, false);
-            }
             return notes;
         }
         let plan = Plan::get(seed);
-
-        // ------------------------------------------------------------------------- storm
-        if self.storm.as_ref().is_some_and(|storm| tick >= storm.until) {
-            self.storm = None;
-            level.set_weather(host, 12_000, 0, false, false);
-            self.next_storm = self.after(tick, STORM_GAP);
-            for (player, _) in &settled {
-                notes.push((player.uuid(), "L'orage s'éloigne du Wild.".to_owned()));
-            }
-        } else if self.storm.is_none() && tick >= self.next_storm {
-            self.storm = Some(Storm { until: tick + STORM_TICKS });
-            level.set_weather(host, 0, STORM_TICKS as i32, true, true);
-            for (player, _) in &settled {
-                notes.push((player.uuid(), "Un orage éclate sur le Wild : la foudre tombe et les créatures s'agitent.".to_owned()));
-            }
-        }
-        if self.storm.is_some() {
-            // A bolt near one player in three each second, never on anyone: it is only seen.
-            for (_, at) in &settled {
-                let roll = self.roll();
-                if !roll.is_multiple_of(3) {
-                    continue;
-                }
-                let angle = ((roll >> 8) % 360) as f64;
-                let far = 14.0 + ((roll >> 20) % 30) as f64;
-                let (x, z) = ((at[0] + angle.to_radians().cos() * far).floor() as i32, (at[2] + angle.to_radians().sin() * far).floor() as i32);
-                let y = plan.height(x, z) + 1;
-                level.strike_lightning(host, [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5], true);
-            }
-            // The Struck Tree takes its bolt whenever someone is near enough to see it.
-            if tick.is_multiple_of(4 * SECOND)
-                && let Some(tree) = plan.sites.iter().find(|s| s.kind == (SiteKind::Wonder { biome: 0, part: 0 }))
-                && settled.iter().any(|(_, at)| (at[0] - f64::from(tree.x)).hypot(at[2] - f64::from(tree.z)) < 160.0)
-            {
-                level.strike_lightning(host, [f64::from(tree.x) + 2.5, f64::from(tree.level + 58), f64::from(tree.z) + 0.5], true);
-            }
-        }
 
         // ------------------------------------------------------------------- falling star
         if tick >= self.next_star {
@@ -186,10 +186,17 @@ impl WildsEvents {
                 for (player, pat) in &settled {
                     let (dx, dz) = (f64::from(x) - pat[0], f64::from(z) - pat[2]);
                     if dx.hypot(dz) < 200.0 {
-                        notes.push((
-                            player.uuid(),
-                            format!("Une étoile filante tombe {} : {} blocs. Elle laisse du minerai.", wind(dx, dz), dx.hypot(dz).round() as i64),
-                        ));
+                        notes.push(WildsEventAlert {
+                            recipient: player.uuid(),
+                            message: format!(
+                                "★ Étoile filante {} ({} blocs, x {x} z {z}) — minerai rare !",
+                                wind(dx, dz),
+                                dx.hypot(dz).round() as i64
+                            ),
+                            kind: WildsWaypointKind::ShootingStar,
+                            pos: [x, ground, z],
+                            label: "Étoile filante".to_owned(),
+                        });
                         let _ = player.play_sound(host, "minecraft:entity.firework_rocket.launch", SoundSource::Ambient, 0.9, 0.5);
                     }
                 }
@@ -226,6 +233,13 @@ impl WildsEvents {
             if wrote_any || tick.saturating_sub(star.lands) > 1200 {
                 landed.push(i);
                 if wrote_any {
+                    self.landed_stars.push(LandedStar {
+                        at: star.at,
+                        landed_tick: tick,
+                    });
+                    if self.landed_stars.len() > 6 {
+                        self.landed_stars.remove(0);
+                    }
                     level.strike_lightning(host, centre, true);
                     level.play_sound(host, "minecraft:entity.generic.explode", centre, SoundSource::Ambient, 2.5, 0.7);
                     crate::spawn_particle_far(host, level, |p| p.large_smoke, centre, [1.5, 1.0, 1.5], 0.05, 60);
@@ -248,10 +262,17 @@ impl WildsEvents {
             self.drops.push(Drop { pos: [x, y, z], biome: plan.biome(x, z), placed: false, kept: false });
             for (player, pat) in &settled {
                 let (dx, dz) = (f64::from(x) - pat[0], f64::from(z) - pat[2]);
-                notes.push((
-                    player.uuid(),
-                    format!("Largage de ravitaillement en x {x}, z {z} : {} blocs {}. Un coffre pour chacun, et il est gardé.", dx.hypot(dz).round() as i64, wind(dx, dz)),
-                ));
+                notes.push(WildsEventAlert {
+                    recipient: player.uuid(),
+                    message: format!(
+                        "📦 Largage de ravitaillement en x {x}, z {z} ({} blocs {}) — coffre individuel gardé !",
+                        dx.hypot(dz).round() as i64,
+                        wind(dx, dz)
+                    ),
+                    kind: WildsWaypointKind::SupplyDrop,
+                    pos: [x, y, z],
+                    label: "Largage".to_owned(),
+                });
                 let _ = player.play_sound(host, "minecraft:block.bell.use", SoundSource::Ambient, 0.9, 0.6);
             }
         }
@@ -306,12 +327,13 @@ mod tests {
     #[test]
     fn the_events_of_a_cycle_do_not_come_all_at_once() {
         let mut events = WildsEvents { rng: 7, ..WildsEvents::default() };
+        assert!(!events.storming(), "rain/storms must stay permanently disabled");
         for _ in 0..200 {
-            let storm = events.after(1000, STORM_GAP);
-            assert!((1000 + STORM_GAP[0]..1000 + STORM_GAP[1]).contains(&storm));
+            let drop = events.after(1000, DROP_GAP);
+            assert!((1000 + DROP_GAP[0]..1000 + DROP_GAP[1]).contains(&drop));
             let star = events.after(0, STAR_GAP);
             assert!((STAR_GAP[0]..STAR_GAP[1]).contains(&star));
         }
-        assert!(STAR_GAP[1] < DROP_GAP[1] && DROP_GAP[1] < STORM_GAP[1]);
+        assert!(STAR_GAP[1] < DROP_GAP[1]);
     }
 }

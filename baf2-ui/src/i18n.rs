@@ -38,16 +38,68 @@ pub fn bench_title(bench_id: &str, fr: bool) -> &'static str {
     }
 }
 
-/// Clamps any modal window to `(sw - 8.0, sh - 8.0)` and centers it cleanly inside the viewport
-/// (`x >= 4.0`, `y >= 4.0`) so `1280×720` (`guiScale:3` -> `427×240`) and `1024×768` NEVER clip
-/// close buttons or bottom action bars (`P0-27`).
+/// Localized display name for each of the 7 Wilds biomes (FR / EN).
+pub fn wilds_biome_name(biome_index: u8, fallback: &str, fr: bool) -> String {
+    if fr {
+        if !fallback.is_empty() {
+            return fallback.to_owned();
+        }
+        return horizon_baf2_proto::WILDS_BIOMES
+            .get(usize::from(biome_index))
+            .map_or_else(String::new, |b| b.name.to_owned());
+    }
+    match biome_index {
+        0 => "Struck Timber Grove".to_owned(),
+        1 => "Salt Sea Flats".to_owned(),
+        2 => "Shattered Peaks".to_owned(),
+        3 => "Forge Marsh".to_owned(),
+        4 => "Ochre Badlands".to_owned(),
+        5 => "Ash Plateau".to_owned(),
+        6 => "Impact Field".to_owned(),
+        _ => fallback.to_owned(),
+    }
+}
+
+/// Localized concise biome benefits line for the Solar Pop Wilds biome transition ribbon.
+pub fn wilds_biome_benefits(biome_index: u8, fallback: &str, fr: bool) -> String {
+    if fr {
+        if !fallback.is_empty() {
+            return fallback.to_owned();
+        }
+        return horizon_baf2_proto::WILDS_BIOMES
+            .get(usize::from(biome_index))
+            .map_or_else(String::new, |b| b.benefits.to_owned());
+    }
+    match biome_index {
+        0 => "Calm zone · Timber, coal, iron, farms & wheat".to_owned(),
+        1 => "Calm zone · Abundant copper, iron & wrecks".to_owned(),
+        2 => "PvP · Voltite & diamond (Vein Breaker), gold".to_owned(),
+        3 => "Calm zone · Iron, copper, Dusk Moss & gold".to_owned(),
+        4 => "Calm zone · Deep mines, gold (Iron Hammer)".to_owned(),
+        5 => "PvP · Uranium (Starbore Drill), Voltite & lava".to_owned(),
+        6 => "PvP · Comet shards & Uranium (Starbore Drill)".to_owned(),
+        _ => fallback.to_owned(),
+    }
+}
+
+/// Clamps any modal window to `(sw - 2*mx, sh - 2*my)` and centers it cleanly inside the viewport
+/// (`x >= mx`, `y >= my`) so `1280×720` (`guiScale:3` -> `427×240`), `1024×768`, narrow mobile
+/// landscape screens, and Smart TVs with 5% overscan (`ADR-0019`) NEVER clip close buttons or
+/// bottom action bars (`P0-27`).
 pub fn clamp_modal_rect(sw: f32, sh: f32, req_w: f32, req_h: f32) -> [f32; 4] {
-    let max_w = (sw - 8.0).max(120.0);
-    let max_h = (sh - 8.0).max(120.0);
+    let (tv, overscan_pct) = horizon_os::tv_mode();
+    let (mx, my) = if tv && overscan_pct > 0 {
+        let frac = f32::from(overscan_pct.min(10)) / 100.0;
+        ((sw * frac).max(4.0).floor(), (sh * frac).max(4.0).floor())
+    } else {
+        (4.0, 4.0)
+    };
+    let max_w = (sw - mx * 2.0).max(120.0);
+    let max_h = (sh - my * 2.0).max(120.0);
     let w = req_w.min(max_w).floor();
     let h = req_h.min(max_h).floor();
-    let x = ((sw - w) * 0.5).floor().max(4.0);
-    let y = ((sh - h) * 0.5).floor().max(4.0);
+    let x = ((sw - w) * 0.5).floor().max(mx);
+    let y = ((sh - h) * 0.5).floor().max(my);
     [x, y, w, h]
 }
 
@@ -166,6 +218,8 @@ pub fn said(line: &str, fr: bool) -> String {
         ("Needs fuel", "Manque de combustible"),
         ("Needs water", "Manque d'eau"),
         ("Output full", "Sortie pleine"),
+        ("Place it over the void", "Posez-le au-dessus du vide"),
+        ("Needs open sky above", "Dégagez le ciel au-dessus"),
         ("No sky access", "Ciel obstrué"),
         ("Paused (waste full)", "En pause (déchets pleins)"),
         ("Running", "En marche"),
@@ -194,6 +248,15 @@ mod tests {
         let (wx, ww) = waila_layout(427.0, 180.0);
         assert!(wx >= 146.0, "waila left {wx} overlaps power strip");
         assert!(wx + ww <= 427.0 - 166.0 + 0.5, "waila right {} overlaps quest card", wx + ww);
+
+        // Smart TV 5% overscan safe margin (`ADR-0019`)
+        horizon_os::set_tv_mode(true, 5);
+        let [tx, ty, tw, th] = clamp_modal_rect(640.0, 360.0, 620.0, 340.0);
+        assert!(tx >= 32.0, "tv modal left {tx} violates 5% overscan");
+        assert!(ty >= 18.0, "tv modal top {ty} violates 5% overscan");
+        assert!(tx + tw <= 608.0, "tv modal right {} violates 5% overscan", tx + tw);
+        assert!(ty + th <= 342.0, "tv modal bottom {} violates 5% overscan", ty + th);
+        horizon_os::set_tv_mode(false, 0);
     }
 
     #[test]

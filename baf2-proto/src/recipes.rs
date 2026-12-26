@@ -225,6 +225,18 @@ pub fn machine_accordion_sections(block_id: &str) -> &'static [MachineAccordionS
     }
 }
 
+/// The recipe rows of a machine that take `item`, with their place in its window.
+pub fn machine_rows_taking<'a>(
+    block_id: &str,
+    item: &'a str,
+) -> impl Iterator<Item = (usize, &'static MachineAccordionRow)> + 'a {
+    machine_accordion_sections(block_id)
+        .iter()
+        .flat_map(|section| section.rows.iter())
+        .enumerate()
+        .filter(move |(_, row)| row.in_item == item || row.in_alt == Some(item))
+}
+
 /// Every machine recipe table, for rules that have to look across machines.
 pub const MACHINE_ROW_TABLES: &[&[MachineAccordionRow]] = &[
     R_SMELTER, R_CRUSHER, R_SHATTER, R_ALLOY, R_WIRE, R_PRESS, R_VAT, R_CENTRIFUGE, R_DRILL,
@@ -301,6 +313,9 @@ pub struct BenchRecipe {
     pub min_tier: u32,
 }
 
+/// How many times one press of a bench button may run its recipe: a whole inventory of its input.
+pub const MAX_CRAFT_TIMES: u32 = 36 * 64;
+
 /// Complete Minefactory Bench Recipe Catalog:
 /// - 35 Machine Bench recipes (30 verbatim + 5 fluid/nuclear utility)
 /// - 10 Parts Bench recipes (8 verbatim + 2 nuclear parts)
@@ -356,6 +371,26 @@ pub const BENCH_RECIPES: &[BenchRecipe] = &[
         output_count: 4,
         label: "Glass",
         ingredients: &[("minecraft:cobblestone", 2), ("minecraft:coal", 1)],
+        min_tier: 1,
+    },
+    BenchRecipe {
+        id: "ct_torch",
+        bench: "minecraft:crafting_table",
+        tab: "Base",
+        output_item: "minecraft:torch",
+        output_count: 4,
+        label: "Torch",
+        ingredients: &[("minecraft:coal", 1), ("minecraft:stick", 1)],
+        min_tier: 1,
+    },
+    BenchRecipe {
+        id: "ct_lantern",
+        bench: "minecraft:crafting_table",
+        tab: "Base",
+        output_item: "minecraft:lantern",
+        output_count: 2,
+        label: "Lantern",
+        ingredients: &[("minecraft:torch", 2), ("minecraft:iron_ingot", 1)],
         min_tier: 1,
     },
     BenchRecipe {

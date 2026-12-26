@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Le chat passe en couleurs
 ---

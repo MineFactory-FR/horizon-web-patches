@@ -24,12 +24,18 @@ impl Baf2Engine {
         // 0a. Nothing is ever broken in the Wild (docs/WORLDS.md, D-10): a finished dig harvests
         // the block when it is a resource, and the block stays for everyone.
         if is_wilds_dimension(&dim_id) {
-            let mut rt = self.runtime.lock().unwrap();
-            if block_id == "baf2:drop_pad" {
-                set_toast(&mut rt, uuid, "Le Drop Pad de retour de The Wilds est protégé.");
-                push_hud_sync(host, level, &mut rt, player);
-            } else {
-                harvest_wilds_dig(host, level, &mut rt, player, pos, &block_id, &held_id, crouching);
+            let harvested = {
+                let mut rt = self.runtime.lock().unwrap();
+                if block_id == "baf2:drop_pad" {
+                    set_toast(&mut rt, uuid, "Le Drop Pad de retour de The Wilds est protégé.");
+                    push_hud_sync(host, level, &mut rt, player);
+                    false
+                } else {
+                    harvest_wilds_dig(host, level, &mut rt, player, pos, &block_id, &held_id, crouching)
+                }
+            };
+            if harvested {
+                gear::wear_tool(host, player, event.state);
             }
             event.cancelled = true;
             return Flow::Cancel;
@@ -83,6 +89,7 @@ impl Baf2Engine {
                 };
                 give_item(host, player, raw_ore, bonus);
             }
+            gear::wear_tool(host, player, event.state);
             return Flow::Cancel;
         }
 
@@ -523,8 +530,24 @@ impl Baf2Engine {
                     } else if block_id == "minecraft:lever" {
                         wilds_pull_lever(host, level, &mut rt, player, pos);
                     } else {
-                        let text = wilds_places::tablet_text(&wilds_plan::Plan::get(rt.wilds_seed()), pos);
-                        let _ = player.tell(host, Text::literal(format!("Tablette : {text}")));
+                        let seed = rt.wilds_seed();
+                        let plan = wilds_plan::Plan::get(seed);
+                        let (text, target) = wilds_places::tablet_hint(&plan, pos);
+                        let pill_target = target.map(|(site_id, kind, tpos)| {
+                            if kind.is_wonder() {
+                                let entry = rt
+                                    .player_wilds_wonders_seen
+                                    .entry(uuid)
+                                    .or_insert_with(|| (seed, HashSet::new()));
+                                if entry.0 != seed {
+                                    entry.0 = seed;
+                                    entry.1.clear();
+                                }
+                                entry.1.insert(site_id);
+                            }
+                            (kind.short(), tpos, kind.is_wonder())
+                        });
+                        let _ = player.tell(host, chat_text::wilds_tablet_line(&text, pill_target));
                         play_oneshot(host, level, &mut rt, player, "minecraft:block.amethyst_block.chime", 0.6, 0.8);
                     }
                     push_hud_sync(host, level, &mut rt, player);
@@ -884,45 +907,9 @@ impl Baf2Engine {
             && recipes::is_electrifiable_machine(&block_id)
         {
             let mut rt = self.runtime.lock().unwrap();
-            let cur_lvl = rt
-                .persisted
-                .coupler_levels
-                .get(&pos)
-                .copied()
-                .unwrap_or_else(|| u8::from(rt.persisted.electrified.contains(&pos)));
-            if cur_lvl != new_lvl {
-                if cur_lvl > 0 {
-                    let prev_item = match cur_lvl {
-                        3 => "baf2:nova_coupler",
-                        2 => "baf2:advanced_coupler",
-                        _ => "baf2:power_coupler",
-                    };
-                    give_item(host, player, prev_item, 1);
-                }
+            if machine_ops::coupler_level_at(&rt, pos) != new_lvl {
                 consume_one_from_selected_slot(host, player);
-                clear_and_refund_fuel_slot(host, level, player, pos, &block_id);
-                rt.persisted.coupler_levels.insert(pos, new_lvl);
-                rt.persisted.electrified.insert(pos);
-                rt.dirty = true;
-                play_oneshot(host, level, &mut rt, player, "baf2:power_pulse", 0.78, 1.1 + 0.08 * new_lvl as f32);
-                spawn_particle(
-                    host,
-                    level,
-                    |pal| pal.electric_spark,
-                    [pos[0] as f64 + 0.5, pos[1] as f64 + 1.1, pos[2] as f64 + 0.5],
-                    [0.35, 0.25, 0.35],
-                    0.06,
-                    12,
-                );
-                set_toast(
-                    &mut rt,
-                    event.click.player,
-                    format!(
-                        "{} -> {} ({speed_mult}x vitesse)!",
-                        short_name(&block_id),
-                        short_name(&held_id),
-                    ),
-                );
+                fit_coupler(host, level, &mut rt, player, pos, &block_id, &held_id);
             } else {
                 set_toast(
                     &mut rt,
@@ -995,7 +982,8 @@ impl Baf2Engine {
             return Flow::Cancel;
         }
 
-        // 4. CONVEYOR BELT: direct in-world grab/drop only (ZERO popup UI!)
+        // 4. CONVEYOR BELT (no window): a click empties the tile onto the ground, an item in hand
+        // goes on an empty tile.
         if matches!(
             block_id.as_str(),
             "baf2:conveyor_belt" | "baf2:fast_belt" | "baf2:express_belt"
@@ -1004,19 +992,14 @@ impl Baf2Engine {
                 .block_property(&*host, pos, "facing")
                 .unwrap_or_else(|| "east".to_owned());
             let mut rt = self.runtime.lock().unwrap();
-            if held_id.is_empty() {
-                if let Some(taken) = rt.belts.take_one(host, pos) {
-                    give_item(host, player, &taken, 1);
-                    set_toast(
-                        &mut rt,
-                        event.click.player,
-                        format!("Pris du convoyeur: {}", short_name(&taken)),
-                    );
-                    push_hud_sync(host, level, &mut rt, player);
-                }
-            } else if !held_id.starts_with("baf2:conveyor")
-                && !held_id.starts_with("baf2:fast_belt")
-                && !held_id.starts_with("baf2:express_belt")
+            let off = rt.belts.clear_tile(host, pos);
+            if !off.is_empty() {
+                drop_off_belt(host, level, player, pos, &off);
+                play_oneshot(host, level, &mut rt, player, "minecraft:entity.item.pickup", 0.5, 0.7);
+                rt.dirty = true;
+            } else if !held_id.is_empty()
+                && !recipes::is_belt_block(&held_id)
+                && native_slots::item_max_stack_size(&*host, &held_id) > 1
                 && rt.belts.try_insert(host, pos, &held_id, &facing)
             {
                 consume_one_from_selected_slot(host, player);
@@ -1195,6 +1178,13 @@ impl Baf2Engine {
         let entity = EntityRef::from(player);
         let mut rt = self.runtime.lock().unwrap();
 
+        if matches!(held_id.as_str(), "baf2:recall_beacon" | "baf2:homing_beacon") {
+            let tick = rt.tick;
+            if !press_beacon(&mut rt.beacon_held_until, event.click.player, tick) {
+                *event.cancellation_result = InteractionResult::Success;
+                return Flow::Cancel;
+            }
+        }
         match held_id.as_str() {
             "baf2:recall_beacon" => {
                 self.request_return_home(host, level, &mut rt, player);
@@ -1392,7 +1382,10 @@ impl Baf2Engine {
                     || rt
                         .wilds
                         .as_ref()
-                        .is_some_and(|w| w.has_sky_drop_immunity(event.click.player, rt.tick));
+                        .is_some_and(|w| {
+                            w.has_sky_drop_immunity(event.click.player, rt.tick)
+                                || w.has_pending_drop(event.click.player)
+                        });
                 if landed_in_wilds {
                     consume_one_from_selected_slot(host, player);
                     rt.falling_comets.push(FallingComet {

@@ -23,6 +23,7 @@ mod community;
 mod forge;
 mod holograms;
 mod island_store;
+mod gear;
 mod machine_ops;
 mod multiplayer;
 mod native_slots;
@@ -77,13 +78,16 @@ use horizon_baf2_proto::{
     BAF2_SYNC_CHANNEL, BatterySnapshot, BlockCategory, BlockSnapshot, ChannelBarSnapshot,
     ColliderSnapshot, CoreChargeItem, CoreChargeSnapshot, CoreReqProgress, DIM_HUB, DIM_ISLANDS,
     DIM_WILDS_TRANSIT, HudSync, ISLAND_VOID_DARKEN_START_Y, ISLAND_VOID_WARP_Y, IslandSummary,
-    MAIN_QUESTS, MAX_CORE_TIER, ModalKind, PVP_COMBAT_TAG_TICKS, QuestEvent, QuestProgress,
-    SIDE_QUESTS, TerminalEntry, TerminalSnapshot, UiAction, WaterNetSnapshot,
-    achievement_def, battery_multiblock_capacity, block_has_ui, classify_block,
+    MAIN_QUESTS, MAX_CORE_TIER, MENU_BURNER_5, MENU_DRILL_BURNER_4, ModalKind,
+    PVP_BACK_REVENGE_LOCK_TICKS, PVP_COMBAT_LOG_LOCK_TICKS, PVP_COMBAT_TAG_TICKS, QuestEvent,
+    QuestProgress, SIDE_QUESTS, TerminalEntry, TerminalSnapshot, UiAction, WILDS_DROP_PAD_ENTRY_HEIGHT,
+    WaterNetSnapshot, WildsMarkerKind, WildsMinimapMarker, WildsWaypointKind, WildsWaypointSync,
+    achievement_def, battery_multiblock_capacity, block_has_ui, classify_block, coupled_slot_refuses,
     dynamic_view_distance_for_dimension, find_recipe, fluid_kind_key, fluid_kind_label,
-    format_compact_rate, is_wilds_dimension, island_diameter_for_tier,
-    island_radius_for_tier, latest_patch_note, machine_menu_for_block, modal_kind_for_block,
-    patch_note_entries, pretty_item_name, reactor_heat_label, reactor_port_mode_label,
+    format_compact_rate, fuel_slot_of, is_wilds_dimension, island_diameter_for_tier,
+    PATCH_NOTES_MANIFEST_EPOCH, island_radius_for_tier, latest_patch_note, machine_menu_for_block,
+    modal_kind_for_block, patch_note_entries, pretty_item_name, reactor_heat_label,
+    reactor_port_mode_label,
     slot_coords_for_menu, tier_gear_perk, tier_short_code, tier_storage_cap, waila_description,
 };
 use island_store::{
@@ -104,7 +108,7 @@ use mod_api::{
     HostSide, HostTransaction, IPayloadContext, IPayloadHandler, ITEMS, Identifier,
     InteractionResult, ItemPickedUpEvent, ItemStack, LevelHost, LevelRandomHost, LevelRef,
     LevelTickPostEvent, LivingDeathEvent, LivingDropsEvent, LivingIncomingDamageEvent, LoopContext,
-    MenuClickedEvent, MenuClosedEvent, MenuReplace,
+    MenuClickedEvent, MenuClosedEvent, MenuContainer, MenuPart, MenuReplace, MenuSlotRulesEvent,
     MobEffectApplicableEvent, ModContainer, ModEntry, ModifierLifetime, ParticleKey,
     ParticleOptions, PayloadBytes, PayloadHandleError, PayloadId, PistonPreEvent,
     PlayerChangedDimensionEvent, PlayerCommandEvent, PlayerCommandsSentEvent,
@@ -193,6 +197,32 @@ impl BlockEntityPart for Baf2MachineScreenPart {
     }
 }
 
+/// Machines with a Coupler whose window is open here. The slot rules read it: they are asked in the
+/// middle of a click, on the server and in the client's own guess of it.
+static OPEN_COUPLED: Mutex<Vec<([i32; 3], String)>> = Mutex::new(Vec::new());
+
+/// Keeps fuel out of a machine that runs on power, so a shift-click never tries its fuel slot.
+struct CoupledSlots;
+
+#[mod_api::horizon_part]
+impl MenuPart for CoupledSlots {
+    fn menu_slot_rules(&self, host: &dyn Host, event: &mut MenuSlotRulesEvent<'_>) {
+        if event.container != MenuContainer::Main {
+            return;
+        }
+        let Some(pos) = event.context.pos else {
+            return;
+        };
+        let coupled = OPEN_COUPLED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, block_id)) = coupled.iter().find(|(p, _)| *p == pos) else {
+            return;
+        };
+        if coupled_slot_refuses(block_id, event.slot, &event.stack.item().id(host)) {
+            event.may_place = false;
+        }
+    }
+}
+
 /// Shared `side = "both"` native mod registering `baf2_machines:machine` `BlockEntityType`
 /// and exact `ModContainer` slots for ALL 21 slot-bearing machines identically on server & client!
 #[derive(Default)]
@@ -206,6 +236,9 @@ impl Hooks for Baf2MachinesMod {
             .blocks(ALL_SLOT_MACHINE_BLOCKS)
             .build();
         let _ = registrar.block_entity_part(&kind, Baf2MachineScreenPart);
+        for menu in [MENU_BURNER_5, MENU_DRILL_BURNER_4] {
+            registrar.menu_part(menu, CoupledSlots);
+        }
         for spec in ALL_MACHINE_CONTAINER_SPECS {
             let block_key = registrar.block_key(spec.block_id);
             let all_slots: Vec<usize> = (0..spec.slots).collect();
@@ -466,6 +499,21 @@ struct HomingBookmark {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct BackLocation {
+    pub(crate) dim: String,
+    pub(crate) pos: [f64; 3],
+    pub(crate) rot: [f32; 2],
+    pub(crate) island_id: Option<String>,
+    pub(crate) wilds_seed: Option<i64>,
+    #[allow(dead_code)]
+    pub(crate) was_pvp_zone: bool,
+    #[allow(dead_code)]
+    pub(crate) from_death: bool,
+    #[allow(dead_code)]
+    pub(crate) saved_tick: u64,
+}
+
+#[derive(Clone, Debug)]
 enum ExtractionDest {
     Home,
     Hub,
@@ -475,6 +523,7 @@ enum ExtractionDest {
         host_name: String,
     },
     HomingReturn(HomingBookmark),
+    Back(BackLocation),
 }
 
 /// 3-second (`60` ticks) extraction channel required to leave PvP-enabled Wilds biomes.
@@ -557,6 +606,8 @@ struct FactoryRuntime {
     /// The tick each player's last [`QuestEvent::JetpackSecond`] was counted.
     jetpack_counted: HashMap<u128, u64>,
     homing_return: HashMap<u128, HomingBookmark>,
+    /// Until when each player's uses of a beacon are the same press going on (`press_beacon`).
+    beacon_held_until: HashMap<u128, u64>,
     last_click_tick: HashMap<u128, u64>,
     last_sound_tick: HashMap<(u128, String), u64>,
     /// Tick from which each player hears "new mission": set when a mission is accomplished or a
@@ -583,19 +634,35 @@ struct FactoryRuntime {
     pending_placed_blocks: Vec<([i32; 3], String, bool)>,
     /// Tracks whether Minefactory base movement/gravity attributes have been applied for each online player.
     physics_applied: HashSet<u128>,
+    /// The players who see in the dark thanks to their Nova set (`gear.rs`).
+    nova_sight: HashSet<u128>,
     /// Tracks each online player's last PvP Wilds zone state (`true` = Wilds PvP ON -> fall damage enabled).
     last_pvp_zone: HashMap<u128, bool>,
     /// Consent-only `/visit`, `/tpa`, `/tpahere`, `/msg`, `/r`, `/ignore` manager (`ADR-0012`).
     social: community::SocialManager,
     /// Per-player unlocked modded Minefactory achievement IDs loaded from SQLite (`ADR-0012`).
     player_achievements: HashMap<u128, HashSet<String>>,
-    /// Players already told about the newest patch note since this server started.
+    /// Players already told about the newest patch note during this server uptime (mirrors SQLite `last_seen_patch_note_id`).
     patch_note_hinted: HashSet<u128>,
+    /// Online player client locale (`true` = French `fr_*`, `false` = English/other) from `ClientInformationUpdatedEvent`.
+    player_is_french: HashMap<u128, bool>,
     /// Active top-right modded achievement toast per player `(toast, expires_tick)`.
     player_achievement_toast: HashMap<u128, (AchievementToast, u64)>,
     achievement_seq: u32,
     /// Tracks distinct Wilds biomes explored per player for `baf2:wilds_explorer`.
     player_wilds_biomes_seen: HashMap<u128, HashSet<u8>>,
+    /// Discovered Wilds Wonders `(cycle_seed, set_of_site_ids)` shown on the Dezoom minimap.
+    player_wilds_wonders_seen: HashMap<u128, (i64, HashSet<u16>)>,
+    /// Last Wilds death position `(cycle_seed, block_pos)` per player for minimap & `/wp death`.
+    player_wilds_death_pos: HashMap<u128, (i64, [i32; 3])>,
+    /// Single active Wilds-only waypoint `(cycle_seed, waypoint)` per player.
+    player_wilds_waypoint: HashMap<u128, (i64, WildsWaypointSync)>,
+    /// Persisted Wilds minimap mode (`0 = Compact`, `1 = Normal`, `2 = Dezoom`) mirrored from SQLite `player_prefs`.
+    player_wilds_minimap_mode: HashMap<u128, u8>,
+    /// 1-use `/back` bookmark per player (currently Admin-only, full PvP anti-abuse enforced).
+    back_locations: HashMap<u128, BackLocation>,
+    /// Anti-revenge (90s after PvP death) & combat-log (60s) lockout tick for `/back`.
+    back_pvp_lock_until: HashMap<u128, u64>,
     /// Seamless abyssal void-fall -> Wilds reveal state `(reveal_seq, surface_y)` per player.
     player_skyfall_reveal: HashMap<u128, (u32, f32)>,
     skyfall_seq: u32,
@@ -772,6 +839,7 @@ impl Default for FactoryRuntime {
             sky_charges: HashMap::new(),
             jetpack_counted: HashMap::new(),
             homing_return: HashMap::new(),
+            beacon_held_until: HashMap::new(),
             last_click_tick: HashMap::new(),
             last_sound_tick: HashMap::new(),
             quest_new_due: HashMap::new(),
@@ -789,13 +857,21 @@ impl Default for FactoryRuntime {
             pending_placed_blocks: Vec::new(),
             pending_native_menus: Vec::new(),
             physics_applied: HashSet::new(),
+            nova_sight: HashSet::new(),
             last_pvp_zone: HashMap::new(),
             social: community::SocialManager::default(),
             player_achievements: HashMap::new(),
             patch_note_hinted: HashSet::new(),
+            player_is_french: HashMap::new(),
             player_achievement_toast: HashMap::new(),
             achievement_seq: 1,
             player_wilds_biomes_seen: HashMap::new(),
+            player_wilds_wonders_seen: HashMap::new(),
+            player_wilds_death_pos: HashMap::new(),
+            player_wilds_waypoint: HashMap::new(),
+            player_wilds_minimap_mode: HashMap::new(),
+            back_locations: HashMap::new(),
+            back_pvp_lock_until: HashMap::new(),
             player_skyfall_reveal: HashMap::new(),
             skyfall_seq: 1,
             pvp_combat_tag_until: HashMap::new(),
@@ -1640,23 +1716,53 @@ fn player_slot_stack(host: &dyn Host, player: PlayerRef, target_slot: u32) -> Op
 }
 
 fn count_item_in_inventory(host: &dyn Host, player: PlayerRef, target_id: &str) -> u32 {
-    let Some(slots) = player.inventory_slots(host) else {
-        return 0;
-    };
-    let mut total = 0u32;
-    for (_, stack) in slots {
-        if stack.item().id(host) == target_id {
-            total = total.saturating_add(stack.count());
-        }
-    }
-    total
+    count_in_inventory(host, player, target_id, |_| true)
+}
+
+/// How many of `target_id` a player carries that are as good as new: what a silo or a trade takes.
+fn count_unworn_in_inventory(host: &dyn Host, player: PlayerRef, target_id: &str) -> u32 {
+    count_in_inventory(host, player, target_id, |stack| !gear::is_worn(stack))
+}
+
+fn count_in_inventory(
+    host: &dyn Host,
+    player: PlayerRef,
+    target_id: &str,
+    counts: fn(&ItemStack) -> bool,
+) -> u32 {
+    player
+        .inventory_slots(host)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(_, stack)| stack.item().id(host) == target_id && counts(stack))
+        .fold(0, |total, (_, stack)| total.saturating_add(stack.count()))
 }
 
 fn consume_items_from_inventory(
     host: &mut dyn ServerHost,
     player: PlayerRef,
     target_id: &str,
+    need: u32,
+) -> u32 {
+    take_from_inventory(host, player, target_id, need, |_| true)
+}
+
+/// Takes up to `need` of `target_id`, leaving the worn ones where they are.
+fn consume_unworn_from_inventory(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    target_id: &str,
+    need: u32,
+) -> u32 {
+    take_from_inventory(host, player, target_id, need, |stack| !gear::is_worn(stack))
+}
+
+fn take_from_inventory(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    target_id: &str,
     mut need: u32,
+    takes: fn(&ItemStack) -> bool,
 ) -> u32 {
     let initial = need;
     let Some(slots) = player.inventory_slots(&*host) else {
@@ -1666,7 +1772,7 @@ fn consume_items_from_inventory(
         if need == 0 {
             break;
         }
-        if stack.item().id(&*host) != target_id {
+        if stack.item().id(&*host) != target_id || !takes(&stack) {
             continue;
         }
         let cnt = stack.count();
@@ -1680,6 +1786,59 @@ fn consume_items_from_inventory(
         }
     }
     initial - need
+}
+
+/// Takes a use of a teleport beacon at `tick`: true when it is a new press. A held button sends a
+/// use every four ticks, and so does one the client missed the release of while the world loaded:
+/// one press is one trip, for as long as it lasts.
+fn press_beacon(held_until: &mut HashMap<u128, u64>, player: u128, tick: u64) -> bool {
+    /// Uses closer than this are one press.
+    const HELD_TICKS: u64 = 10;
+    /// Time for the world to load after a trip, while the client sends nothing.
+    const TRIP_TICKS: u64 = 60;
+    let until = held_until.entry(player).or_insert(0);
+    if tick < *until {
+        *until = (*until).max(tick + HELD_TICKS);
+        return false;
+    }
+    *until = tick + TRIP_TICKS;
+    true
+}
+
+/// How many more of `item_id` the inventory of a player takes.
+fn room_in_inventory(host: &dyn Host, player: PlayerRef, item_id: &str) -> u32 {
+    const MAIN_SLOTS: u32 = 36;
+    let max_stack = native_slots::item_max_stack_size(host, item_id);
+    let Some(slots) = player.inventory_slots(host) else {
+        return 0;
+    };
+    let (mut taken, mut room) = (0, 0);
+    for (_, stack) in slots.iter().filter(|(slot, _)| *slot < MAIN_SLOTS) {
+        taken += 1;
+        if stack.item().id(host) == item_id {
+            room += max_stack.saturating_sub(stack.count());
+        }
+    }
+    room + MAIN_SLOTS.saturating_sub(taken) * max_stack
+}
+
+/// The item a player holds on the cursor of the window they have open.
+fn cursor_item(host: &dyn Host, player: PlayerRef) -> Option<String> {
+    let carried = player.container_menu(host)?.carried(host)??;
+    Some(carried.item().id(host))
+}
+
+/// Takes one item off the cursor of the window a player has open.
+fn take_one_from_cursor(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
+    let Some(cursor) = player.container_menu(&*host).map(|menu| menu.cursor()) else {
+        return false;
+    };
+    let Some(resource) = cursor.resource(host) else {
+        return false;
+    };
+    let took: Result<u32, ()> =
+        host.transaction(|host, tx| Ok(cursor.extract(host, tx, &resource, 1)));
+    took == Ok(1)
 }
 
 fn consume_one_from_selected_slot(host: &mut dyn ServerHost, player: PlayerRef) -> bool {
@@ -1805,8 +1964,14 @@ fn drain_native_slots_to_player(
         if let Some((iid, cnt)) = native_slots::read_slot(&*host, level, pos, s)
             && cnt > 0
         {
+            // A worn tool comes back as it went in.
+            let worn = native_slots::be_at(&*host, level, pos)
+                .and_then(|be| be.item_slot(&*host, s).ok().flatten())
+                .filter(gear::is_worn);
             let _ = native_slots::write_slot(host, level, pos, s, None);
-            give_item(host, player, &iid, cnt);
+            if !worn.is_some_and(|stack| player.give_stack(host, stack).is_ok()) {
+                give_item(host, player, &iid, cnt);
+            }
         }
     }
 }
@@ -2588,6 +2753,38 @@ fn try_deliver_to_core(
     0
 }
 
+/// Hands the Core what a player carries of one item its next tier asks for: at most `amount`, and
+/// never more than what is still missing. Returns how many it took.
+fn deliver_carried_to_core(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    slot: SlotCoord,
+    player: PlayerRef,
+    item_id: &str,
+    amount: u32,
+) -> u32 {
+    let missing = core_still_wants(&rt.slot_progress(slot), item_id);
+    let take = count_item_in_inventory(&*host, player, item_id).min(missing).min(amount);
+    if take == 0 {
+        return 0;
+    }
+    let removed = consume_items_from_inventory(host, player, item_id, take);
+    let taken = try_deliver_to_core(host, level, rt, slot, item_id, removed, Some(player));
+    if taken < removed {
+        give_item(host, player, item_id, removed - taken);
+    }
+    taken
+}
+
+/// How many of an item the next tier of a Core still misses.
+fn core_still_wants(prog: &IslandProgress, item_id: &str) -> u32 {
+    let need = next_tier_spec(prog.core_tier)
+        .and_then(|next| next.requirements.iter().find(|&&(id, _)| id == item_id))
+        .map_or(0, |&(_, need)| need);
+    need.saturating_sub(prog.core_delivered.get(item_id).copied().unwrap_or(0))
+}
+
 /// What a machine was set to make: an Assembler's product, a Synthesizer's plant.
 fn machine_target<'a>(rt: &'a FactoryRuntime, pos: [i32; 3], block_id: &str) -> Option<&'a str> {
     if block_id == "baf2:synthesizer" {
@@ -2638,6 +2835,92 @@ fn insert_into_machine_slot(
     false
 }
 
+/// Puts up to `count` of `item_id` in a chest, a trapped chest or a barrel. Returns how many went in.
+fn insert_into_chest(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    item_id: &str,
+    count: u32,
+) -> u32 {
+    let Some(resource) = make_stack(&*host, item_id, 1).map(|stack| mod_api::ItemResource::of(&stack)) else {
+        return 0;
+    };
+    let Some(chest) = level.capability(host, &ITEMS, pos, None) else {
+        return 0;
+    };
+    let went: Result<u32, ()> =
+        host.transaction(|host, tx| Ok(chest.insert_any(host, tx, &resource, count)));
+    went.unwrap_or(0)
+}
+
+/// Marks what a player emptied off a belt: it stays on the ground where a thrown item goes on the
+/// belt it falls on.
+const OFF_BELT_TAG: &str = "baf2_off_belt";
+
+/// Drops the items just taken off the belt at `pos` on the side the player stands on.
+fn drop_off_belt(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    player: PlayerRef,
+    pos: [i32; 3],
+    items: &[String],
+) {
+    let from = pos.map(|c| f64::from(c) + 0.5);
+    let to = EntityRef::from(player).position(&*host).unwrap_or(from);
+    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
+    let far = dx.hypot(dz).max(0.01);
+    let toward = [dx / far, dz / far];
+    let mut stacks: BTreeMap<&str, u32> = BTreeMap::new();
+    for item in items {
+        *stacks.entry(item).or_default() += 1;
+    }
+    for (item, count) in stacks {
+        let Some(stack) = make_stack(&*host, item, count) else {
+            continue;
+        };
+        let dropped = level.spawn_item_with_motion(
+            host,
+            from[0] + toward[0] * 0.3,
+            from[1] + 0.2,
+            from[2] + toward[1] * 0.3,
+            stack,
+            [toward[0] * 0.12, 0.18, toward[1] * 0.12],
+            10,
+        );
+        if let Ok(Some(entity)) = dropped {
+            entity.add_tag(host, OFF_BELT_TAG);
+        }
+    }
+}
+
+/// Turns a block to `facing`, straightening a belt that was a corner, and has the belts around it
+/// take their new shape. False when it has no such state.
+fn turn_block(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    block_id: &str,
+    facing: &str,
+) -> bool {
+    let state = if is_corner_belt_block(block_id) {
+        format!("{block_id}[facing={facing},turn=straight]")
+    } else {
+        format!("{block_id}[facing={facing}]")
+    };
+    let Some(state) = host.block_state_id(&state) else {
+        return false;
+    };
+    let _ = level.set_block(
+        host,
+        pos,
+        state,
+        BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE,
+    );
+    sync_belt_and_neighbors(host, level, pos, None);
+    true
+}
+
 fn emit_from_machine(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -2675,6 +2958,9 @@ fn emit_from_machine(
             sync_silo_visual(host, level, rt, out_pos);
         }
         return accepted;
+    }
+    if recipes::is_chest_block(&dst_id) {
+        return insert_into_chest(host, level, out_pos, item_id, 1) > 0;
     }
     if dst_id == "baf2:homestead_core" {
         let slot = SlotCoord::from_world_xz(out_pos[0], out_pos[2]);
@@ -3086,10 +3372,47 @@ impl Hooks for Baf2Engine {
         self.hook_server_chat(host, event)
     }
 
+    fn tab_complete(&self, host: &mut dyn ServerHost, event: &mut mod_api::TabCompleteEvent<'_>) {
+        self.hook_tab_complete(host, event);
+    }
+
     fn item_toss(&self, _host: &mut dyn ServerHost, event: &mut mod_api::ItemTossEvent) -> Flow {
         self.hook_item_toss(_host, event)
     }
 
+    /// Exempts legitimate high-speed Wilds sky-drops & abyssal plunges from `MoveFail::TooQuickly`
+    /// rubber-banding (`resend_teleport`), eliminating double/triple fall rollbacks!
+    fn player_move_check(
+        &self,
+        _: &dyn LoopContext,
+        event: &mut mod_api::PlayerMoveCheckEvent<'_>,
+    ) -> Flow {
+        if event.reason == mod_api::MoveFail::TooQuickly
+            && let Ok(rt) = self.runtime.try_lock()
+            && rt
+                .wilds
+                .as_ref()
+                .is_some_and(|w| w.is_skyfall_move_exempt(event.player, rt.tick))
+        {
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
+    /// Ensures `/staff`, Admin Lab, and `/god` players provoke ZERO mob reaction (just like
+    /// Creative mode) across both vanilla AI goals/brains and Wilds mobs!
+    fn living_change_target(
+        &self,
+        _host: &dyn Host,
+        event: &mut mod_api::LivingChangeTargetEvent<'_>,
+    ) -> Flow {
+        if let Some(target) = *event.new_target
+            && self.staff.is_entity_mob_immune(target.entity().id())
+        {
+            *event.new_target = None;
+        }
+        Flow::Continue
+    }
 }
 
 /// Computes Barrier capacity from Core tier + Endless Forge rank (`D-BETA-02` / `P0-07`).
@@ -3209,6 +3532,46 @@ pub fn native_mod_entries() -> Vec<ModEntry> {
 #[cfg(test)]
 mod lot2_gameplay_tests {
     use super::*;
+
+    #[test]
+    fn one_press_of_a_beacon_is_one_trip() {
+        let mut held = HashMap::new();
+        assert!(press_beacon(&mut held, 7, 100));
+        // The button is still down, or the client missed its release: a use every four ticks.
+        for tick in (104..2_000).step_by(4) {
+            assert!(!press_beacon(&mut held, 7, tick), "sent home again at {tick}");
+        }
+        // Someone else's beacon is their own, and a new press after a pause is a new trip.
+        assert!(press_beacon(&mut held, 8, 200));
+        assert!(press_beacon(&mut held, 7, 2_020));
+    }
+
+    #[test]
+    fn the_core_takes_each_item_up_to_what_it_misses() {
+        let mut prog = IslandProgress { core_tier: 1, ..IslandProgress::default() };
+        assert_eq!(core_still_wants(&prog, "minecraft:iron_ingot"), 40);
+        prog.core_delivered.insert("minecraft:iron_ingot".to_owned(), 31);
+        assert_eq!(core_still_wants(&prog, "minecraft:iron_ingot"), 9);
+        prog.core_delivered.insert("minecraft:iron_ingot".to_owned(), 40);
+        assert_eq!(core_still_wants(&prog, "minecraft:iron_ingot"), 0);
+        assert_eq!(core_still_wants(&prog, "baf2:motor"), 0, "asked for by a later tier");
+        prog.core_tier = MAX_CORE_TIER;
+        assert_eq!(core_still_wants(&prog, "minecraft:glass"), 0);
+    }
+
+    #[test]
+    fn chests_and_silos_take_what_machines_make() {
+        for id in ["minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel"] {
+            assert!(recipes::is_chest_block(id) && recipes::is_storage_block(id), "{id}");
+        }
+        for id in ["baf2:storage_silo", "baf2:dense_silo"] {
+            assert!(recipes::is_storage_block(id) && !recipes::is_chest_block(id), "{id}");
+        }
+        assert!(!recipes::is_storage_block("minecraft:ender_chest"), "it belongs to whoever opens it");
+        for id in ["baf2:belt_loader", "baf2:fast_loader", "baf2:express_loader"] {
+            assert!(recipes::is_loader_block(id) && recipes::is_belt_block(id), "{id}");
+        }
+    }
 
     #[test]
     fn barrier_absorbs_combat_damage_and_recharges_by_tier() {

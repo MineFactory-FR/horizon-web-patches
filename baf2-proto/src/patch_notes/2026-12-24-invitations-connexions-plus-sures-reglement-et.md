@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Invitations, connexions plus sûres, règlement et wiki mobile
 ---

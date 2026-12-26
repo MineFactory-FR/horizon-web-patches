@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Le Wild s'anime : monuments, gardiens et caisses
 ---

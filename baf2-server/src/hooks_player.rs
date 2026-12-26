@@ -15,6 +15,9 @@ impl Baf2Engine {
         };
         let mut rt = self.runtime.lock().unwrap();
         rt.player_dims.insert(event.player, event.to.to_owned());
+        let ent_id = EntityRef::from(player).id();
+        rt.player_entity_ids.insert(ent_id, event.player);
+        self.staff.register_player_entity(ent_id, event.player);
         rt.extraction_channels.remove(&event.player);
         rt.last_pvp_zone.remove(&event.player);
         apply_dynamic_view_distance(host, &rt, player, event.to);
@@ -34,6 +37,15 @@ impl Baf2Engine {
         );
 
         if is_wilds_dimension(event.to) {
+            // Apply deferred Wilds sky-drop velocity AFTER Horizon's `Respawn` + `PlayerPosition`
+            // settle so `g.new_body(true)` never wipes our seamless downward plunge velocity!
+            if let Some(vy) = rt
+                .wilds
+                .as_mut()
+                .and_then(|w| w.take_pending_entry_velocity(event.player))
+            {
+                let _ = player.set_velocity(host, [0.0, vy, 0.0]);
+            }
             let bpos = [
                 pos[0].floor() as i32,
                 pos[1].floor() as i32,
@@ -360,8 +372,9 @@ impl Baf2Engine {
             let mut rt = self.runtime.lock().unwrap();
             rt.player_home_island
                 .insert(event.player, isl.island_id.clone());
-            rt.player_entity_ids
-                .insert(EntityRef::from(player).id(), event.player);
+            let ent_id = EntityRef::from(player).id();
+            rt.player_entity_ids.insert(ent_id, event.player);
+            self.staff.register_player_entity(ent_id, event.player);
 
             let pending_uid = landing_on_home_island.then_some(event.player);
             let (slot, catchup) = match rt
@@ -438,7 +451,7 @@ impl Baf2Engine {
         let (spawn_dim, target, spawn_rot) = match login_plan {
             LoginPlan::CombatLogHub => {
                 toast_msg =
-                    "[PvP] Déconnexion en combat : retour au Hub + verrouillage The Wilds (15s), aucun item perdu."
+                    "[PvP] Déconnexion en combat : retour au Hub + verrouillage The Wilds / /back (60s), aucun item perdu."
                         .to_owned();
                 (DIM_HUB.to_owned(), HOME_POS, [180.0f32, 10.0f32])
             }
@@ -806,8 +819,9 @@ impl Baf2Engine {
             rt.player_dims.insert(event.player, spawn_dim.to_owned());
             rt.social.load_ignored(event.player, db_ignores);
             if combat_log_penalty {
-                let until = rt.tick.saturating_add(PVP_COMBAT_TAG_TICKS);
+                let until = rt.tick.saturating_add(PVP_COMBAT_LOG_LOCK_TICKS);
                 rt.wilds_entry_cooldown_until.insert(event.player, until);
+                rt.back_pvp_lock_until.insert(event.player, until);
             }
             rt.player_achievements.insert(event.player, db_achievements);
             rt.sky_charges.entry(event.player).or_insert(20);
@@ -815,6 +829,8 @@ impl Baf2Engine {
             rt.player_dynamic_view
                 .insert(event.player, db_prefs.dynamic_render_distance);
             rt.player_auto_step.insert(event.player, db_prefs.auto_step);
+            rt.player_wilds_minimap_mode
+                .insert(event.player, db_prefs.wilds_minimap_mode.min(2));
 
             // Reconcile durable SQLite `player_prefs` <-> legacy `PersistedState` sets seamlessly
             let tut_mem = rt.persisted.tutorial_dismissed.contains(&event.player);
@@ -891,7 +907,7 @@ impl Baf2Engine {
         // P0-26: Restore any death-saved items persisted across a crash/restart!
         if let Some((_, items)) = persisted_death_restore {
             for it in items {
-                let _ = give_item(host, player, &it.item_id, it.count);
+                give_carried_item(host, player, &it);
             }
             let _ = player.tell(
                 host,
@@ -916,11 +932,20 @@ impl Baf2Engine {
         rt.last_hud_sent.remove(&event.player);
         grant_modded_achievement(host, level, &mut rt, player, "baf2:first_island");
         set_toast(&mut rt, event.player, toast_msg);
-        // Once per player and per server start, which is when a release brings new notes.
-        if let Some(note) = community::patch_note_to_announce(latest_patch_note(), world_db::unix_now())
-            && rt.patch_note_hinted.insert(event.player)
-        {
-            let _ = player.tell(host, chat_text::patch_note_card(note));
+        // Once per player per new patch note (persisted in SQLite `player_prefs` so restarts
+        // never re-spam returning players), localized in the player's own client language.
+        if let Some(note) = community::patch_note_to_announce(latest_patch_note(), world_db::unix_now()) {
+            let unseen_in_db = shared_world_db()
+                .and_then(|db| db.get_last_seen_patch_note_id(&uuid_dashed).ok())
+                .map(|seen| seen != note.id)
+                .unwrap_or(true);
+            if unseen_in_db && rt.patch_note_hinted.insert(event.player) {
+                let is_fr = rt.player_is_french.get(&event.player).copied().unwrap_or(true);
+                if let Some(db) = shared_world_db() {
+                    let _ = db.set_last_seen_patch_note_id(&uuid_dashed, note.id);
+                }
+                let _ = player.tell(host, chat_text::patch_note_card(note, is_fr));
+            }
         }
         // Deliver any durable post-reset/restore notice once to returning players who were offline!
         let now_unix = world_db::unix_now();
@@ -1014,8 +1039,9 @@ impl Baf2Engine {
             rt.last_location_checkpoints.remove(&event.player);
             rt.pvp_combat_tag_until.remove(&event.player);
             rt.extraction_channels.remove(&event.player);
-            rt.player_entity_ids
-                .insert(EntityRef::from(player).id(), event.player);
+            let ent_id = EntityRef::from(player).id();
+            rt.player_entity_ids.insert(ent_id, event.player);
+            self.staff.register_player_entity(ent_id, event.player);
             let slot = rt.slot_for_player(event.player);
             let spawn = slot.spawn_pos();
             let _ = EntityRef::from(player).teleport_to_level(host, DIM_ISLANDS, spawn, Some([180.0, 10.0]));
@@ -1049,7 +1075,7 @@ impl Baf2Engine {
                 && let Ok(Some((was_pvp, items))) = db.take_pending_death_restore(&uuid_dashed)
             {
                 for it in items {
-                    let _ = give_item(host, player, &it.item_id, it.count);
+                    give_carried_item(host, player, &it);
                 }
                 let msg = if was_pvp {
                     "[PvP] Outils moddés restaurés après redémarrage."
@@ -1234,11 +1260,55 @@ impl Baf2Engine {
         if event.kind == "minecraft:player" {
             if let Some(uuid) = rt.player_entity_ids.get(&event.entity).copied()
                 && let Some(player) = host.player(uuid)
-                && is_wilds_dimension(&player_dim_id(&*host, player))
             {
-                let lost = rt.wilds_expedition.died(uuid);
-                if lost > 0 {
-                    let _ = player.tell(host, Text::literal(wilds_expedition::streak_lost_message(lost)));
+                // Save death position for `/back` and enforce 90s anti-revenge lock on PvP deaths!
+                self.record_back_location(&*host, &mut rt, player, true);
+                let killer_is_player = [event.source.causing, event.source.direct]
+                    .into_iter()
+                    .filter(|&id| id > 0)
+                    .any(|id| {
+                        rt.player_entity_ids
+                            .get(&(id as u32))
+                            .is_some_and(|&ku| ku != uuid)
+                    });
+                let was_combat_tagged = rt.pvp_combat_remaining_secs(uuid) > 0;
+                if killer_is_player || was_combat_tagged {
+                    let until = rt.tick.saturating_add(PVP_BACK_REVENGE_LOCK_TICKS);
+                    rt.back_pvp_lock_until.insert(uuid, until);
+                }
+
+                let dim = player_dim_id(&*host, player);
+                if is_wilds_dimension(&dim) {
+                    let lost = rt.wilds_expedition.died(uuid);
+                    if lost > 0 {
+                        let _ = player.tell(host, Text::literal(wilds_expedition::streak_lost_message(lost)));
+                    }
+                    if let Some(pos) = EntityRef::from(player).position(&*host) {
+                        let bpos = [
+                            pos[0].floor() as i32,
+                            pos[1].floor() as i32,
+                            pos[2].floor() as i32,
+                        ];
+                        let seed = rt.wilds_seed();
+                        rt.player_wilds_death_pos.insert(uuid, (seed, bpos));
+                        rt.player_wilds_waypoint.insert(
+                            uuid,
+                            (
+                                seed,
+                                WildsWaypointSync {
+                                    kind: WildsWaypointKind::Death,
+                                    target: [
+                                        f64::from(bpos[0]) + 0.5,
+                                        f64::from(bpos[1]) + 0.5,
+                                        f64::from(bpos[2]) + 0.5,
+                                    ],
+                                    label: "Dernière mort".to_owned(),
+                                    accent_argb: 0xFFEF4444,
+                                },
+                            ),
+                        );
+                        let _ = player.tell(host, chat_text::wilds_death_waypoint_line(bpos));
+                    }
                 }
             }
             return Flow::Continue;
@@ -1363,6 +1433,7 @@ impl Baf2Engine {
             // P0-26: Detect PvP combat-log BEFORE clearing `pvp_combat_tag_until`!
             logged_out_in_combat = rt.pvp_combat_remaining_secs(event.player) > 0;
             rt.physics_applied.remove(&event.player);
+            rt.nova_sight.remove(&event.player);
             rt.last_pvp_zone.remove(&event.player);
             rt.player_dims.remove(&event.player);
             rt.player_home_island.remove(&event.player);
@@ -1375,7 +1446,14 @@ impl Baf2Engine {
             rt.player_skyfall_reveal.remove(&event.player);
             rt.player_achievements.remove(&event.player);
             rt.player_achievement_toast.remove(&event.player);
+            rt.player_is_french.remove(&event.player);
             rt.player_wilds_biomes_seen.remove(&event.player);
+            rt.player_wilds_wonders_seen.remove(&event.player);
+            rt.player_wilds_death_pos.remove(&event.player);
+            rt.player_wilds_waypoint.remove(&event.player);
+            rt.player_wilds_minimap_mode.remove(&event.player);
+            rt.back_locations.remove(&event.player);
+            rt.back_pvp_lock_until.remove(&event.player);
             rt.social.clear_player(event.player);
             rt.security.clear_player(event.player);
             rt.ore_scans.remove(&event.player);
@@ -1560,9 +1638,13 @@ impl Baf2Engine {
             epos[1].floor() as i32,
             epos[2].floor() as i32,
         ];
-        if let Ok(rt) = self.runtime.try_lock()
-            && self.can_edit_pos_with_rt(&*host, level, &rt, player, bp).is_err()
-        {
+        // What lies on an island belongs to its members, whoever dropped it. When the runtime is busy
+        // the answer is no as well: the game asks again on the next tick the player stands there.
+        let allowed = self
+            .runtime
+            .try_lock()
+            .is_ok_and(|rt| self.can_edit_pos_with_rt(&*host, level, &rt, player, bp).is_ok());
+        if !allowed {
             *event.can_pickup = TriState::False;
         }
     }
@@ -1572,12 +1654,15 @@ impl Baf2Engine {
         host: &mut dyn ServerHost,
         event: &mut ClientInformationUpdatedEvent<'_>,
     ) {
-        if let Some(player) = host.player(event.player)
-            && let Ok(rt) = self.runtime.try_lock()
-            && rt.is_dynamic_view_enabled(event.player)
-        {
-            let dim_id = player_dim_id(&*host, player);
-            apply_dynamic_view_distance(host, &rt, player, &dim_id);
+        let is_fr = event.new.language.to_ascii_lowercase().starts_with("fr");
+        if let Ok(mut rt) = self.runtime.try_lock() {
+            rt.player_is_french.insert(event.player, is_fr);
+            if let Some(player) = host.player(event.player)
+                && rt.is_dynamic_view_enabled(event.player)
+            {
+                let dim_id = player_dim_id(&*host, player);
+                apply_dynamic_view_distance(host, &rt, player, &dim_id);
+            }
         }
     }
 
@@ -1651,13 +1736,16 @@ impl Baf2Engine {
         self.staff.on_login_profile(event.player, event.properties);
     }
 
-    /// The name in chat lines, join, leave and death messages, in the colour its player picked.
+    /// The name in chat lines, join, leave and death messages, clickable for `/profile <name>`
+    /// (Shift+click `@<name> `) and painted in the colour its player picked.
     pub(crate) fn hook_player_name_format(
         &self,
         _: &dyn mod_api::LoopContext,
         event: &mut mod_api::PlayerNameFormatEvent<'_>,
     ) {
-        chat_text::restyle_display_name(&event.username.plain(), event.displayname);
+        let uname = event.username.plain();
+        chat_text::apply_player_profile_click(&uname, event.displayname);
+        chat_text::restyle_display_name(&uname, event.displayname);
     }
 
     pub(crate) fn hook_server_chat(&self, host: &mut dyn ServerHost, event: &mut mod_api::ServerChatEvent<'_>) -> Flow {
@@ -1694,9 +1782,50 @@ impl Baf2Engine {
             event.cancelled = true;
             return Flow::Cancel;
         }
+        let visible_online: Vec<(PlayerRef, String)> = host
+            .players()
+            .server_players()
+            .into_iter()
+            .filter_map(|p| {
+                if !role.is_staff() && self.staff.is_vanished(p.uuid()) {
+                    return None;
+                }
+                let pname = p.name(&*host)?;
+                Some((p, pname))
+            })
+            .collect();
+        let online_names: Vec<String> = visible_online.iter().map(|(_, n)| n.clone()).collect();
         let color = chat_text::look_of(event.username).text;
-        if let Some(text) = chat_text::player_text(event.raw_text, color, role.is_staff()) {
+        let (styled, mentioned) = chat_text::style_player_message_with_mentions(
+            event.raw_text,
+            color,
+            role.is_staff(),
+            &online_names,
+        );
+        if let Some(text) = styled {
             *event.message = text;
+        }
+        if !mentioned.is_empty() {
+            let rt_opt = self.runtime.try_lock().ok();
+            for mname in &mentioned {
+                if let Some((tp, _)) = visible_online
+                    .iter()
+                    .find(|(p, n)| p.uuid() != event.player && n.eq_ignore_ascii_case(mname))
+                {
+                    let ignored = rt_opt
+                        .as_ref()
+                        .is_some_and(|rt| rt.social.is_ignoring(tp.uuid(), event.player));
+                    if !ignored {
+                        let _ = tp.play_sound(
+                            host,
+                            "minecraft:entity.experience_orb.pickup",
+                            SoundSource::Players,
+                            0.35,
+                            1.4,
+                        );
+                    }
+                }
+            }
         }
         Flow::Continue
     }

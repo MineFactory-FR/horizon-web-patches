@@ -1,5 +1,169 @@
+diff --git a/crates/horizon-client-render/Cargo.toml b/crates/horizon-client-render/Cargo.toml
+index a053809..906fa12 100644
+--- a/crates/horizon-client-render/Cargo.toml
++++ b/crates/horizon-client-render/Cargo.toml
+@@ -83,6 +83,8 @@ audio = ["dep:cpal"]
+ test-support = []
+ # The `scene_replay` example's allocator counts allocations (horizon-threads' `alloc-count`).
+ alloc-count = ["horizon-threads/alloc-count"]
++# Tier 2 browser fallback (ADR-0019): WebGL2 backend via wgpu-hal GLES + Naga GLSL ES 3.00 output.
++webgl-tier2 = ["wgpu/webgl", "naga/glsl-out", "horizon-os/browser-client"]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/horizon-client-render/src/assets.rs b/crates/horizon-client-render/src/assets.rs
+index 763accc..2a677a8 100644
+--- a/crates/horizon-client-render/src/assets.rs
++++ b/crates/horizon-client-render/src/assets.rs
+@@ -209,11 +209,19 @@ impl SpritePixels {
+         let job = move || {
+             let raw = store.raw.lock().unwrap_or_else(|e| e.into_inner()).clone();
+             if let Some(raw) = raw {
+-                let _ = store.packed.set(lz4_flex::compress_prepend_size(&raw));
++                let mut compressed = lz4_flex::compress_prepend_size(&raw);
++                compressed.shrink_to_fit();
++                let _ = store.packed.set(compressed);
+                 // `get` reads the compressed copy from here on.
+                 *store.raw.lock().unwrap_or_else(|e| e.into_inner()) = None;
+             }
+         };
++        #[cfg(target_arch = "wasm32")]
++        {
++            job();
++            return;
++        }
++        #[allow(unreachable_code)]
+         let fallback = job.clone();
+         if horizon_os::thread::Builder::new()
+             .name("Sprite packing".into())
+diff --git a/crates/horizon-client-render/src/audio.rs b/crates/horizon-client-render/src/audio.rs
+index a6b680c..0cb65e0 100644
+--- a/crates/horizon-client-render/src/audio.rs
++++ b/crates/horizon-client-render/src/audio.rs
+@@ -1013,12 +1013,27 @@ impl Backend for MixerBackend {
+             let (namespace, path) = sound.path();
+             let file = Resource::file(self.root.clone(), format!("assets/{namespace}/{path}"));
+             // A streamed sound loops by restarting its stream.
+-            let mixer = self.mixer.clone();
+-            horizon_os::thread::spawn(move || {
+-                let samples = decode(&file).map(|(s, r, c)| (Arc::new(s), r, c));
+-                attach(&mixer, channel, samples, looping);
+-            });
+-            return;
++            #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++            {
++                // Single-thread web tier (Tier 2): never panic trying to spawn a worker and do
++                // not block the main thread decoding multi-megabyte streamed music tracks.
++                let _ = (channel, file, looping);
++                return;
++            }
++            #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
++            {
++                let mixer = self.mixer.clone();
++                if let Err(e) = horizon_os::thread::Builder::new()
++                    .name("sound stream".into())
++                    .spawn(move || {
++                        let samples = decode(&file).map(|(s, r, c)| (Arc::new(s), r, c));
++                        attach(&mixer, channel, samples, looping);
++                    })
++                {
++                    log::debug!("Horizon: streamed sound skipped (cannot spawn thread): {e}");
++                }
++                return;
++            }
+         }
+         let key = crate::sound_events::normalize_cow(&sound.location);
+         let cached = lock(&self.cache).ok().and_then(|mut c| c.get(key.as_ref()));
+@@ -1029,34 +1044,60 @@ impl Backend for MixerBackend {
+         let (namespace, path) = sound.path();
+         let file = Resource::file(self.root.clone(), format!("assets/{namespace}/{path}"));
+         let key = key.into_owned();
+-        let decoder = self.decoder.get_or_insert_with(|| {
+-            let (send, receive) = std::sync::mpsc::channel::<Decode>();
+-            let (mixer, cache) = (self.mixer.clone(), self.cache.clone());
+-            horizon_os::thread::Builder::new()
+-                .name("sound decoder".into())
+-                .spawn(move || {
+-                    for job in receive {
+-                        // Queued twice before the first decode finished.
+-                        let cached = lock(&cache).ok().and_then(|mut c| c.get(&job.key));
+-                        let samples = cached.unwrap_or_else(|| {
+-                            let samples = decode(&job.file).map(|(s, r, c)| (Arc::new(s), r, c));
+-                            if let Ok(mut c) = lock(&cache) {
+-                                c.insert(job.key, samples.clone());
+-                            }
+-                            samples
+-                        });
+-                        attach(&mixer, job.channel, samples, job.looping);
++        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
++        {
++            // Single-thread web tier (Tier 2): decode short UI/SFX clips inline and cache them
++            // directly instead of spawning an unsupported decoder thread.
++            let samples = decode(&file).map(|(s, r, c)| (Arc::new(s), r, c));
++            if let Ok(mut c) = lock(&self.cache) {
++                c.insert(key, samples.clone());
++            }
++            attach(&self.mixer, channel, samples, looping);
++            return;
++        }
++        #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
++        {
++            if self.decoder.is_none() {
++                let (send, receive) = std::sync::mpsc::channel::<Decode>();
++                let (mixer, cache) = (self.mixer.clone(), self.cache.clone());
++                match horizon_os::thread::Builder::new()
++                    .name("sound decoder".into())
++                    .spawn(move || {
++                        for job in receive {
++                            // Queued twice before the first decode finished.
++                            let cached = lock(&cache).ok().and_then(|mut c| c.get(&job.key));
++                            let samples = cached.unwrap_or_else(|| {
++                                let samples =
++                                    decode(&job.file).map(|(s, r, c)| (Arc::new(s), r, c));
++                                if let Ok(mut c) = lock(&cache) {
++                                    c.insert(job.key, samples.clone());
++                                }
++                                samples
++                            });
++                            attach(&mixer, job.channel, samples, job.looping);
++                        }
++                    }) {
++                    Ok(_) => self.decoder = Some(send),
++                    Err(e) => {
++                        log::debug!("Horizon: sound decoder falling back to inline decode: {e}");
++                        let samples = decode(&file).map(|(s, r, c)| (Arc::new(s), r, c));
++                        if let Ok(mut c) = lock(&self.cache) {
++                            c.insert(key, samples.clone());
++                        }
++                        attach(&self.mixer, channel, samples, looping);
++                        return;
+                     }
+-                })
+-                .expect("sound decoder thread");
+-            send
+-        });
+-        let _ = decoder.send(Decode {
+-            key,
+-            file,
+-            channel,
+-            looping,
+-        });
++                }
++            }
++            if let Some(decoder) = &self.decoder {
++                let _ = decoder.send(Decode {
++                    key,
++                    file,
++                    channel,
++                    looping,
++                });
++            }
++        }
+     }
+     /// `alSourceStop`: any state becomes stopped, an initial source too (a
+     /// sound still decoding then never starts).
 diff --git a/crates/horizon-client-render/src/chat.rs b/crates/horizon-client-render/src/chat.rs
-index 4100296..de579bc 100644
+index 4100296..ca9a09d 100644
 --- a/crates/horizon-client-render/src/chat.rs
 +++ b/crates/horizon-client-render/src/chat.rs
 @@ -778,6 +778,13 @@ impl Chat {
@@ -16,11 +180,832 @@ index 4100296..de579bc 100644
      /// `ChatComponent.addRecentChat`: a command also goes to the saved history.
      #[horizon_mod_api_macros::replaceable]
      pub fn add_recent(&mut self, message: &str) {
+@@ -1185,6 +1192,185 @@ impl Chat {
+         }
+         None
+     }
++    /// Normalized `[x0, y0, x1, y1]` (`0.0..=1.0`) hit boxes for every currently visible
++    /// clickable component (`ClickEvent`) drawn in unfocused HUD chat mode (`Screen::Playing`).
++    /// Returns an empty `Vec` with zero extra allocations when no visible HUD line has click events.
++    pub fn visible_hud_click_rects(
++        &self,
++        font: &crate::font::Font,
++        width: f32,
++        height: i32,
++        ticks: f32,
++        offset: [f32; 2],
++    ) -> Vec<[f32; 4]> {
++        let total = self.lines.len();
++        if total == 0 || width <= 1.0 || height <= 1 {
++            return Vec::new();
++        }
++        let o = &self.options;
++        let scale = o.scale as f32;
++        if scale <= 0.0 {
++            return Vec::new();
++        }
++        let visible = total
++            .saturating_sub(self.scroll)
++            .min(self.lines_per_page(false));
++        if visible == 0 {
++            return Vec::new();
++        }
++        let fade_ticks = if self.smooth { ticks } else { ticks.floor() };
++        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
++        let entry_height = o.line_height();
++        let inv_w = 1.0 / width;
++        let inv_h = 1.0 / (height as f32);
++        let pad_x = 3.5 * scale;
++        let pad_y = 2.5 * scale;
++        let mut rects: Vec<[f32; 4]> = Vec::new();
++
++        for i in 0..visible {
++            let line = &self.lines[i + self.scroll];
++            let alpha = time_alpha(fade_ticks, line.added);
++            if alpha <= 0.05 {
++                continue;
++            }
++            let content = line.content.resolve_legacy();
++            if !content.spans.iter().any(|s| s.click_event().is_some()) {
++                continue;
++            }
++            let slide = if self.smooth {
++                let t = ((ticks - line.added as f32) / INTRO_TICKS).clamp(0.0, 1.0);
++                let eased = 1.0 - (1.0 - t) * (1.0 - t);
++                (eased - 1.0) * INTRO_WIDTH
++            } else {
++                0.0
++            };
++            let bottom = chat_bottom - i as i32 * entry_height;
++            let top = bottom - entry_height;
++            let gy0 = (offset[1] + (top as f32) * scale - pad_y).clamp(0.0, height as f32);
++            let gy1 = (offset[1] + (bottom as f32) * scale + pad_y).clamp(0.0, height as f32);
++            let mut cursor_x = 0.0f32;
++            let mut open_rect: Option<[f32; 4]> = None;
++            for span in &content.spans {
++                let mut span_w = 0.0f32;
++                for c in span.text.chars() {
++                    span_w += font.advance(c, &span.style);
++                }
++                if span.click_event().is_some() && span_w > 0.5 {
++                    let gx0 = (offset[0] + (4.0 + slide + cursor_x) * scale - pad_x)
++                        .clamp(0.0, width);
++                    let gx1 = (offset[0] + (4.0 + slide + cursor_x + span_w) * scale + pad_x)
++                        .clamp(0.0, width);
++                    let r = [gx0 * inv_w, gy0 * inv_h, gx1 * inv_w, gy1 * inv_h];
++                    if let Some(prev) = open_rect.as_mut() {
++                        if r[0] <= prev[2] + (2.0 * scale * inv_w) {
++                            prev[2] = prev[2].max(r[2]);
++                        } else {
++                            rects.push(*prev);
++                            *prev = r;
++                        }
++                    } else {
++                        open_rect = Some(r);
++                    }
++                } else if let Some(prev) = open_rect.take() {
++                    rects.push(prev);
++                }
++                cursor_x += span_w;
++            }
++            if let Some(prev) = open_rect {
++                rects.push(prev);
++            }
++        }
++        rects
++    }
++    /// Resolves a currently visible clickable component (`ClickEvent`) in unfocused HUD chat
++    /// mode (`Screen::Playing`) at GUI-space `(gui_x, gui_y)`, with touch-friendly tolerance so
++    /// mobile/tablet players can tap `[✓ Accepter]` / `[✕ Refuser]` / links without opening chat.
++    pub fn visible_hud_style_at(
++        &self,
++        font: &crate::font::Font,
++        height: i32,
++        ticks: f32,
++        gui_x: f64,
++        gui_y: f64,
++        offset: [f32; 2],
++    ) -> Option<crate::text::Style> {
++        let total = self.lines.len();
++        if total == 0 || height <= 1 {
++            return None;
++        }
++        let o = &self.options;
++        let scale = o.scale as f32;
++        if scale <= 0.0 {
++            return None;
++        }
++        let visible = total
++            .saturating_sub(self.scroll)
++            .min(self.lines_per_page(false));
++        let fade_ticks = if self.smooth { ticks } else { ticks.floor() };
++        let chat_bottom = hud_layout::floor((height - 40) as f32 / scale);
++        let entry_height = o.line_height();
++        let lx = (gui_x - f64::from(offset[0])) / f64::from(scale) - 4.0;
++        let ly = (gui_y - f64::from(offset[1])) / f64::from(scale);
++
++        let mut best: Option<(f64, crate::text::Style)> = None;
++        for i in 0..visible {
++            let line = &self.lines[i + self.scroll];
++            if time_alpha(fade_ticks, line.added) <= 0.05 {
++                continue;
++            }
++            let bottom = f64::from(chat_bottom - i as i32 * entry_height);
++            let top = bottom - f64::from(entry_height);
++            let dy = if ly < top {
++                top - ly
++            } else if ly > bottom {
++                ly - bottom
++            } else {
++                0.0
++            };
++            if dy > 3.0 {
++                continue;
++            }
++            let slide = if self.smooth {
++                let t = ((ticks - line.added as f32) / INTRO_TICKS).clamp(0.0, 1.0);
++                let eased = 1.0 - (1.0 - t) * (1.0 - t);
++                f64::from((eased - 1.0) * INTRO_WIDTH)
++            } else {
++                0.0
++            };
++            let content = line.content.resolve_legacy();
++            let mut cursor_x = 0.0f64;
++            for span in &content.spans {
++                let mut span_w = 0.0f64;
++                for c in span.text.chars() {
++                    span_w += f64::from(font.advance(c, &span.style));
++                }
++                if let Some(click) = span.click_event() {
++                    let sx0 = slide + cursor_x;
++                    let sx1 = sx0 + span_w;
++                    let dx = if lx < sx0 {
++                        sx0 - lx
++                    } else if lx > sx1 {
++                        lx - sx1
++                    } else {
++                        0.0
++                    };
++                    if dx <= 4.0 {
++                        let dist2 = dx * dx + dy * dy;
++                        let mut style = span.style.clone();
++                        style.click = Some(click.clone());
++                        if dist2 == 0.0 {
++                            return Some(style);
++                        }
++                        if best.as_ref().is_none_or(|(b, _)| dist2 < *b) {
++                            best = Some((dist2, style));
++                        }
++                    }
++                }
++                cursor_x += span_w;
++            }
++        }
++        best.map(|(_, style)| style)
++    }
+     /// `DrawingFocusedGraphicsAccess.handleTag` and `handleTagIcon` with the
+     /// cursor at GUI position `(x, y)` while chat is focused: the tooltip of
+     /// the tag under it (its bar, or its icon) and the icons to draw, those
+@@ -1629,6 +1815,27 @@ impl ChatScreen {
+         self.input.set_value(m, command);
+         self.edited(m, c);
+     }
++    /// Opens suggestions immediately for an explicit initial prefix (such as `/` or `/msg Foo `).
++    pub fn enable_initial_suggestions(&mut self, m: &Measure, c: &Commands) {
++        self.allow_suggestions = true;
++        self.is_draft = false;
++        self.update_command_info(m, c);
++    }
++    /// Dynamically adjusts the chat screen's effective bottom edge (e.g. when a mobile virtual
++    /// keyboard rises or closes) without wiping input state, cursor, draft, or command history.
++    pub fn set_bottom_height(&mut self, m: &Measure, c: &Commands, width: i32, height: i32) {
++        if self.layout != SuggestLayout::CHAT || (width, height) == (self.width, self.height) {
++            return;
++        }
++        let had_suggestions = self.suggestions.is_some();
++        self.width = width;
++        self.height = height;
++        self.input.y = height - 12;
++        self.input.width = (width - 4).max(32);
++        if had_suggestions || (self.allow_suggestions && self.auto_suggestions) {
++            self.update_command_info(m, c);
++        }
++    }
+     /// `ChatScreen.resize`: a new screen with the current text, still a draft
+     /// while it has not been edited (`ChatScreen.resize` keeps the field).
+     pub fn resize(&mut self, m: &Measure, c: &Commands, width: i32, height: i32) {
+@@ -1741,10 +1948,17 @@ impl ChatScreen {
+             }
+         } else if !command.chars().all(char::is_whitespace) {
+             let partial = &command[..cursor_b];
+-            let mut builder = SuggestionsBuilder::new(partial, last_word_index(partial));
++            let word_start = last_word_index(partial);
++            let mut builder = SuggestionsBuilder::new(partial, word_start);
+             // ClientSuggestionProvider.getCustomTabSuggestions: the players
+-            // and the server's custom chat completions.
++            // and the server's custom chat completions, plus `@Player` mentions.
+             builder.suggest_matching(c.registries.custom_tab_suggestions());
++            if partial[word_start..].starts_with('@') {
++                for player in &c.registries.players {
++                    let mention = format!("@{player}");
++                    builder.suggest_matching([mention.as_str()]);
++                }
++            }
+             let (range, list) = merge_suggestions(partial, builder.out);
+             self.awaiting = None;
+             self.pending = Some((range.0, list));
+@@ -1993,9 +2207,13 @@ impl ChatScreen {
+         }
+         l.current = i as usize;
+         let applied = l.list[l.current].apply(&l.original);
+-        self.input.suggestion = applied
+-            .strip_prefix(self.input.value.as_str())
+-            .map(str::to_owned);
++        let cur = self.input.value.as_str();
++        self.input.suggestion = applied.strip_prefix(cur).map(str::to_owned).or_else(|| {
++            (applied.len() > cur.len()
++                && applied.is_char_boundary(cur.len())
++                && applied[..cur.len()].eq_ignore_ascii_case(cur))
++            .then(|| applied[cur.len()..].to_owned())
++        });
+         if l.last_narrated != l.current as isize {
+             horizon_narrator::say_system_now(&l.narration_message().plain());
+         }
+diff --git a/crates/horizon-client-render/src/chat_tests.rs b/crates/horizon-client-render/src/chat_tests.rs
+index 8c69576..b92ca6e 100644
+--- a/crates/horizon-client-render/src/chat_tests.rs
++++ b/crates/horizon-client-render/src/chat_tests.rs
+@@ -1616,3 +1616,24 @@ fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
+     assert!(over_100, "one message must wrap into more than 100 lines");
+     assert!((2..100).contains(&few_lines), "got {few_lines}");
+ }
++
++#[test]
++fn uppercase_command_prefix_shows_ghost_preview_and_tab_lowercases() {
++    use winit::keyboard::KeyCode as K;
++    let font = font();
++    let m = Measure(&font);
++    let registries = Registries::default();
++    let c = Commands {
++        dispatcher: crate::command::vanilla::game_dispatcher(),
++        registries: &registries,
++    };
++    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
++    screen.type_text(&m, &c, "/HE");
++    assert!(
++        shown(&screen).iter().any(|s| *s == "help"),
++        "expected `help` suggestion for `/HE`, got {:?}",
++        shown(&screen)
++    );
++    screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
++    assert_eq!(screen.value(), "/help");
++}
+diff --git a/crates/horizon-client-render/src/dynamic_resolution.rs b/crates/horizon-client-render/src/dynamic_resolution.rs
+index 49f6032..5a0a4f8 100644
+--- a/crates/horizon-client-render/src/dynamic_resolution.rs
++++ b/crates/horizon-client-render/src/dynamic_resolution.rs
+@@ -1,17 +1,20 @@
+ //! Dynamic Resolution: the world's resolution scale follows the GPU's frame time toward a target
+ //! frame rate, between the Resolution Scale setting (the floor) and 100%.
+ //!
+-//! The setting is the lowest scale the player accepts; where the GPU has room for more, the
+-//! scale rises toward 100% a step at a time, and falls back toward the floor where frames take
+-//! longer than the target allows. A verdict is the median GPU time of a window of frames, which
+-//! a few slow frames (a chunk load) don't move, and a step up is taken only when the frame would
+-//! still fit if its cost grew with the pixels: most of a frame doesn't, so it errs toward
+-//! staying.
++//! The setting is the lowest scale the player accepts (`floor`). On standard hardware (`floor > 55`),
++//! rendering starts crisp at 100% and steps down smoothly toward `floor` whenever frames exceed the
++//! target budget, then climbs back toward 100% when headroom returns. On ultra-low/software profiles
++//! (`floor <= 55`), rendering starts directly at `floor` to protect startup frame times.
++//!
++//! A verdict is the median GPU time of a window of frames, which a few slow frames (a chunk load)
++//! don't move. Where GPU timestamps are unavailable (e.g. Safari/Firefox WebGPU without
++//! `timestamp-query`), whole-frame durations drive downward scaling AND cautious upward probes after
++//! sustained on-budget windows with CPU headroom, guarded by exponential backoff on rejection so the
++//! scale never oscillates.
+ //!
+ //! Each change has a price: new render targets, and history that starts over (TAA, and a
+ //! shader pack's own: its denoised light, reflections and accumulation). So a shader pack gets
+-//! the gentle pace (long windows, big steps, a long rest after each change): walking from a
+-//! heavy scene to a light one changes the scale once, not every few frames. Without a pack the
++//! the gentle pace (long windows, big steps, a long rest after each change); without a pack the
+ //! quick pace follows the scene within a second.
+ //!
+ //! Nothing here draws or reads the GPU: the caller feeds it the frames and applies the scale it
+@@ -27,7 +30,7 @@ pub enum Pace {
+ }
+ 
+ impl Pace {
+-    /// Milliseconds of frames in one verdict.
++    /// Milliseconds of frames in one verdict (GPU-timed path).
+     fn window_ms(self) -> f64 {
+         match self {
+             Pace::Gentle => 3_000.0,
+@@ -35,13 +38,27 @@ impl Pace {
+         }
+     }
+     /// Milliseconds of frames after a change before the next verdict counts, while the new
+-    /// targets and the restarted history settle.
++    /// targets and the restarted history settle (GPU-timed path).
+     fn settle_ms(self) -> f64 {
+         match self {
+             Pace::Gentle => 8_000.0,
+             Pace::Quick => 1_000.0,
+         }
+     }
++    /// Milliseconds of frames in one verdict without GPU timestamps.
++    fn fallback_window_ms(self) -> f64 {
++        match self {
++            Pace::Gentle => 3_000.0,
++            Pace::Quick => 2_000.0,
++        }
++    }
++    /// Milliseconds of settle time after a change without GPU timestamps.
++    fn fallback_settle_ms(self) -> f64 {
++        match self {
++            Pace::Gentle => 8_000.0,
++            Pace::Quick => 3_000.0,
++        }
++    }
+     /// Percentage points per change.
+     fn step(self) -> u32 {
+         match self {
+@@ -51,11 +68,24 @@ impl Pace {
+     }
+ }
+ 
+-/// The frame is too slow when its GPU time passes the target's frame time by this share.
++/// The frame is too slow when its GPU (or frame) time passes the target's frame time by this share.
+ const DOWN_ABOVE: f32 = 1.05;
+-/// A step up is taken when the frame, its cost grown with the pixels, stays under this share.
++/// A step up is taken (with GPU timestamps) when the frame, its cost grown with the pixels, stays
++/// under this share of target.
+ const UP_BELOW: f32 = 0.95;
+-/// Timed frames a window needs for a verdict (a GPU without timestamps gives none).
++/// Without GPU timestamps, a frame counts as smoothly on-budget (including VSync/rAF-paced 60 Hz
++/// monitors at 16.67 ms) when its median stays within 3% of the target budget.
++const FALLBACK_ON_BUDGET: f32 = 1.03;
++/// Without GPU timestamps, require CPU time below this share of the target budget before probing
++/// resolution upward (avoids raising GPU load on CPU-bound scenes).
++const FALLBACK_CPU_HEADROOM: f32 = 0.75;
++/// Consecutive calm on-budget windows required before probing one step up without GPU timestamps.
++const FALLBACK_UP_STREAK: u8 = 3;
++/// Exponential backoff after a timestamp-less upward probe triggers an overload on the next verdict.
++const FALLBACK_UP_BACKOFF_MS: [f64; 3] = [30_000.0, 120_000.0, 300_000.0];
++/// Floor at or below which rendering starts directly at the floor (ultra-low / software fallback).
++const LOW_FLOOR_START: u32 = 55;
++/// Timed frames a window needs for a verdict.
+ const MIN_TIMED: usize = 8;
+ 
+ /// The scale in use and what it has measured since the last verdict.
+@@ -64,9 +94,20 @@ pub struct DynamicResolution {
+     gpu: Vec<f32>,
+     /// Whole-frame durations used only when the adapter provides no GPU timestamps.
+     frame_times: Vec<f32>,
++    /// CPU durations paired with `frame_times` for headroom checks without GPU timestamps.
++    cpu_times: Vec<f32>,
+     window_ms: f64,
+     since_change_ms: f64,
+-    /// The scale in use, in percent; `None` until the first change (the floor).
++    clock_ms: f64,
++    /// Consecutive calm windows in timestamp-less mode while below 100%.
++    calm_up_streak: u8,
++    /// Whether the most recent scale change was a timestamp-less upward probe.
++    last_step_fallback_up: bool,
++    /// Earliest `clock_ms` when another timestamp-less upward probe is allowed.
++    fallback_up_retry_at_ms: f64,
++    /// Consecutive failed upward probes without GPU timestamps.
++    fallback_up_rejects: usize,
++    /// The scale in use, in percent; `None` until the first change.
+     scale: Option<u32>,
+ }
+ 
+@@ -75,15 +116,34 @@ impl DynamicResolution {
+         Self::default()
+     }
+ 
+-    /// Back to the floor, with nothing measured (turned off, or the world changed).
++    /// Back to the initial scale, with nothing measured (turned off, or the world changed).
+     pub fn reset(&mut self) {
+         *self = Self::new();
+     }
+ 
++    /// Resets measurements and starts directly at `floor` (used after graphics device loss / OOM
++    /// recovery so the rebuilt renderer avoids immediately re-allocating a full-scale framebuffer).
++    pub fn start_at_floor(&mut self, floor: u32) {
++        *self = Self::new();
++        self.scale = Some(floor.clamp(25, 100));
++    }
++
++    /// Initial scale before any verdict: crisp 100% for normal floors (`> 55%`), or `floor`
++    /// directly for ultra-low/software fallback profiles (`<= 55%`).
++    fn initial_scale(floor: u32) -> u32 {
++        if floor <= LOW_FLOOR_START {
++            floor
++        } else {
++            floor.max(100)
++        }
++    }
++
+     /// The scale in use, in percent, for a Resolution Scale of `floor`: never below it, never
+     /// above 100% unless the floor itself is (then it is the floor).
+     pub fn scale(&self, floor: u32) -> u32 {
+-        self.scale.unwrap_or(floor).clamp(floor, floor.max(100))
++        self.scale
++            .unwrap_or_else(|| Self::initial_scale(floor))
++            .clamp(floor, floor.max(100))
+     }
+ 
+     /// One frame: its GPU time where its timestamps have arrived, and its whole time, in
+@@ -97,42 +157,87 @@ impl DynamicResolution {
+         target_fps: u32,
+         pace: Pace,
+     ) -> Option<u32> {
+-        self.window_ms += f64::from(frame_ms);
+-        self.since_change_ms += f64::from(frame_ms);
++        self.observe_frame(gpu_ms, None, frame_ms, floor, target_fps, pace)
++    }
++
++    /// Same as [`Self::observe`], also accepting the frame's CPU time (`cpu_ms`) so timestamp-less
++    /// upward probes require CPU headroom before raising resolution.
++    pub fn observe_frame(
++        &mut self,
++        gpu_ms: Option<f32>,
++        cpu_ms: Option<f32>,
++        frame_ms: f32,
++        floor: u32,
++        target_fps: u32,
++        pace: Pace,
++    ) -> Option<u32> {
++        if frame_ms.is_finite() && frame_ms > 0.0 {
++            self.window_ms += f64::from(frame_ms);
++            self.since_change_ms += f64::from(frame_ms);
++            self.clock_ms += f64::from(frame_ms);
++        }
+         if let Some(gpu) = gpu_ms {
+             self.gpu.push(gpu);
+             self.frame_times.clear();
++            self.cpu_times.clear();
+         } else if frame_ms.is_finite() && frame_ms > 0.0 {
+             self.frame_times.push(frame_ms);
++            if let Some(cpu) = cpu_ms.filter(|c| c.is_finite() && *c >= 0.0) {
++                self.cpu_times.push(cpu);
++            }
+         }
+         let has_gpu = self.gpu.len() >= MIN_TIMED;
+         let has_frame_fallback = !has_gpu && self.frame_times.len() >= MIN_TIMED;
+-        let active_pace = if has_gpu { pace } else { Pace::Gentle };
++        let window_target = if has_gpu {
++            pace.window_ms()
++        } else {
++            pace.fallback_window_ms()
++        };
++        let settle_target = if has_gpu {
++            pace.settle_ms()
++        } else {
++            pace.fallback_settle_ms()
++        };
+         // A window lasts its time and holds enough timed frames: a slow scene (or timestamps that
+         // arrive with gaps) keeps gathering past the time rather than starting over with too few,
+-        // which would never judge the scenes that most need a lower scale. Without GPU timestamps,
+-        // whole-frame times act as a gentle downward-only fallback.
+-        if self.window_ms < active_pace.window_ms() || (!has_gpu && !has_frame_fallback) {
++        // which would never judge the scenes that most need a lower scale.
++        if self.window_ms < window_target || (!has_gpu && !has_frame_fallback) {
+             return None;
+         }
+         self.window_ms = 0.0;
+-        let timed = if has_gpu {
++        let (timed, cpu_samples) = if has_gpu {
+             self.frame_times.clear();
+-            std::mem::take(&mut self.gpu)
++            self.cpu_times.clear();
++            (std::mem::take(&mut self.gpu), Vec::new())
+         } else {
+             self.gpu.clear();
+-            std::mem::take(&mut self.frame_times)
++            (
++                std::mem::take(&mut self.frame_times),
++                std::mem::take(&mut self.cpu_times),
++            )
+         };
+         // At or above 100% there is nothing to vary; a change still settling isn't judged yet.
+-        if floor >= 100 || self.since_change_ms < active_pace.settle_ms() {
++        if floor >= 100 || self.since_change_ms < settle_target {
+             return None;
+         }
+         let sample = median(timed);
+         let target = 1000.0 / target_fps.max(1) as f32;
+         let now = self.scale(floor);
++
+         let next = if sample > target * DOWN_ABOVE && now > floor {
+-            now.saturating_sub(active_pace.step()).max(floor)
++            self.calm_up_streak = 0;
++            if !has_gpu && self.last_step_fallback_up {
++                let wait = FALLBACK_UP_BACKOFF_MS
++                    [self.fallback_up_rejects.min(FALLBACK_UP_BACKOFF_MS.len() - 1)];
++                self.fallback_up_retry_at_ms = self.clock_ms + wait;
++                self.fallback_up_rejects = self.fallback_up_rejects.saturating_add(1);
++                self.last_step_fallback_up = false;
++            }
++            now.saturating_sub(pace.step()).max(floor)
+         } else if has_gpu && now < 100 {
++            self.calm_up_streak = 0;
++            self.last_step_fallback_up = false;
++            self.fallback_up_rejects = 0;
+             let up = (now + pace.step()).min(100);
+             let grown = (up as f32 / now as f32).powi(2);
+             if sample * grown < target * UP_BELOW {
+@@ -140,9 +245,43 @@ impl DynamicResolution {
+             } else {
+                 now
+             }
++        } else if !has_gpu && now < 100 {
++            let on_budget = sample <= target * FALLBACK_ON_BUDGET;
++            let cpu_ok = if cpu_samples.len() >= MIN_TIMED / 2 {
++                median(cpu_samples) < target * FALLBACK_CPU_HEADROOM
++            } else {
++                true
++            };
++            if on_budget && cpu_ok {
++                if self.last_step_fallback_up {
++                    // The previous upward probe held steady after settling: accept it.
++                    self.last_step_fallback_up = false;
++                    self.fallback_up_rejects = 0;
++                }
++                if self.clock_ms >= self.fallback_up_retry_at_ms {
++                    self.calm_up_streak = self.calm_up_streak.saturating_add(1);
++                    if self.calm_up_streak >= FALLBACK_UP_STREAK {
++                        self.calm_up_streak = 0;
++                        self.last_step_fallback_up = true;
++                        (now + pace.step().min(5)).min(100)
++                    } else {
++                        now
++                    }
++                } else {
++                    now
++                }
++            } else {
++                self.calm_up_streak = 0;
++                now
++            }
+         } else {
++            if !has_gpu && sample <= target * FALLBACK_ON_BUDGET {
++                self.last_step_fallback_up = false;
++                self.fallback_up_rejects = 0;
++            }
+             now
+         };
++
+         if next == now {
+             return None;
+         }
+@@ -182,20 +321,47 @@ mod tests {
+         answer
+     }
+ 
++    fn run_fallback(
++        d: &mut DynamicResolution,
++        ms: f64,
++        cpu: Option<f32>,
++        frame: f32,
++        floor: u32,
++        pace: Pace,
++    ) -> Option<u32> {
++        let mut answer = None;
++        let mut t = 0.0;
++        while t < ms {
++            if let Some(scale) = d.observe_frame(None, cpu, frame, floor, 60, pace) {
++                answer = Some(scale);
++            }
++            t += f64::from(frame);
++        }
++        answer
++    }
++
++    #[test]
++    fn normal_floor_starts_crisp_at_100_and_software_floor_starts_at_floor() {
++        let d = DynamicResolution::new();
++        assert_eq!(d.scale(70), 100);
++        assert_eq!(d.scale(75), 100);
++        assert_eq!(d.scale(50), 50);
++        assert_eq!(d.scale(55), 55);
++    }
++
+     #[test]
+-    fn it_starts_at_the_floor_and_climbs_while_there_is_room() {
++    fn it_climbs_from_low_floor_while_there_is_room() {
+         let mut d = DynamicResolution::new();
+-        assert_eq!(d.scale(70), 70);
++        assert_eq!(d.scale(50), 50);
+         // 8 ms of a 16.7 ms budget: room to grow, one step per window and settle.
+-        assert_eq!(run(&mut d, 1_200.0, 8.0, 8.0, 70, Pace::Quick), Some(75));
+-        assert_eq!(run(&mut d, 30_000.0, 8.0, 8.0, 70, Pace::Quick), Some(100));
+-        assert_eq!(d.scale(70), 100);
++        assert_eq!(run(&mut d, 1_200.0, 8.0, 8.0, 50, Pace::Quick), Some(55));
++        assert_eq!(run(&mut d, 40_000.0, 6.0, 6.0, 50, Pace::Quick), Some(100));
++        assert_eq!(d.scale(50), 100);
+     }
+ 
+     #[test]
+     fn a_slow_frame_steps_down_but_never_below_the_floor() {
+         let mut d = DynamicResolution::new();
+-        run(&mut d, 30_000.0, 8.0, 8.0, 70, Pace::Quick);
+         assert_eq!(d.scale(70), 100);
+         // 25 ms against 16.7: down a step at a time, to the floor and no further.
+         run(&mut d, 60_000.0, 25.0, 25.0, 70, Pace::Quick);
+@@ -205,7 +371,6 @@ mod tests {
+     #[test]
+     fn a_slow_scene_still_steps_down() {
+         let mut d = DynamicResolution::new();
+-        run(&mut d, 30_000.0, 8.0, 8.0, 70, Pace::Quick);
+         assert_eq!(d.scale(70), 100);
+         // 10 FPS: five frames in a 500 ms window, fewer than a verdict needs; the window keeps
+         // gathering until it has them.
+@@ -216,7 +381,10 @@ mod tests {
+     #[test]
+     fn a_frame_near_the_target_stays_put() {
+         let mut d = DynamicResolution::new();
+-        // 15 ms: under the target, but a step up (75 -> 80%) would make it 17 ms.
++        // Step down to 75% first, then hold near the target budget.
++        run(&mut d, 60_000.0, 25.0, 25.0, 75, Pace::Quick);
++        assert_eq!(d.scale(75), 75);
++        // 15 ms: under the target, but a step up (75 -> 80%) would make it 17.1 ms.
+         assert_eq!(run(&mut d, 60_000.0, 15.0, 16.0, 75, Pace::Quick), None);
+         assert_eq!(d.scale(75), 75);
+     }
+@@ -224,68 +392,108 @@ mod tests {
+     #[test]
+     fn the_gentle_pace_takes_big_steps_and_long_rests() {
+         let mut d = DynamicResolution::new();
+-        // The first window (3 s) can't count yet: a change rests 8 s, and the first counts
+-        // from the start.
+-        assert_eq!(run(&mut d, 7_000.0, 8.0, 8.0, 70, Pace::Gentle), None);
+-        assert_eq!(run(&mut d, 3_000.0, 8.0, 8.0, 70, Pace::Gentle), Some(80));
++        // Low floor (50%) starts at 50%; the first window (3 s) can't count yet: a change rests 8 s.
++        assert_eq!(run(&mut d, 7_000.0, 6.0, 8.0, 50, Pace::Gentle), None);
++        assert_eq!(run(&mut d, 3_000.0, 6.0, 8.0, 50, Pace::Gentle), Some(60));
+         // Then nothing for the 8 s rest.
+-        assert_eq!(run(&mut d, 7_000.0, 8.0, 8.0, 70, Pace::Gentle), None);
+-        assert_eq!(d.scale(70), 80);
++        assert_eq!(run(&mut d, 7_000.0, 6.0, 8.0, 50, Pace::Gentle), None);
++        assert_eq!(d.scale(50), 60);
+     }
+ 
+     #[test]
+-    fn nothing_changes_at_or_above_100_or_without_gpu_times() {
++    fn nothing_changes_at_or_above_100() {
+         let mut d = DynamicResolution::new();
+         assert_eq!(run(&mut d, 30_000.0, 30.0, 30.0, 100, Pace::Quick), None);
+         assert_eq!(d.scale(120), 120);
++    }
++
++    #[test]
++    fn reset_goes_back_to_initial_scale() {
+         let mut d = DynamicResolution::new();
+-        for _ in 0..1_000 {
+-            assert_eq!(d.observe(None, 8.0, 70, 60, Pace::Quick), None);
+-        }
++        run(&mut d, 60_000.0, 25.0, 25.0, 70, Pace::Quick);
+         assert_eq!(d.scale(70), 70);
++        d.reset();
++        assert_eq!(d.scale(70), 100);
+     }
+ 
+     #[test]
+-    fn reset_goes_back_to_the_floor() {
++    fn without_gpu_times_steps_down_and_recovers_upward_on_vsync_60hz_with_cpu_headroom() {
+         let mut d = DynamicResolution::new();
+-        run(&mut d, 30_000.0, 8.0, 8.0, 70, Pace::Quick);
+-        d.reset();
++        assert_eq!(d.scale(70), 100);
++        // Overload without GPU timestamps (25 ms > 16.7 ms target): steps down toward 70%.
++        run_fallback(&mut d, 60_000.0, Some(5.0), 25.0, 70, Pace::Quick);
++        assert_eq!(d.scale(70), 70);
++
++        // Scene lightens on a VSync-locked 60 Hz browser (frame_ms = 16.67 ms, cpu_ms = 4.0 ms):
++        // climbs smoothly back toward 100% after sustained calm windows.
++        run_fallback(&mut d, 120_000.0, Some(4.0), 16.67, 70, Pace::Quick);
++        assert_eq!(d.scale(70), 100);
++    }
++
++    #[test]
++    fn without_gpu_times_cpu_bound_frames_do_not_raise_resolution() {
++        let mut d = DynamicResolution::new();
++        run_fallback(&mut d, 60_000.0, Some(5.0), 25.0, 70, Pace::Quick);
++        assert_eq!(d.scale(70), 70);
++
++        // Frame hits 60 FPS (16.6 ms), but CPU is saturated (14 ms > 75% of 16.67 ms): stay at 70%.
++        assert_eq!(
++            run_fallback(&mut d, 60_000.0, Some(14.0), 16.6, 70, Pace::Quick),
++            None
++        );
+         assert_eq!(d.scale(70), 70);
+     }
+ 
+     #[test]
+-    fn without_gpu_times_slow_frames_step_down_toward_floor() {
++    fn without_gpu_times_rejected_upward_probe_applies_backoff_without_oscillation() {
+         let mut d = DynamicResolution::new();
+-        // Climb to 100% while timestamps are available.
+-        run(&mut d, 30_000.0, 8.0, 8.0, 70, Pace::Quick);
+-        assert_eq!(d.scale(70), 100);
+-        // Switch to timestamp-less frames (25 ms > 16.7 ms target): gentle fallback steps down.
+-        let mut t = 0.0;
+-        while t < 40_000.0 {
+-            d.observe(None, 25.0, 70, 60, Pace::Quick);
+-            t += 25.0;
++        run_fallback(&mut d, 60_000.0, Some(4.0), 25.0, 70, Pace::Quick);
++        assert_eq!(d.scale(70), 70);
++
++        // Wait until first upward probe fires (70 -> 75%).
++        let mut probed = None;
++        for _ in 0..20 {
++            if let Some(s) = run_fallback(&mut d, 2_000.0, Some(4.0), 16.6, 70, Pace::Quick) {
++                probed = Some(s);
++                break;
++            }
+         }
+-        assert!(d.scale(70) < 100);
+-        assert!(d.scale(70) >= 70);
++        assert_eq!(probed, Some(75));
++
++        // Next settled window overloads at 75% (22 ms) -> drops back to 70% and starts 30 s backoff.
++        let drop = run_fallback(&mut d, 6_000.0, Some(4.0), 22.0, 70, Pace::Quick);
++        assert_eq!(drop, Some(70));
++
++        // During the next 20 s of calm frames, backoff prevents immediate re-probing (zero pumping).
++        assert_eq!(
++            run_fallback(&mut d, 20_000.0, Some(4.0), 16.6, 70, Pace::Quick),
++            None
++        );
++        assert_eq!(d.scale(70), 70);
+     }
+ 
+     #[test]
+     fn a_stalled_partial_gpu_buffer_does_not_block_the_frame_fallback() {
+         let mut d = DynamicResolution::new();
+-        // Climb to 100% while timestamps are available.
+-        run(&mut d, 30_000.0, 8.0, 8.0, 70, Pace::Quick);
+         assert_eq!(d.scale(70), 100);
+         // Timestamp readback stalls after a few samples: the partial GPU buffer
+         // must not stop the whole-frame fallback from stepping down.
+         for _ in 0..3 {
+             d.observe(Some(8.0), 8.0, 70, 60, Pace::Quick);
+         }
+-        let mut t = 0.0;
+-        while t < 40_000.0 {
+-            d.observe(None, 25.0, 70, 60, Pace::Quick);
+-            t += 25.0;
+-        }
++        run_fallback(&mut d, 40_000.0, Some(5.0), 25.0, 70, Pace::Quick);
+         assert!(d.scale(70) < 100);
+         assert!(d.scale(70) >= 70);
+     }
++
++    #[test]
++    fn start_at_floor_holds_degraded_scale_after_device_loss_then_climbs_when_stable() {
++        let mut d = DynamicResolution::new();
++        assert_eq!(d.scale(65), 100);
++        d.start_at_floor(65);
++        assert_eq!(d.scale(65), 65);
++        // Once the recovered GPU proves headroom (6 ms vs 16.7 ms), it climbs smoothly back up.
++        assert_eq!(run(&mut d, 1_200.0, 6.0, 6.0, 65, Pace::Quick), Some(70));
++        assert_eq!(run(&mut d, 40_000.0, 6.0, 6.0, 65, Pace::Quick), Some(100));
++    }
+ }
+diff --git a/crates/horizon-client-render/src/entity.wgsl b/crates/horizon-client-render/src/entity.wgsl
+index 3b8dd2f..d3788f1 100644
+--- a/crates/horizon-client-render/src/entity.wgsl
++++ b/crates/horizon-client-render/src/entity.wgsl
+@@ -62,7 +62,7 @@ fn world_warp_point(p: vec3<f32>) -> vec3<f32> {
+ // the same repeating, linearly filtered sampler as the item glint.
+ @group(0) @binding(7) var glint_armor_tex: texture_2d<f32>;
+ struct Out {
+-    @builtin(position) clip: vec4<f32>,
++    @builtin(position) @invariant clip: vec4<f32>,
+     @location(0) uv: vec2<f32>,
+     @location(1) color: vec4<f32>,
+     // The distances fog reads: .x spherical, .y cylindrical. One vec2 rather than two floats, so that
+diff --git a/crates/horizon-client-render/src/environment.rs b/crates/horizon-client-render/src/environment.rs
+index b49ffe1..69cab7e 100644
+--- a/crates/horizon-client-render/src/environment.rs
++++ b/crates/horizon-client-render/src/environment.rs
+@@ -1080,7 +1080,7 @@ impl Environment {
+ 
+     /// Sets what the packs' expressions read for the next samples.
+     pub fn set_frame(&self, frame: Frame) {
+-        if let Ok(mut f) = self.frame.write() {
++        if let Ok(mut f) = horizon_os::sync::write(&self.frame) {
+             *f = frame;
+         }
+     }
 diff --git a/crates/horizon-client-render/src/extras.rs b/crates/horizon-client-render/src/extras.rs
-index cda4e42..c77e970 100644
+index cda4e42..27b051f 100644
 --- a/crates/horizon-client-render/src/extras.rs
 +++ b/crates/horizon-client-render/src/extras.rs
-@@ -173,6 +173,39 @@ pub struct Extras {
+@@ -173,6 +173,49 @@ pub struct Extras {
      /// painted texel of a player's outer layer drawn as a slab
      /// (`horizon_client::mobs::skin_layers`).
      pub three_d_skin_layers: bool,
@@ -43,6 +1028,8 @@ index cda4e42..c77e970 100644
 +    pub mf_hud_quests: bool,
 +    /// Show Wilds biome & reset countdown mini-badge.
 +    pub mf_hud_wilds_badge: bool,
++    /// Show the native Wilds minimap in the top-left HUD.
++    pub mf_hud_wilds_minimap: bool,
 +    /// Show shortcut hints inside the HUD strip.
 +    pub mf_hud_hotkeys: bool,
 +    /// Show 3D quest guide arrows and ground chevrons (synced to `baf2-server`).
@@ -57,10 +1044,18 @@ index cda4e42..c77e970 100644
 +    pub mf_staff_default_lab_zone: u8,
 +    /// Staff-only inline confirmation guard on destructive Admin console actions.
 +    pub mf_staff_confirm_destructive: bool,
++    /// Touch controls left-handed mirror layout (`Options -> Controls`, synced to `touchController.ts`).
++    pub mf_touch_left_handed: bool,
++    /// Touch camera sensitivity in percent (`50..=250`, step `25`, default `100` = 1.0x).
++    pub mf_touch_sensitivity_pct: u8,
++    /// Touch HUD control opacity in percent (`40..=100`, step `15`, default `85` = 85%).
++    pub mf_touch_hud_opacity_pct: u8,
++    /// Touch vibration haptic feedback on button press (`default true`).
++    pub mf_touch_haptics: bool,
      /// The PvP & HUD page's options (`pvp`).
      pub pvp: crate::pvp::Pvp,
  }
-@@ -225,6 +258,22 @@ impl Default for Extras {
+@@ -225,6 +268,27 @@ impl Default for Extras {
              music_off: Vec::new(),
              music_page: false,
              three_d_skin_layers: false,
@@ -73,6 +1068,7 @@ index cda4e42..c77e970 100644
 +            mf_hud_power_strip: true,
 +            mf_hud_quests: true,
 +            mf_hud_wilds_badge: true,
++            mf_hud_wilds_minimap: true,
 +            mf_hud_hotkeys: true,
 +            mf_quest_guide_3d: true,
 +            mf_antigrief_toasts: true,
@@ -80,10 +1076,14 @@ index cda4e42..c77e970 100644
 +            mf_staff_pill_mode: 0,
 +            mf_staff_default_lab_zone: 0,
 +            mf_staff_confirm_destructive: true,
++            mf_touch_left_handed: false,
++            mf_touch_sensitivity_pct: 100,
++            mf_touch_hud_opacity_pct: 85,
++            mf_touch_haptics: true,
              pvp: Default::default(),
          }
      }
-@@ -392,6 +441,38 @@ impl Extras {
+@@ -392,6 +456,55 @@ impl Extras {
                  }
                  "musicPage" => e.music_page = flag(e.music_page),
                  SKIN_LAYERS_KEY => e.three_d_skin_layers = flag(e.three_d_skin_layers),
@@ -102,6 +1102,7 @@ index cda4e42..c77e970 100644
 +                "mfHudPowerStrip" => e.mf_hud_power_strip = flag(e.mf_hud_power_strip),
 +                "mfHudQuests" => e.mf_hud_quests = flag(e.mf_hud_quests),
 +                "mfHudWildsBadge" => e.mf_hud_wilds_badge = flag(e.mf_hud_wilds_badge),
++                "mfHudWildsMinimap" => e.mf_hud_wilds_minimap = flag(e.mf_hud_wilds_minimap),
 +                "mfHudHotkeys" => e.mf_hud_hotkeys = flag(e.mf_hud_hotkeys),
 +                "mfQuestGuide3d" => e.mf_quest_guide_3d = flag(e.mf_quest_guide_3d),
 +                "mfAntigriefToasts" => e.mf_antigrief_toasts = flag(e.mf_antigrief_toasts),
@@ -119,16 +1120,32 @@ index cda4e42..c77e970 100644
 +                "mfStaffConfirmDestructive" => {
 +                    e.mf_staff_confirm_destructive = flag(e.mf_staff_confirm_destructive)
 +                }
++                "mfTouchLeftHanded" => e.mf_touch_left_handed = flag(e.mf_touch_left_handed),
++                "mfTouchSensitivityPct" => {
++                    if let Ok(v) = value.parse::<u8>()
++                        && MF_TOUCH_SENSITIVITY_PCTS.contains(&v)
++                    {
++                        e.mf_touch_sensitivity_pct = v;
++                    }
++                }
++                "mfTouchHudOpacityPct" => {
++                    if let Ok(v) = value.parse::<u8>()
++                        && MF_TOUCH_HUD_OPACITY_PCTS.contains(&v)
++                    {
++                        e.mf_touch_hud_opacity_pct = v;
++                    }
++                }
++                "mfTouchHaptics" => e.mf_touch_haptics = flag(e.mf_touch_haptics),
                  key => {
                      e.pvp.parse_line(key, value);
                  }
-@@ -455,9 +536,49 @@ impl Extras {
+@@ -455,9 +568,55 @@ impl Extras {
          );
          text.push_str(&format!("{EMOTE_KEY}:{}\n", self.emote_key));
          text.push_str(&format!("{FULLBRIGHT_KEY}:{}\n", self.fullbright_key));
 +        text.push_str(&format!("instantStep:{}\n", bool_text(self.instant_step)));
 +        text.push_str(&format!(
-+            "mfZoomToggle:{}\nmfZoomDefaultTenths:{}\nmfZoomScroll:{}\nmfZoomSmooth:{}\nmfHudWaila:{}\nmfHudPowerStrip:{}\nmfHudQuests:{}\nmfHudWildsBadge:{}\nmfHudHotkeys:{}\nmfQuestGuide3d:{}\nmfAntigriefToasts:{}\nmfQuestSounds:{}\nmfStaffPillMode:{}\nmfStaffDefaultLabZone:{}\nmfStaffConfirmDestructive:{}\n",
++            "mfZoomToggle:{}\nmfZoomDefaultTenths:{}\nmfZoomScroll:{}\nmfZoomSmooth:{}\nmfHudWaila:{}\nmfHudPowerStrip:{}\nmfHudQuests:{}\nmfHudWildsBadge:{}\nmfHudWildsMinimap:{}\nmfHudHotkeys:{}\nmfQuestGuide3d:{}\nmfAntigriefToasts:{}\nmfQuestSounds:{}\nmfStaffPillMode:{}\nmfStaffDefaultLabZone:{}\nmfStaffConfirmDestructive:{}\nmfTouchLeftHanded:{}\nmfTouchSensitivityPct:{}\nmfTouchHudOpacityPct:{}\nmfTouchHaptics:{}\n",
 +            bool_text(self.mf_zoom_toggle),
 +            self.mf_zoom_default_tenths,
 +            bool_text(self.mf_zoom_scroll),
@@ -137,6 +1154,7 @@ index cda4e42..c77e970 100644
 +            bool_text(self.mf_hud_power_strip),
 +            bool_text(self.mf_hud_quests),
 +            bool_text(self.mf_hud_wilds_badge),
++            bool_text(self.mf_hud_wilds_minimap),
 +            bool_text(self.mf_hud_hotkeys),
 +            bool_text(self.mf_quest_guide_3d),
 +            bool_text(self.mf_antigrief_toasts),
@@ -144,6 +1162,10 @@ index cda4e42..c77e970 100644
 +            self.mf_staff_pill_mode,
 +            self.mf_staff_default_lab_zone,
 +            bool_text(self.mf_staff_confirm_destructive),
++            bool_text(self.mf_touch_left_handed),
++            self.mf_touch_sensitivity_pct,
++            self.mf_touch_hud_opacity_pct,
++            bool_text(self.mf_touch_haptics),
 +        ));
          self.pvp.serialize(&mut text);
          text
@@ -160,6 +1182,7 @@ index cda4e42..c77e970 100644
 +            hud_power_strip: self.mf_hud_power_strip,
 +            hud_quests: self.mf_hud_quests,
 +            hud_wilds_badge: self.mf_hud_wilds_badge,
++            hud_wilds_minimap: self.mf_hud_wilds_minimap,
 +            hud_hotkeys: self.mf_hud_hotkeys,
 +            quest_guide_3d: self.mf_quest_guide_3d,
 +            antigrief_toasts: self.mf_antigrief_toasts,
@@ -172,16 +1195,20 @@ index cda4e42..c77e970 100644
      /// Adopts the settings `options.txt` held before they moved here, while
      /// this file (`own`) has no line of its own: 3D skin layers and the emote key were
      /// `options.txt` lines. Vanilla's `Options.save` drops lines it doesn't
-@@ -605,6 +726,8 @@ impl Cps {
+@@ -605,6 +764,12 @@ impl Cps {
  pub const SPLIT_TWO: [&str; 3] = ["Auto", "Side by side", "Top and bottom"];
  /// Three players sharing a window (`splitscreen_three`).
  pub const SPLIT_THREE: [&str; 3] = ["One wide on top", "One tall on the left", "Side by side"];
 +/// Allowed default zoom magnification presets in tenths (`2.0x`, `3.2x`, `4.5x`, `6.0x`).
 +pub const MF_ZOOM_LEVELS_TENTHS: [u8; 4] = [20, 32, 45, 60];
++/// Allowed touch camera sensitivity presets in percent (`50%` .. `250%`).
++pub const MF_TOUCH_SENSITIVITY_PCTS: [u8; 9] = [50, 75, 100, 125, 150, 175, 200, 225, 250];
++/// Allowed touch HUD opacity presets in percent (`40%` .. `100%`).
++pub const MF_TOUCH_HUD_OPACITY_PCTS: [u8; 5] = [40, 55, 70, 85, 100];
  
  /// The settings the Extras page shows, one per row.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-@@ -639,6 +762,22 @@ pub enum Item {
+@@ -639,6 +804,27 @@ pub enum Item {
      PackBrowser,
      /// On the PvP & HUD page (`pvp::rows`).
      Pvp(crate::pvp::Opt),
@@ -194,6 +1221,7 @@ index cda4e42..c77e970 100644
 +    MfHudPowerStrip,
 +    MfHudQuests,
 +    MfHudWildsBadge,
++    MfHudWildsMinimap,
 +    MfHudHotkeys,
 +    MfQuestGuide3d,
 +    MfAntigriefToasts,
@@ -201,10 +1229,14 @@ index cda4e42..c77e970 100644
 +    MfStaffPillMode,
 +    MfStaffDefaultLabZone,
 +    MfStaffConfirmDestructive,
++    MfTouchLeftHanded,
++    MfTouchSensitivity,
++    MfTouchHudOpacity,
++    MfTouchHaptics,
  }
  /// The Extras page: headers (language keys) and items.
  pub fn rows() -> Vec<Result<Item, &'static str>> {
-@@ -696,6 +835,21 @@ impl Item {
+@@ -696,6 +882,26 @@ impl Item {
              Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_settings",
              Item::PackBrowser => "horizon.extras.pack_browser",
              Item::Pvp(o) => o.caption_key(),
@@ -216,6 +1248,7 @@ index cda4e42..c77e970 100644
 +            Item::MfHudPowerStrip => "minefactory.options.hud_power_strip",
 +            Item::MfHudQuests => "minefactory.options.hud_quests",
 +            Item::MfHudWildsBadge => "minefactory.options.hud_wilds_badge",
++            Item::MfHudWildsMinimap => "minefactory.options.hud_wilds_minimap",
 +            Item::MfHudHotkeys => "minefactory.options.hud_hotkeys",
 +            Item::MfQuestGuide3d => "minefactory.options.quest_guide_3d",
 +            Item::MfAntigriefToasts => "minefactory.options.antigrief_toasts",
@@ -223,10 +1256,14 @@ index cda4e42..c77e970 100644
 +            Item::MfStaffPillMode => "minefactory.options.staff_pill_mode",
 +            Item::MfStaffDefaultLabZone => "minefactory.options.staff_default_lab_zone",
 +            Item::MfStaffConfirmDestructive => "minefactory.options.staff_confirm_destructive",
++            Item::MfTouchLeftHanded => "minefactory.options.touch_left_handed",
++            Item::MfTouchSensitivity => "minefactory.options.touch_sensitivity",
++            Item::MfTouchHudOpacity => "minefactory.options.touch_hud_opacity",
++            Item::MfTouchHaptics => "minefactory.options.touch_haptics",
          }
      }
      /// The language key of the description shown as the row's tooltip.
-@@ -721,6 +875,21 @@ impl Item {
+@@ -721,6 +927,26 @@ impl Item {
              Item::WheelCyclesSettings => "horizon.extras.wheel_cycles_list_settings.tooltip",
              Item::PackBrowser => "horizon.extras.pack_browser.tooltip",
              Item::Pvp(o) => o.description_key(),
@@ -238,6 +1275,7 @@ index cda4e42..c77e970 100644
 +            Item::MfHudPowerStrip => "minefactory.options.hud_power_strip.tooltip",
 +            Item::MfHudQuests => "minefactory.options.hud_quests.tooltip",
 +            Item::MfHudWildsBadge => "minefactory.options.hud_wilds_badge.tooltip",
++            Item::MfHudWildsMinimap => "minefactory.options.hud_wilds_minimap.tooltip",
 +            Item::MfHudHotkeys => "minefactory.options.hud_hotkeys.tooltip",
 +            Item::MfQuestGuide3d => "minefactory.options.quest_guide_3d.tooltip",
 +            Item::MfAntigriefToasts => "minefactory.options.antigrief_toasts.tooltip",
@@ -245,10 +1283,14 @@ index cda4e42..c77e970 100644
 +            Item::MfStaffPillMode => "minefactory.options.staff_pill_mode.tooltip",
 +            Item::MfStaffDefaultLabZone => "minefactory.options.staff_default_lab_zone.tooltip",
 +            Item::MfStaffConfirmDestructive => "minefactory.options.staff_confirm_destructive.tooltip",
++            Item::MfTouchLeftHanded => "minefactory.options.touch_left_handed.tooltip",
++            Item::MfTouchSensitivity => "minefactory.options.touch_sensitivity.tooltip",
++            Item::MfTouchHudOpacity => "minefactory.options.touch_hud_opacity.tooltip",
++            Item::MfTouchHaptics => "minefactory.options.touch_haptics.tooltip",
          }
      }
      /// The caption in the current language (English when the key is missing).
-@@ -755,6 +924,21 @@ impl Item {
+@@ -755,6 +981,26 @@ impl Item {
              Item::WheelCyclesSettings => "Scroll wheel changes settings",
              Item::PackBrowser => "Resource pack browser",
              Item::Pvp(o) => o.caption(),
@@ -260,6 +1302,7 @@ index cda4e42..c77e970 100644
 +            Item::MfHudPowerStrip => "Island Power HUD",
 +            Item::MfHudQuests => "Quest Tracker HUD",
 +            Item::MfHudWildsBadge => "Wilds Biome Badge",
++            Item::MfHudWildsMinimap => "Wilds Minimap",
 +            Item::MfHudHotkeys => "HUD Shortcut Hints",
 +            Item::MfQuestGuide3d => "3D Quest Guide",
 +            Item::MfAntigriefToasts => "Anti-Grief Hints",
@@ -267,23 +1310,28 @@ index cda4e42..c77e970 100644
 +            Item::MfStaffPillMode => "Staff Status Pill",
 +            Item::MfStaffDefaultLabZone => "Default Lab Zone",
 +            Item::MfStaffConfirmDestructive => "Confirm Critical Actions",
++            Item::MfTouchLeftHanded => "Left-Handed Touch",
++            Item::MfTouchSensitivity => "Touch Sensitivity",
++            Item::MfTouchHudOpacity => "Touch HUD Opacity",
++            Item::MfTouchHaptics => "Touch Haptics",
          }
      }
      /// The switch this setting belongs to: it does nothing while that is off.
-@@ -768,7 +952,11 @@ impl Item {
+@@ -768,7 +1014,12 @@ impl Item {
              Pvp(o) => return o.parent().map(Pvp),
              Fullbright | DynamicLights | HideBlockParticles | MouseTweaks | Sort
              | AutoReconnect | NoAi | AgentControl | ReproKeys | Splitscreen | ChatAnimation
 -            | WheelCyclesSettings | MusicPage | PackBrowser | SpyglassPolarLook => {
 +            | WheelCyclesSettings | MusicPage | PackBrowser | SpyglassPolarLook
 +            | MfZoomToggle | MfZoomDefault | MfZoomScroll | MfZoomSmooth | MfHudWaila
-+            | MfHudPowerStrip | MfHudQuests | MfHudWildsBadge | MfHudHotkeys
++            | MfHudPowerStrip | MfHudQuests | MfHudWildsBadge | MfHudWildsMinimap | MfHudHotkeys
 +            | MfQuestGuide3d | MfAntigriefToasts | MfQuestSounds | MfStaffPillMode
-+            | MfStaffDefaultLabZone | MfStaffConfirmDestructive => {
++            | MfStaffDefaultLabZone | MfStaffConfirmDestructive | MfTouchLeftHanded
++            | MfTouchSensitivity | MfTouchHudOpacity | MfTouchHaptics => {
                  return None;
              }
          })
-@@ -830,6 +1018,51 @@ impl Item {
+@@ -830,6 +1081,66 @@ impl Item {
              Item::PackBrowser => {
                  "Select Resource Packs gets an Add button that searches Modrinth and installs a pack into your packs folder. Off, the game never contacts Modrinth."
              }
@@ -311,6 +1359,9 @@ index cda4e42..c77e970 100644
 +            Item::MfHudWildsBadge => {
 +                "Show the Wilds biome, PvP status, and 3-hour regeneration countdown badge."
 +            }
++            Item::MfHudWildsMinimap => {
++                "Show the lightweight native Wilds minimap in the top-left HUD (toggle zoom with M)."
++            }
 +            Item::MfHudHotkeys => {
 +                "Show your active Craft, Quests, and Islands keybind reminders inside the HUD strip."
 +            }
@@ -332,10 +1383,22 @@ index cda4e42..c77e970 100644
 +            Item::MfStaffConfirmDestructive => {
 +                "Require a 5-second inline confirmation before executing destructive Admin actions."
 +            }
++            Item::MfTouchLeftHanded => {
++                "Mirror mobile touch controls so movement sits on the right and action buttons on the left."
++            }
++            Item::MfTouchSensitivity => {
++                "Adjust camera drag sensitivity for mobile and tablet touch controls (50% to 250%)."
++            }
++            Item::MfTouchHudOpacity => {
++                "Adjust transparency of the mobile touch buttons and virtual joystick (40% to 100%)."
++            }
++            Item::MfTouchHaptics => {
++                "Trigger short haptic vibrations when tapping mobile touch controls on supported devices."
++            }
          }
      }
      /// The frame-time cost the main switch of an extra shows.
-@@ -873,6 +1106,17 @@ impl Item {
+@@ -873,6 +1184,20 @@ impl Item {
              Item::Splitscreen => e.splitscreen,
              Item::WheelCyclesSettings => e.wheel_cycles_settings,
              Item::PackBrowser => e.pack_browser,
@@ -345,15 +1408,18 @@ index cda4e42..c77e970 100644
 +            Item::MfHudPowerStrip => e.mf_hud_power_strip,
 +            Item::MfHudQuests => e.mf_hud_quests,
 +            Item::MfHudWildsBadge => e.mf_hud_wilds_badge,
++            Item::MfHudWildsMinimap => e.mf_hud_wilds_minimap,
 +            Item::MfHudHotkeys => e.mf_hud_hotkeys,
 +            Item::MfQuestGuide3d => e.mf_quest_guide_3d,
 +            Item::MfAntigriefToasts => e.mf_antigrief_toasts,
 +            Item::MfQuestSounds => e.mf_quest_sounds,
 +            Item::MfStaffConfirmDestructive => e.mf_staff_confirm_destructive,
++            Item::MfTouchLeftHanded => e.mf_touch_left_handed,
++            Item::MfTouchHaptics => e.mf_touch_haptics,
              Item::Pvp(o) => return o.switch(&e.pvp),
              _ => return None,
          })
-@@ -881,6 +1125,26 @@ impl Item {
+@@ -881,6 +1206,28 @@ impl Item {
      pub fn value(self, e: &Extras) -> String {
          match self {
              Item::SortKey => crate::keybinds::display_name(&e.sort_key).plain(),
@@ -377,10 +1443,12 @@ index cda4e42..c77e970 100644
 +                4 => crate::lang::get_or("minefactory.options.lab_zone.wilds", "Wilds"),
 +                _ => crate::lang::get_or("minefactory.options.lab_zone.hub", "Hub"),
 +            },
++            Item::MfTouchSensitivity => format!("{}%", e.mf_touch_sensitivity_pct),
++            Item::MfTouchHudOpacity => format!("{}%", e.mf_touch_hud_opacity_pct),
              Item::Pvp(o) if o.switch(&e.pvp).is_none() => o.value(&e.pvp).unwrap_or_default(),
              other => match other.switch(e) {
                  Some(true) => crate::lang::get_or("On", "On"),
-@@ -910,6 +1174,43 @@ impl Item {
+@@ -910,6 +1257,64 @@ impl Item {
              Item::Splitscreen => e.splitscreen = !e.splitscreen,
              Item::WheelCyclesSettings => e.wheel_cycles_settings = !e.wheel_cycles_settings,
              Item::PackBrowser => e.pack_browser = !e.pack_browser,
@@ -400,6 +1468,7 @@ index cda4e42..c77e970 100644
 +            Item::MfHudPowerStrip => e.mf_hud_power_strip = !e.mf_hud_power_strip,
 +            Item::MfHudQuests => e.mf_hud_quests = !e.mf_hud_quests,
 +            Item::MfHudWildsBadge => e.mf_hud_wilds_badge = !e.mf_hud_wilds_badge,
++            Item::MfHudWildsMinimap => e.mf_hud_wilds_minimap = !e.mf_hud_wilds_minimap,
 +            Item::MfHudHotkeys => e.mf_hud_hotkeys = !e.mf_hud_hotkeys,
 +            Item::MfQuestGuide3d => e.mf_quest_guide_3d = !e.mf_quest_guide_3d,
 +            Item::MfAntigriefToasts => e.mf_antigrief_toasts = !e.mf_antigrief_toasts,
@@ -421,10 +1490,53 @@ index cda4e42..c77e970 100644
 +            Item::MfStaffConfirmDestructive => {
 +                e.mf_staff_confirm_destructive = !e.mf_staff_confirm_destructive
 +            }
++            Item::MfTouchLeftHanded => e.mf_touch_left_handed = !e.mf_touch_left_handed,
++            Item::MfTouchSensitivity => {
++                let idx = MF_TOUCH_SENSITIVITY_PCTS
++                    .iter()
++                    .position(|&v| v == e.mf_touch_sensitivity_pct)
++                    .unwrap_or(2);
++                let len = MF_TOUCH_SENSITIVITY_PCTS.len();
++                let next = if back { (idx + len - 1) % len } else { (idx + 1) % len };
++                e.mf_touch_sensitivity_pct = MF_TOUCH_SENSITIVITY_PCTS[next];
++            }
++            Item::MfTouchHudOpacity => {
++                let idx = MF_TOUCH_HUD_OPACITY_PCTS
++                    .iter()
++                    .position(|&v| v == e.mf_touch_hud_opacity_pct)
++                    .unwrap_or(3);
++                let len = MF_TOUCH_HUD_OPACITY_PCTS.len();
++                let next = if back { (idx + len - 1) % len } else { (idx + 1) % len };
++                e.mf_touch_hud_opacity_pct = MF_TOUCH_HUD_OPACITY_PCTS[next];
++            }
++            Item::MfTouchHaptics => e.mf_touch_haptics = !e.mf_touch_haptics,
              Item::Pvp(o) => o.cycle(&mut e.pvp, back),
              Item::SortKey => {}
          }
-@@ -1047,6 +1348,42 @@ mod tests {
+@@ -1023,6 +1428,22 @@ mod tests {
+         assert_eq!(Item::HideBlockParticles.switch(&e), Some(false));
+         Item::HideBlockParticles.cycle(&mut e, false);
+         assert!(e.hide_block_particles);
++        // Minefactory native touch options round-trip and cycle cleanly
++        assert!(!e.mf_touch_left_handed);
++        assert_eq!(e.mf_touch_sensitivity_pct, 100);
++        assert_eq!(e.mf_touch_hud_opacity_pct, 85);
++        assert!(e.mf_touch_haptics);
++        Item::MfTouchLeftHanded.cycle(&mut e, false);
++        Item::MfTouchSensitivity.cycle(&mut e, false);
++        Item::MfTouchHudOpacity.cycle(&mut e, true);
++        Item::MfTouchHaptics.cycle(&mut e, false);
++        assert!(e.mf_touch_left_handed);
++        assert_eq!(e.mf_touch_sensitivity_pct, 125);
++        assert_eq!(e.mf_touch_hud_opacity_pct, 70);
++        assert!(!e.mf_touch_haptics);
++        assert_eq!(Item::MfTouchSensitivity.value(&e), "125%");
++        assert_eq!(Item::MfTouchHudOpacity.value(&e), "70%");
++        assert_eq!(Extras::parse(&e.serialize()), e);
+         assert_eq!(Item::HideBlockParticles.switch(&e), Some(true));
+         let only = Extras::parse("hideBlockParticles:true\n");
+         assert!(only.hide_block_particles && !only.sort);
+@@ -1047,6 +1468,43 @@ mod tests {
          assert_eq!(Extras::parse(&e.serialize()), e);
      }
  
@@ -443,6 +1555,7 @@ index cda4e42..c77e970 100644
 +        Item::MfHudPowerStrip.cycle(&mut e, false);
 +        Item::MfHudQuests.cycle(&mut e, false);
 +        Item::MfHudWildsBadge.cycle(&mut e, false);
++        Item::MfHudWildsMinimap.cycle(&mut e, false);
 +        Item::MfHudHotkeys.cycle(&mut e, false);
 +        Item::MfQuestGuide3d.cycle(&mut e, false);
 +        Item::MfAntigriefToasts.cycle(&mut e, false);
@@ -468,10 +1581,57 @@ index cda4e42..c77e970 100644
      fn bad_lines_keep_defaults() {
          let e = Extras::parse("zoom:maybe\nzoomLevel:99\nfpsCorner:middle\nzoomKey:z\nnoise");
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 0748d47..686b205 100644
+index 0748d47..d5311a9 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
-@@ -673,6 +673,7 @@ mod dx12_compiler;
+@@ -69,11 +69,45 @@ fn taa_light_key(
+     }
+ }
+ 
++/// Strips storage-buffer-only entry points (`// @horizon:storage-start` .. `// @horizon:storage-end`)
++/// so adapters without `DownlevelFlags::VERTEX_STORAGE` (such as WebGL2 / OpenGL ES 3.0, ADR-0019)
++/// compile the exact same `terrain.wgsl` vertex/fragment core cleanly to GLSL ES 3.00.
++pub(in crate::gfx) fn strip_vertex_storage_blocks(source: &str) -> String {
++    let mut out = String::with_capacity(source.len());
++    let mut skipping = false;
++    for line in source.split_inclusive('\n') {
++        let trimmed = line.trim();
++        if trimmed == "// @horizon:storage-start" {
++            skipping = true;
++            continue;
++        }
++        if trimmed == "// @horizon:storage-end" {
++            skipping = false;
++            continue;
++        }
++        if !skipping {
++            out.push_str(line);
++        }
++    }
++    out
++}
++
+ /// The HDR prefix, then terrain.wgsl. Its `sprite` takes the UVs' derivatives inside its
+ /// callers' branches, which WGSL's uniformity analysis rejects (browsers enforce it; naga
+ /// does not): they are the interpolated UVs' either way. The directive must open the module.
+ pub(in crate::gfx) fn terrain_shader() -> String {
+-    let terrain = include_str!("terrain.wgsl");
++    terrain_shader_for(true)
++}
++
++pub(in crate::gfx) fn terrain_shader_for(vertex_storage: bool) -> String {
++    let raw = include_str!("terrain.wgsl");
++    let stripped;
++    let terrain = if vertex_storage {
++        raw
++    } else {
++        stripped = strip_vertex_storage_blocks(raw);
++        &stripped
++    };
+     let terrain = match bound_sprite_arrays() > SPRITE_ARRAYS {
+         true => more_sprite_arrays(terrain),
+         false => terrain.to_owned(),
+@@ -673,6 +707,7 @@ mod dx12_compiler;
  mod end_sky;
  pub mod entity_skin;
  pub mod external;
@@ -479,7 +1639,52 @@ index 0748d47..686b205 100644
  mod flat;
  mod frame_export;
  mod frame_gen;
-@@ -9359,10 +9360,28 @@ impl Renderer {
+@@ -3209,9 +3244,14 @@ impl Renderer {
+         let pipelines_step = crate::spans::startup::step("renderer.pipelines_textures");
+         let terrain_step = crate::spans::startup::step("renderer.terrain_pipelines");
+         let gpu_timer = timing::GpuTimer::new(&device, &queue);
++        let supports_vertex_storage = adapter
++            .get_downlevel_capabilities()
++            .flags
++            .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
++            && device.limits().max_storage_buffers_per_shader_stage >= 2;
+         let shader = kept.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("Horizon terrain"),
+-            source: wgpu::ShaderSource::Wgsl(terrain_shader().into()),
++            source: wgpu::ShaderSource::Wgsl(terrain_shader_for(supports_vertex_storage).into()),
+         });
+         let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
+             binding,
+@@ -3355,7 +3395,7 @@ impl Renderer {
+                 hud_coverage::pipeline(
+                     &device,
+                     &desc,
+-                    wgpu::ShaderSource::Wgsl(terrain_shader().into()),
++                    wgpu::ShaderSource::Wgsl(terrain_shader_for(supports_vertex_storage).into()),
+                 )
+                 .expect("the debug crosshair's coverage")
+             } else {
+@@ -9000,9 +9040,17 @@ impl Renderer {
+         self.refusal = Some(why);
+         Ok(false)
+     }
+-    /// Whether the device's loss callback has fired. A surface reconfigure
+-    /// alone cannot restore resources belonging to a lost device.
++    /// Whether the device's loss callback has fired (including WebGL2 `webglcontextlost`).
++    /// A surface reconfigure alone cannot restore resources belonging to a lost device.
+     pub fn device_lost(&self) -> bool {
++        if horizon_os::take_webgl_context_lost()
++            || self.uploads.mapping_failed()
++            || self.section_uploads.mapping_failed()
++        {
++            self.device_lost
++                .store(true, std::sync::atomic::Ordering::Relaxed);
++            return true;
++        }
+         self.device_lost.load(std::sync::atomic::Ordering::Relaxed)
+     }
+     /// The frame size of the pending `scaled` screenshot when it is larger than the
+@@ -9359,10 +9407,28 @@ impl Renderer {
              }
              Some(wgpu::CurrentSurfaceTexture::Outdated) => {
                  self.configure_surface();
@@ -508,7 +1713,7 @@ index 0748d47..686b205 100644
                  return self.refuse(NotDrawn::Lost);
              }
              Some(wgpu::CurrentSurfaceTexture::Validation) => {
-@@ -9575,7 +9594,7 @@ impl Renderer {
+@@ -9575,7 +9641,7 @@ impl Renderer {
                  frame.yaw,
                  frame.pitch,
              );
@@ -517,7 +1722,7 @@ index 0748d47..686b205 100644
              self.panorama.release();
          }
          let view = views.primary().view;
-@@ -9586,6 +9605,22 @@ impl Renderer {
+@@ -9586,6 +9652,22 @@ impl Renderer {
          let sun = Vec3::new(0.0, sun_angle.cos(), -sun_angle.sin());
          let (fog_color, fog) = fog_uniform(frame);
          let sky_visible = sky_open(frame);
@@ -540,7 +1745,7 @@ index 0748d47..686b205 100644
          let globals = Globals {
              view_proj: jittered.to_cols_array_2d(),
              fog_color,
-@@ -9594,7 +9629,8 @@ impl Renderer {
+@@ -9594,7 +9676,8 @@ impl Renderer {
                  frame.sky.sky_color[0],
                  frame.sky.sky_color[1],
                  frame.sky.sky_color[2],
@@ -550,7 +1755,7 @@ index 0748d47..686b205 100644
              ],
              misc: [
                  1.0 - frame.sky.sky_light_factor,
-@@ -9663,7 +9699,15 @@ impl Renderer {
+@@ -9663,7 +9746,15 @@ impl Renderer {
                  0,
                  0,
              ],
@@ -567,7 +1772,7 @@ index 0748d47..686b205 100644
                  && !frame.title
                  && frame.skybox
                  && sky_visible
-@@ -9703,7 +9747,12 @@ impl Renderer {
+@@ -9703,7 +9794,12 @@ impl Renderer {
          // own view (no TAA jitter; the bob and the spin, as `fs_sky`'s `view_ray`),
          // and its apex weight interpolates the barycentric the shader used to
          // compute for every sky pixel.
@@ -581,7 +1786,7 @@ index 0748d47..686b205 100644
              let sky_view_proj = views.primary().view_proj(pose);
              let mut mesh = [[0.0f32; 5]; sunrise_fan::VERTICES];
              for (to, from) in mesh
-@@ -11613,7 +11662,11 @@ impl Renderer {
+@@ -11613,7 +11709,11 @@ impl Renderer {
              &self.custom_sky_draws,
              &globals,
          );
@@ -594,7 +1799,7 @@ index 0748d47..686b205 100644
          // In vanilla frames (no shader pack, custom sky, core/sky, visbuffer,
          // world primitives, MSAA, or GL depth remapping), draw the sky after solid
          // terrain at reversed-Z `z = 0.0` with `CompareFunction::Equal` so
-@@ -12525,7 +12578,7 @@ impl Renderer {
+@@ -12525,7 +12625,7 @@ impl Renderer {
                      && !native_sky_pass
                      && !native_sky
                  {
@@ -603,7 +1808,7 @@ index 0748d47..686b205 100644
                      // OptiFine custom sky layers, over the disc and sunrise and under the
                      // sun, moon and stars.
                      if self.custom_sky.is_drawing() {
-@@ -12589,7 +12642,7 @@ impl Renderer {
+@@ -12589,7 +12689,7 @@ impl Renderer {
                      }
                      pass.set_bind_group(0, &self.group, &[]);
                  }
@@ -612,7 +1817,7 @@ index 0748d47..686b205 100644
                  if !frame.title
                      && let Some((rotation, brightness)) = frame.stars
                      && brightness > 0.0
-@@ -13137,7 +13190,7 @@ impl Renderer {
+@@ -13137,7 +13237,7 @@ impl Renderer {
                  if frame.skybox {
                      pass.set_pipeline(&self.sky_base_after_solid);
                      pass.draw(0..3, 0..1);
@@ -621,7 +1826,7 @@ index 0748d47..686b205 100644
                          pass.set_pipeline(&self.sunrise_after_solid);
                          pass.set_vertex_buffer(0, self.sunrise_buffer.slice(..));
                          pass.draw(0..sunrise_fan::VERTICES as u32, 0..1);
-@@ -13161,7 +13214,8 @@ impl Renderer {
+@@ -13161,7 +13261,8 @@ impl Renderer {
                      pass.set_bind_group(0, &self.group, &[]);
                  }
                  // The deferred route never runs with a pack's core stars (`should_defer_sky`).
@@ -631,6 +1836,276 @@ index 0748d47..686b205 100644
                      && self.stars.draw_stage(
                          &self.device,
                          &mut pass,
+@@ -15040,11 +15141,13 @@ const WINDOW_DEPTH: &str = "the window's depth is made before its frames";
+ /// about two seconds.
+ const GIVEN_UP_LIMIT: u32 = 120;
+ /// Out-of-memory and validation error scopes, popped together: the first error either caught.
++#[cfg(not(target_arch = "wasm32"))]
+ struct GpuChecks {
+     // Dropped (popped) in this order, the reverse of `push`'s: wgpu panics on any other.
+     validation: wgpu::ErrorScopeGuard,
+     memory: wgpu::ErrorScopeGuard,
+ }
++#[cfg(not(target_arch = "wasm32"))]
+ impl GpuChecks {
+     fn push(device: &wgpu::Device) -> Self {
+         let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+@@ -15062,6 +15165,23 @@ impl GpuChecks {
+         (memory, validation)
+     }
+ }
++/// On WebGPU (`wasm32`), `pop_error_scope` is an async JS Promise that cannot be awaited
++/// synchronously on the frame thread; pushing and dropping scopes every frame would waste JS
++/// Promises and swallow `OutOfMemory` errors before they reach `device.on_uncaptured_error`.
++#[cfg(target_arch = "wasm32")]
++struct GpuChecks;
++#[cfg(target_arch = "wasm32")]
++impl GpuChecks {
++    fn push(_device: &wgpu::Device) -> Self {
++        Self
++    }
++    fn pop(self) -> Option<wgpu::Error> {
++        None
++    }
++    fn errors(self) -> (Option<wgpu::Error>, Option<wgpu::Error>) {
++        (None, None)
++    }
++}
+ /// How many times the window's size a scaled screenshot is: the Resolution Scale
+ /// `world_scale` when above 1, times `quality`, as far as a side fits in
+ /// `max_side` pixels and the readback in `max_buffer` bytes.
+@@ -16409,6 +16529,213 @@ mod tests {
+         }
+         assert!(glsl_checked >= 10, "{glsl_checked} GLSL translations");
+     }
++    /// Verifies that every core rendering shader (including `terrain_shader_for(false)` with
++    /// storage-buffer entry points stripped) translates cleanly via Naga into GLSL ES 3.00 for
++    /// the Tier 2 WebGL2 backend (ADR-0019).
++    #[test]
++    fn shader_glsl_es300_webgl2() {
++        let cases: &[(&str, String, &[&str])] = &[
++            (
++                "terrain.wgsl (webgl2)",
++                super::terrain_shader_for(false),
++                &[
++                    "vs_terrain",
++                    "vs_terrain_opaque",
++                    "vs_terrain_cutout",
++                    "vs_sky",
++                    "vs_sunrise_depth",
++                    "fs_opaque",
++                    "fs_solid",
++                    "fs_translucent",
++                ],
++            ),
++            (
++                "entity.wgsl",
++                super::entity_shader(),
++                &["vs_entity", "vs_sky", "fs_entity"],
++            ),
++            (
++                "hdr_stats.wgsl",
++                super::hdr_stats::shader(),
++                &["vs_stats", "fs_stats"],
++            ),
++            (
++                "hud.wgsl",
++                include_str!("hud.wgsl").to_owned(),
++                &["vs_main", "fs_main", "fs_cit_glint"],
++            ),
++            (
++                "border.wgsl",
++                super::border_shader(),
++                &["vs_border", "fs_border"],
++            ),
++            (
++                "gfx/panorama.wgsl",
++                include_str!("gfx/panorama.wgsl").to_owned(),
++                &["vs_panorama", "fs_panorama"],
++            ),
++            (
++                "gfx/sky_layers.wgsl",
++                include_str!("gfx/sky_layers.wgsl").to_owned(),
++                &["vs_sky_layer", "fs_sky_layer"],
++            ),
++            (
++                "gfx/stars.wgsl",
++                super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("gfx/stars.wgsl"),
++                &["vs_stars", "fs_stars"],
++            ),
++            (
++                "screen.wgsl",
++                include_str!("screen.wgsl").to_owned(),
++                &["vs_screen", "fs_screen", "fs_screen_blur", "fs_vignette"],
++            ),
++            (
++                "menu_blur.wgsl",
++                include_str!("menu_blur.wgsl").to_owned(),
++                &["vs_main", "fs_main"],
++            ),
++            (
++                "static_entity.wgsl",
++                super::entity_shader() + include_str!("static_entity.wgsl"),
++                &["vs_static_entity", "fs_entity"],
++            ),
++            (
++                "prepared_model.wgsl",
++                super::entity_shader() + include_str!("prepared_model.wgsl"),
++                &["vs_prepared_model", "fs_entity"],
++            ),
++            (
++                "gfx/world_primitives.wgsl",
++                super::world_primitives::shader(),
++                &["vs_quad", "fs_quad", "vs_line", "fs_line"],
++            ),
++            (
++                "gfx/custom_sky.wgsl",
++                super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("gfx/custom_sky.wgsl"),
++                &["vs_custom_sky", "fs_custom_sky"],
++            ),
++            (
++                "gfx/mod_celestial.wgsl",
++                super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("gfx/mod_celestial.wgsl"),
++                &["vs_celestial_layer", "fs_celestial_layer"],
++            ),
++            (
++                "gfx/entity_outline.wgsl",
++                include_str!("gfx/entity_outline.wgsl").to_owned(),
++                &["vs_quad", "fs_sobel", "fs_blur_x", "fs_blur_y", "fs_blit"],
++            ),
++            (
++                "world_post.wgsl",
++                super::world_warp::with_warp(include_str!("world_post.wgsl")),
++                &["vs_post", "fs_copy", "fs_fxaa", "fs_sharpen", "fs_taa"],
++            ),
++            (
++                "oit_world.wgsl (webgl2)",
++                super::terrain_shader_for(false)
++                    + include_str!("oit.wgsl")
++                    + &super::strip_vertex_storage_blocks(include_str!("oit_world.wgsl")),
++                &["vs_terrain", "fs_oit_accumulate", "fs_oit_composite"],
++            ),
++            (
++                "oit_features.wgsl",
++                super::entity_shader() + include_str!("oit.wgsl") + include_str!("oit_features.wgsl"),
++                &["vs_entity"],
++            ),
++            (
++                "oit_border.wgsl",
++                super::border_shader() + include_str!("oit.wgsl") + include_str!("oit_border.wgsl"),
++                &["vs_border"],
++            ),
++            (
++                "oit_clouds.wgsl",
++                super::entity_shader() + include_str!("oit.wgsl") + include_str!("oit_clouds.wgsl"),
++                &["vs_entity"],
++            ),
++            (
++                "hdr.wgsl",
++                super::hdr::shader(),
++                &["vs_hdr"],
++            ),
++            (
++                "gfx/pack_post.wgsl",
++                include_str!("gfx/pack_post.wgsl").to_owned(),
++                &["fs_blit"],
++            ),
++        ];
++        let mut failures = Vec::new();
++        let mut checked = 0usize;
++        for (name, source, expected_entries) in cases {
++            assert!(
++                !source.contains("var<storage"),
++                "{name} must not declare var<storage> for WebGL2"
++            );
++            let module = naga::front::wgsl::parse_str(source)
++                .or_else(|_| {
++                    naga::front::wgsl::parse_str(&(crate::overlay::wgsl_constants() + source))
++                })
++                .unwrap_or_else(|e| panic!("{name}: WGSL parse failed: {e}"));
++            let info = naga::valid::Validator::new(
++                naga::valid::ValidationFlags::all(),
++                naga::valid::Capabilities::empty(),
++            )
++            .validate(&module)
++            .unwrap_or_else(|e| panic!("{name}: Naga validation failed: {e:?}"));
++            let mut found = std::collections::HashSet::new();
++            for entry in &module.entry_points {
++                if entry.stage == naga::ShaderStage::Compute {
++                    continue;
++                }
++                let (ep_module, ep_info) = naga::back::pipeline_constants::process_overrides(
++                    &module,
++                    &info,
++                    Some((entry.stage, &entry.name)),
++                    &Default::default(),
++                )
++                .unwrap();
++                let mut glsl = String::new();
++                let res = naga::back::glsl::Writer::new(
++                    &mut glsl,
++                    &ep_module,
++                    &ep_info,
++                    &naga::back::glsl::Options {
++                        version: naga::back::glsl::Version::Embedded {
++                            version: 300,
++                            is_webgl: true,
++                        },
++                        ..Default::default()
++                    },
++                    &naga::back::glsl::PipelineOptions {
++                        shader_stage: entry.stage,
++                        entry_point: entry.name.clone(),
++                        multiview: None,
++                    },
++                    Default::default(),
++                )
++                .and_then(|mut w| w.write());
++                match res {
++                    Ok(_) => {
++                        assert!(glsl.starts_with("#version 300 es"));
++                        found.insert(entry.name.clone());
++                        checked += 1;
++                    }
++                    Err(e) => failures.push(format!("{name}::{}: {e}", entry.name)),
++                }
++            }
++            for &exp in *expected_entries {
++                assert!(
++                    found.contains(exp),
++                    "{name}: expected WebGL2 entry point `{exp}` not found (found: {found:?})"
++                );
++            }
++        }
++        assert!(
++            failures.is_empty(),
++            "WebGL2 GLSL ES 3.00 shader translation failures:\n{}",
++            failures.join("\n")
++        );
++        assert!(checked >= 16, "checked {checked} WebGL2 entry points");
++    }
++
+     #[test]
+     fn gl_sprite_arrays_are_neither_2d_textures_nor_cube_maps() {
+         for (count, gl) in [(1, 2), (2, 2), (5, 5), (6, 7), (12, 13), (2048, 2048)] {
+diff --git a/crates/horizon-client-render/src/gfx/device.rs b/crates/horizon-client-render/src/gfx/device.rs
+index 0cc6cf2..bac34b6 100644
+--- a/crates/horizon-client-render/src/gfx/device.rs
++++ b/crates/horizon-client-render/src/gfx/device.rs
+@@ -92,8 +92,12 @@ pub(crate) fn backend_order(
+     wgpu_backend: bool,
+ ) -> Vec<wgpu::Backends> {
+     use wgpu::Backends;
+-    // A page has the browser's WebGPU and nothing else Horizon can draw with.
++    // On the web: Tier 2 builds (`webgl-tier2`) target WebGL2 (`Backends::GL`) for >=98%
++    // universal compatibility; Tier 1 builds target WebGPU (`Backends::BROWSER_WEBGPU`) (ADR-0019).
+     if cfg!(target_arch = "wasm32") {
++        if cfg!(feature = "webgl-tier2") {
++            return vec![Backends::GL];
++        }
+         return vec![Backends::BROWSER_WEBGPU];
+     }
+     if os == "macos" || wgpu_backend {
 diff --git a/crates/horizon-client-render/src/gfx/factory_sky.rs b/crates/horizon-client-render/src/gfx/factory_sky.rs
 new file mode 100644
 index 0000000..35884d0
@@ -743,6 +2218,163 @@ index 0000000..35884d0
 +        }
 +    }
 +}
+diff --git a/crates/horizon-client-render/src/gfx/frame_targets.rs b/crates/horizon-client-render/src/gfx/frame_targets.rs
+index fb0b0b0..793f1e9 100644
+--- a/crates/horizon-client-render/src/gfx/frame_targets.rs
++++ b/crates/horizon-client-render/src/gfx/frame_targets.rs
+@@ -101,39 +101,50 @@ pub(crate) fn made<T>(device: &wgpu::Device, kind: Kind, make: impl FnOnce() ->
+     if SCREENSHOT.get() {
+         return Some(make());
+     }
+-    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+-    let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+-    let value = make();
+-    let memory = horizon_os::block_on(memory.pop())
+-        .flatten()
+-        .map(|e| e.to_string());
+-    let validation = horizon_os::block_on(validation.pop())
+-        .flatten()
+-        .map(|e| e.to_string());
+-    #[cfg(test)]
+-    let memory = memory.or_else(|| {
+-        let left = NO_ROOM.get().checked_sub(1)?;
+-        NO_ROOM.set(left);
+-        Some("no room (test)".to_owned())
+-    });
+-    let error = match (memory, validation) {
+-        (None, None) => return Some(value),
+-        (Some(error), _) => {
+-            OUT_OF_MEMORY.set(true);
+-            error
++    // On WebGPU (`wasm32`), `pop_error_scope` resolves asynchronously via a JS Promise that
++    // `horizon_os::block_on` cannot await synchronously; pushing an unawaited scope would swallow
++    // real `OutOfMemory` errors instead of delivering them to `device.on_uncaptured_error`.
++    #[cfg(target_arch = "wasm32")]
++    {
++        let _ = (device, kind);
++        return Some(make());
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    {
++        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
++        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
++        let value = make();
++        let memory = horizon_os::block_on(memory.pop())
++            .flatten()
++            .map(|e| e.to_string());
++        let validation = horizon_os::block_on(validation.pop())
++            .flatten()
++            .map(|e| e.to_string());
++        #[cfg(test)]
++        let memory = memory.or_else(|| {
++            let left = NO_ROOM.get().checked_sub(1)?;
++            NO_ROOM.set(left);
++            Some("no room (test)".to_owned())
++        });
++        let error = match (memory, validation) {
++            (None, None) => return Some(value),
++            (Some(error), _) => {
++                OUT_OF_MEMORY.set(true);
++                error
++            }
++            // What an earlier failure this frame left invalid.
++            (None, Some(error)) if OUT_OF_MEMORY.get() => error,
++            (None, Some(error)) => panic!("wgpu error: {error}"),
++        };
++        let bit = 1 << kind as u32;
++        if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
++            log::warn!(
++                "Horizon renderer: video memory is full; {} ({error})",
++                kind.consequence()
++            );
+         }
+-        // What an earlier failure this frame left invalid.
+-        (None, Some(error)) if OUT_OF_MEMORY.get() => error,
+-        (None, Some(error)) => panic!("wgpu error: {error}"),
+-    };
+-    let bit = 1 << kind as u32;
+-    if WARNED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+-        log::warn!(
+-            "Horizon renderer: video memory is full; {} ({error})",
+-            kind.consequence()
+-        );
++        None
+     }
+-    None
+ }
+ 
+ /// A buffer of `size` bytes, for one a frame grows: `None` where there was no room for it.
+diff --git a/crates/horizon-client-render/src/gfx/hdr_stats.rs b/crates/horizon-client-render/src/gfx/hdr_stats.rs
+index 317d1c2..dccc501 100644
+--- a/crates/horizon-client-render/src/gfx/hdr_stats.rs
++++ b/crates/horizon-client-render/src/gfx/hdr_stats.rs
+@@ -162,3 +162,24 @@ impl EmissionStats {
+         queue.submit([encoder.finish()]);
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::shader;
++
++    #[test]
++    fn shader_validates_and_avoids_wgsl_reserved_array_identifier() {
++        let src = shader();
++        assert!(
++            !src.contains("switch array {"),
++            "WebKit WGSL rejects `array` as an identifier because `array` is a predeclared type generator"
++        );
++        let module = naga::front::wgsl::parse_str(&src).expect("hdr_stats WGSL must parse");
++        naga::valid::Validator::new(
++            naga::valid::ValidationFlags::all(),
++            naga::valid::Capabilities::all(),
++        )
++        .validate(&module)
++        .expect("hdr_stats WGSL must validate");
++    }
++}
+diff --git a/crates/horizon-client-render/src/gfx/occlusion.rs b/crates/horizon-client-render/src/gfx/occlusion.rs
+index 1195c27..38013be 100644
+--- a/crates/horizon-client-render/src/gfx/occlusion.rs
++++ b/crates/horizon-client-render/src/gfx/occlusion.rs
+@@ -1079,6 +1079,12 @@ struct Worker {
+ 
+ impl Worker {
+     fn spawn(min_y: i32, sections: i32) -> Option<Self> {
++        // Browser WASM: each Web Worker instantiates the entire WASM module (~60-100 MiB JSC RSS
++        // on iOS Safari), and the renderer rebuilds three times during startup. Use the render
++        // thread's built-in synchronous occlusion search fallback instead.
++        if cfg!(target_arch = "wasm32") {
++            return None;
++        }
+         let (jobs, job_rx) = mpsc::channel::<Job>();
+         let (done_tx, done) = mpsc::channel();
+         horizon_os::thread::Builder::new()
+diff --git a/crates/horizon-client-render/src/gfx/oit.rs b/crates/horizon-client-render/src/gfx/oit.rs
+index 01bd93b..bc2ad25 100644
+--- a/crates/horizon-client-render/src/gfx/oit.rs
++++ b/crates/horizon-client-render/src/gfx/oit.rs
+@@ -312,10 +312,19 @@ impl Oit {
+             &["fs_oit_bounds", "fs_oit_transmittance", "fs_oit_accumulate"],
+             early_z,
+         );
++        let supports_vertex_storage = device.limits().max_storage_buffers_per_shader_stage >= 2;
++        let world_source = if supports_vertex_storage {
++            world_source
++        } else {
++            super::strip_vertex_storage_blocks(&world_source)
++        };
+         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+             label: Some("Horizon improved transparency"),
+             source: wgpu::ShaderSource::Wgsl(
+-                (super::terrain_shader() + include_str!("../oit.wgsl") + &world_source).into(),
++                (super::terrain_shader_for(supports_vertex_storage)
++                    + include_str!("../oit.wgsl")
++                    + &world_source)
++                    .into(),
+             ),
+         });
+         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
 diff --git a/crates/horizon-client-render/src/gfx/pack_visibility.rs b/crates/horizon-client-render/src/gfx/pack_visibility.rs
 index a521eb4..aa5eb7d 100644
 --- a/crates/horizon-client-render/src/gfx/pack_visibility.rs
@@ -764,8 +2396,247 @@ index a521eb4..aa5eb7d 100644
              match self.core_sky.as_ref().filter(|c| c.draws_sunrise()) {
                  Some(core) => {
                      core.draw_sunrise(pass);
+diff --git a/crates/horizon-client-render/src/gfx/stars.wgsl b/crates/horizon-client-render/src/gfx/stars.wgsl
+index 10a947a..13d26ff 100644
+--- a/crates/horizon-client-render/src/gfx/stars.wgsl
++++ b/crates/horizon-client-render/src/gfx/stars.wgsl
+@@ -9,7 +9,7 @@ struct Stars {
+ }
+ @group(0) @binding(0) var<uniform> stars: Stars;
+ 
+-@vertex fn vs_stars(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
++@vertex fn vs_stars(@location(0) position: vec3<f32>) -> @builtin(position) @invariant vec4<f32> {
+     return stars.clip_from_sky * vec4(position, 1.0);
+ }
+ 
+diff --git a/crates/horizon-client-render/src/gfx/surface_setup.rs b/crates/horizon-client-render/src/gfx/surface_setup.rs
+index 55f04f3..86da57d 100644
+--- a/crates/horizon-client-render/src/gfx/surface_setup.rs
++++ b/crates/horizon-client-render/src/gfx/surface_setup.rs
+@@ -41,11 +41,15 @@ pub(super) fn set_up_surface(
+     log_step: bool,
+ ) -> std::result::Result<(wgpu::SurfaceConfiguration, wgpu::SurfaceCapabilities), String> {
+     let max_side = device.limits().max_texture_dimension_2d;
++    #[cfg(target_arch = "wasm32")]
++    let (req_w, req_h) = horizon_os::web::cap_surface_size(size.width, size.height);
++    #[cfg(not(target_arch = "wasm32"))]
++    let (req_w, req_h) = (size.width, size.height);
+     let mut config = surface
+         .get_default_config(
+             adapter,
+-            size.width.clamp(1, max_side),
+-            size.height.clamp(1, max_side),
++            req_w.clamp(1, max_side),
++            req_h.clamp(1, max_side),
+         )
+         .ok_or("surface has no supported configuration")?;
+     config.format = surface_format(&caps.formats, config.format);
+@@ -96,8 +100,7 @@ pub(super) fn log_configured(config: &wgpu::SurfaceConfiguration, start: Option<
+         config.format,
+         config.present_mode,
+     );
+-    let changed = LOGGED
+-        .lock()
++    let changed = horizon_os::sync::lock(&LOGGED)
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+         .replace(key)
+         != Some(key);
+@@ -208,6 +211,8 @@ pub(super) async fn open_adapter(
+     }
+     describe_adapter(adapter);
+     let info = adapter.get_info();
++    // On WebGL2 (`Backend::Gl`), `adapter.limits()` already reports the exact GLES 3.00
++    // hardware limits (zero storage/compute buffers, real MAX_UNIFORM_BLOCK_SIZE / MAX_TEXTURE_SIZE).
+     let limits = adapter.limits();
+     if let Err(e) = check_layers(adapter, needs.layers) {
+         return Err(AdapterFailure::Failed(format!("{name}: {e}")));
+@@ -281,8 +286,35 @@ pub(super) async fn open_adapter(
+             return;
+         }
+         log::warn!("Horizon renderer: the graphics device was lost ({reason:?}: {message})");
++        #[cfg(target_arch = "wasm32")]
++        horizon_os::web::report_incident(
++            "gpu_device_lost",
++            "renderer",
++            &format!("{reason:?}: {message}"),
++        );
+         lost.store(true, std::sync::atomic::Ordering::Relaxed);
+     });
++    #[cfg(target_arch = "wasm32")]
++    {
++        let oom_lost = device_lost.clone();
++        device.on_uncaptured_error(Arc::new(move |error| match error {
++            wgpu::Error::OutOfMemory { source } => {
++                log::warn!(
++                    "Horizon renderer: WebGPU out of video memory ({source}); scheduling async device recovery"
++                );
++                horizon_os::web::report_incident("gpu_oom", "renderer", &format!("{source}"));
++                oom_lost.store(true, std::sync::atomic::Ordering::Relaxed);
++            }
++            other => {
++                log::error!("Horizon renderer: uncaptured WebGPU error: {other}");
++                horizon_os::web::report_incident(
++                    "gpu_validation_error",
++                    "renderer",
++                    &format!("{other}"),
++                );
++            }
++        }));
++    }
+     let configured = match (surface, caps) {
+         (Some(surface), Some(caps)) => Some(
+             set_up_surface(
+diff --git a/crates/horizon-client-render/src/gfx/upload.rs b/crates/horizon-client-render/src/gfx/upload.rs
+index 153ca6a..825b4a6 100644
+--- a/crates/horizon-client-render/src/gfx/upload.rs
++++ b/crates/horizon-client-render/src/gfx/upload.rs
+@@ -68,6 +68,7 @@ pub struct Uploads {
+     receiver: Mutex<mpsc::Receiver<Chunk>>,
+     epoch: u64,
+     last_finish_at: Instant,
++    mapping_failed: bool,
+ }
+ 
+ impl Uploads {
+@@ -91,8 +92,15 @@ impl Uploads {
+             receiver: Mutex::new(receiver),
+             epoch: 0,
+             last_finish_at: Instant::now(),
++            mapping_failed: false,
+         }
+     }
++    /// Whether a staging buffer failed to map (`OperationError: getMappedRange failed` on a lost
++    /// or OOM WebGPU device, e.g. iOS Safari WebKit). `Renderer::device_lost` polls this so
++    /// recovery rebuilds the device cleanly instead of panicking the engine.
++    pub fn mapping_failed(&self) -> bool {
++        self.mapping_failed
++    }
+     /// Power-of-two capacity for an oversized write, or `self.chunk` for regular writes.
+     /// Rounding oversized buffers prevents #2826 (one permanent buffer per frame while a
+     /// large upload grows slightly each frame) while still advancing `offset` only by the
+@@ -130,9 +138,9 @@ impl Uploads {
+             .min_by_key(|(_, c)| c.buffer.size())
+             .map(|(i, _)| i)
+     }
+-    /// A mapped staging slice of exactly `size` bytes, aligned to at least
+-    /// `alignment` and `MAP_ALIGNMENT`.
+-    fn allocate(&mut self, size: NonZeroU64, alignment: NonZeroU64) -> wgpu::BufferSlice<'_> {
++    /// Allocates a mapped staging sub-range of exactly `size` bytes, aligned to at least
++    /// `alignment` and `MAP_ALIGNMENT`, returning `(active_chunk_index, start_offset)`.
++    fn allocate_range(&mut self, size: NonZeroU64, alignment: NonZeroU64) -> (usize, u64) {
+         let size = size.get();
+         assert!(
+             size.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+@@ -167,7 +175,19 @@ impl Uploads {
+ 
+         let chunk = &mut self.active_chunks[index];
+         let start = chunk.allocate(size, alignment);
+-        chunk.buffer.slice(start..start + size)
++        (index, start)
++    }
++    fn record_mapping_failure(&mut self, chunk_index: usize, err: &wgpu::MapRangeError) {
++        if !self.mapping_failed {
++            log::warn!(
++                "Horizon renderer: staging buffer map failed ({err}); signalling device loss"
++            );
++            self.mapping_failed = true;
++        }
++        // Drop the broken/unmapped chunk so `finish()` never calls `unmap()` on a lost buffer.
++        if chunk_index < self.active_chunks.len() {
++            let _ = self.active_chunks.swap_remove(chunk_index);
++        }
+     }
+     fn receive_chunks(&mut self) {
+         let receiver = self
+@@ -239,25 +259,35 @@ impl Uploads {
+             return;
+         };
+         let alignment = NonZeroU64::new(TEXTURE_COPY_OFFSET_ALIGNMENT).expect("non-zero alignment");
+-        let slice = self.allocate(size, alignment);
+-        {
+-            let mut view = slice
+-                .get_mapped_range_mut()
+-                .expect("staging belt slices are mapped");
+-            if row == padded {
+-                view.slice(..).copy_from_slice(pixels);
+-            } else {
+-                for (i, src) in pixels.chunks(row).enumerate() {
+-                    view.slice(i * padded..i * padded + src.len())
+-                        .copy_from_slice(src);
++        let (chunk_index, start) = self.allocate_range(size, alignment);
++        let map_err = {
++            let slice = self.active_chunks[chunk_index]
++                .buffer
++                .slice(start..start + size.get());
++            match slice.get_mapped_range_mut() {
++                Ok(mut view) => {
++                    if row == padded {
++                        view.slice(..).copy_from_slice(pixels);
++                    } else {
++                        for (i, src) in pixels.chunks(row).enumerate() {
++                            view.slice(i * padded..i * padded + src.len())
++                                .copy_from_slice(src);
++                        }
++                    }
++                    None
+                 }
++                Err(err) => Some(err),
+             }
++        };
++        if let Some(err) = map_err {
++            self.record_mapping_failure(chunk_index, &err);
++            return;
+         }
+         encoder.copy_buffer_to_texture(
+             wgpu::TexelCopyBufferInfo {
+-                buffer: slice.buffer(),
++                buffer: &self.active_chunks[chunk_index].buffer,
+                 layout: wgpu::TexelCopyBufferLayout {
+-                    offset: slice.offset(),
++                    offset: start,
+                     bytes_per_row: Some(padded as u32),
+                     rows_per_image: Some(height),
+                 },
+@@ -288,13 +318,30 @@ impl Uploads {
+             "buffer upload at {offset} of {size} bytes must be 4-byte aligned"
+         );
+         let alignment = NonZeroU64::new(wgpu::COPY_BUFFER_ALIGNMENT).expect("non-zero alignment");
+-        let slice = self.allocate(size, alignment);
+-        encoder.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, offset, size.get());
+-        slice
+-            .get_mapped_range_mut()
+-            .expect("staging belt slices are mapped")
+-            .slice(..)
+-            .copy_from_slice(bytes);
++        let (chunk_index, start) = self.allocate_range(size, alignment);
++        let map_err = {
++            let slice = self.active_chunks[chunk_index]
++                .buffer
++                .slice(start..start + size.get());
++            match slice.get_mapped_range_mut() {
++                Ok(mut view) => {
++                    view.slice(..).copy_from_slice(bytes);
++                    None
++                }
++                Err(err) => Some(err),
++            }
++        };
++        if let Some(err) = map_err {
++            self.record_mapping_failure(chunk_index, &err);
++            return;
++        }
++        encoder.copy_buffer_to_buffer(
++            &self.active_chunks[chunk_index].buffer,
++            start,
++            target,
++            offset,
++            size.get(),
++        );
+     }
+     /// Close this frame's staging buffers: they come back for reuse once the
+     /// encoder's submission finishes on the GPU, and stale burst chunks are
 diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
-index c73e9bd..0f8d316 100644
+index c73e9bd..22d594a 100644
 --- a/crates/horizon-client-render/src/graphics.rs
 +++ b/crates/horizon-client-render/src/graphics.rs
 @@ -837,6 +837,10 @@ impl Graphics {
@@ -779,7 +2650,17 @@ index c73e9bd..0f8d316 100644
      /// Distant surface terrain range, in chunks; 0 disables LODs.
      pub lod_distance: u32,
      /// How finely far terrain is drawn; Full unless the player picks Reduced.
-@@ -988,6 +992,7 @@ impl Default for Graphics {
+@@ -983,11 +987,17 @@ pub struct Graphics {
+     /// not `shaderPack`, which versions before the clean-room rewrite saved and which stays
+     /// ignored.
+     pub shader_pack: String,
++    /// Web Desktop: lock only `["Escape"]` in HTML5 Fullscreen so single-tap Escape opens
++    /// menus without dropping fullscreen (long-press Escape / F11 / Alt+Tab always exit).
++    pub keep_fullscreen_on_esc: bool,
++    /// Web Multitasking: smoothly mute game audio whenever the browser tab is hidden or unfocused.
++    pub mute_in_background: bool,
+ }
+ impl Default for Graphics {
      fn default() -> Self {
          Self {
              preset: Preset::Custom,
@@ -787,7 +2668,16 @@ index c73e9bd..0f8d316 100644
              lod_distance: 0,
              far_detail: FarDetail::Full,
              cave_culling: true,
-@@ -1135,6 +1140,9 @@ impl Graphics {
+@@ -1046,6 +1056,8 @@ impl Default for Graphics {
+             watchdog_driver: None,
+             translucent_batching: true,
+             shader_pack: String::new(),
++            keep_fullscreen_on_esc: true,
++            mute_in_background: false,
+         }
+     }
+ }
+@@ -1135,6 +1147,9 @@ impl Graphics {
              let number = |d: u32| value.parse().unwrap_or(d);
              match key.trim() {
                  "preset" => g.preset = Preset::parse(value),
@@ -797,7 +2687,16 @@ index c73e9bd..0f8d316 100644
                  "lodDistance" => {
                      g.lod_distance = number(g.lod_distance).min(crate::lod::MAX_CHUNKS)
                  }
-@@ -1341,6 +1349,10 @@ impl Graphics {
+@@ -1234,6 +1249,8 @@ impl Graphics {
+                 "watchdogApi" => g.watchdog_api = GraphicsApi::from_name(value),
+                 "watchdogDriver" => g.watchdog_driver = Some(value.to_owned()),
+                 "pickedShaderPack" => g.shader_pack = value.to_owned(),
++                "keepFullscreenOnEsc" => g.keep_fullscreen_on_esc = flag(g.keep_fullscreen_on_esc),
++                "muteInBackground" => g.mute_in_background = flag(g.mute_in_background),
+                 "overlay" => {
+                     g.overlay = match value {
+                         "fps" => Overlay::Fps,
+@@ -1341,6 +1358,15 @@ impl Graphics {
              text += &format!("watchdogDriver:{driver}\n");
          }
          text += &format!("msaa4x:{}\n", bool_text(self.msaa4x));
@@ -805,10 +2704,30 @@ index c73e9bd..0f8d316 100644
 +            "dynamicRenderDistance:{}\n",
 +            bool_text(self.dynamic_render_distance)
 +        );
++        text += &format!(
++            "keepFullscreenOnEsc:{}\nmuteInBackground:{}\n",
++            bool_text(self.keep_fullscreen_on_esc),
++            bool_text(self.mute_in_background)
++        );
          text
      }
      pub fn save(&self, dir: &Path) {
-@@ -1675,6 +1687,7 @@ mod tests {
+@@ -1391,6 +1417,14 @@ impl Graphics {
+     /// pools take their size when they start.
+     pub fn worker_threads(&self) -> usize {
+         if self.workers > 0 {
++            #[cfg(target_arch = "wasm32")]
++            {
++                let cap = horizon_os::thread::available_parallelism()
++                    .map(usize::from)
++                    .unwrap_or(1);
++                return (self.workers as usize).min(cap);
++            }
++            #[cfg(not(target_arch = "wasm32"))]
+             return self.workers as usize;
+         }
+         // Vanilla's count (Util.maxAllowedExecutorThreads: every core but
+@@ -1675,6 +1709,7 @@ mod tests {
      fn round_trips() {
          let g = Graphics {
              preset: Preset::Balanced,
@@ -816,6 +2735,39 @@ index c73e9bd..0f8d316 100644
              lod_distance: 256,
              far_detail: FarDetail::Reduced,
              cave_culling: false,
+@@ -1734,6 +1769,8 @@ mod tests {
+             watchdog_driver: Some("Dx12 10de:25a9 NVIDIA GeForce RTX 2050; ; 32.0.16.2124".into()),
+             translucent_batching: false,
+             shader_pack: "Golden Hour".into(),
++            keep_fullscreen_on_esc: false,
++            mute_in_background: true,
+         };
+         assert_eq!(Graphics::parse(&g.serialize()), g);
+         // 4x MSAA replaces FXAA, TAA and its upscaling, in a file that names them too.
+@@ -2090,4 +2127,23 @@ mod tests {
+         assert_eq!(g.battery_limit(260, true, false), 30);
+         assert_eq!(g.battery_limit(10, true, false), 10);
+     }
++
++    #[test]
++    fn web_fullscreen_and_background_audio_prefs_round_trip() {
++        let defaults = Graphics::default();
++        assert!(defaults.keep_fullscreen_on_esc);
++        assert!(!defaults.mute_in_background);
++
++        let custom = Graphics {
++            keep_fullscreen_on_esc: false,
++            mute_in_background: true,
++            ..defaults
++        };
++        let text = custom.serialize();
++        assert!(text.contains("keepFullscreenOnEsc:false\n"));
++        assert!(text.contains("muteInBackground:true\n"));
++        let parsed = Graphics::parse(&text);
++        assert!(!parsed.keep_fullscreen_on_esc);
++        assert!(parsed.mute_in_background);
++    }
+ }
 diff --git a/crates/horizon-client-render/src/graphics_preset.rs b/crates/horizon-client-render/src/graphics_preset.rs
 index 21be685..7c31ff7 100644
 --- a/crates/horizon-client-render/src/graphics_preset.rs
@@ -848,7 +2800,7 @@ index 21be685..7c31ff7 100644
              entity_shadows: true,
              biome_blend: 3,
 diff --git a/crates/horizon-client-render/src/graphics_ui.rs b/crates/horizon-client-render/src/graphics_ui.rs
-index 8cfa9e0..8066a86 100644
+index 8cfa9e0..b5b8396 100644
 --- a/crates/horizon-client-render/src/graphics_ui.rs
 +++ b/crates/horizon-client-render/src/graphics_ui.rs
 @@ -104,6 +104,7 @@ impl Page {
@@ -859,7 +2811,41 @@ index 8cfa9e0..8066a86 100644
      LodDistance,
      FarDetail,
      CaveCulling,
-@@ -222,6 +223,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+@@ -157,6 +158,10 @@ pub enum H {
+     ShaderPacks,
+     GraphicsApi,
+     TranslucentBatching,
++    /// Web Desktop: keep fullscreen active on single-tap Escape via Keyboard Lock (`["Escape"]`).
++    KeepFullscreenOnEsc,
++    /// Web Multitasking: mute game audio while the browser tab is hidden or unfocused.
++    MuteInBackground,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -219,9 +224,34 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+                         ),
+                     ],
+                 ),
++                (
++                    "Adaptive Performance",
++                    vec![
++                        h(
++                            H::DynamicResolution,
++                            Medium,
++                            "Raises Resolution Scale toward 100% while the frame rate allows it.",
++                        ),
++                        h(
++                            H::ResolutionScale,
++                            High,
++                            "World pixels per screen pixel. Below 100% is faster on the GPU.",
++                        ),
++                        h(
++                            H::TargetFps,
++                            Low,
++                            "The frame rate Dynamic Resolution keeps.",
++                        ),
++                    ],
++                ),
                  (
                      "Distance",
                      vec![
@@ -871,7 +2857,46 @@ index 8cfa9e0..8066a86 100644
                          v(
                              Opt::RenderDistance,
                              High,
-@@ -914,6 +920,9 @@ impl H {
+@@ -250,6 +280,16 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+                     vec![
+                         v(Opt::GuiScale, None, "Size of menus and the HUD."),
+                         v(Opt::Fullscreen, None, "Fills the screen (borderless)."),
++                        h(
++                            H::KeepFullscreenOnEsc,
++                            None,
++                            "Single-tap Esc opens menus in fullscreen; hold Esc or press F11/Alt+Tab to leave.",
++                        ),
++                        h(
++                            H::MuteInBackground,
++                            None,
++                            "Mutes game audio while this tab is hidden or unfocused.",
++                        ),
+                         v(
+                             Opt::ExclusiveFullscreen,
+                             None,
+@@ -397,21 +437,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
+                 (
+                     "Image",
+                     vec![
+-                        h(
+-                            H::ResolutionScale,
+-                            High,
+-                            "World pixels per screen pixel. Below 100% is faster on the GPU.",
+-                        ),
+-                        h(
+-                            H::DynamicResolution,
+-                            Medium,
+-                            "Raises Resolution Scale toward 100% while the frame rate allows it.",
+-                        ),
+-                        h(
+-                            H::TargetFps,
+-                            Low,
+-                            "The frame rate Dynamic Resolution keeps.",
+-                        ),
+                         h(
+                             H::Antialiasing,
+                             Medium,
+@@ -914,6 +939,9 @@ impl H {
          let g = &s.horizon;
          match self {
              H::Preset => labelled("Horizon Preset", g.preset.label()),
@@ -881,7 +2906,18 @@ index 8cfa9e0..8066a86 100644
              H::LodDistance => match g.lod_distance {
                  0 => labelled("LOD Distance", "Off"),
                  n => labelled("LOD Distance", lang::tr("%s chunks", &[&n])),
-@@ -1093,6 +1102,7 @@ impl H {
+@@ -1041,6 +1069,10 @@ impl H {
+                 "Translucent Batching",
+                 on_off(g.translucent_batching && crate::graphics::translucent_batching_offered()),
+             ),
++            H::KeepFullscreenOnEsc => {
++                labelled("Keep Fullscreen on Esc", on_off(g.keep_fullscreen_on_esc))
++            }
++            H::MuteInBackground => labelled("Mute in Background", on_off(g.mute_in_background)),
+             H::Overlay => labelled(
+                 "Performance Overlay",
+                 match g.overlay {
+@@ -1093,6 +1125,7 @@ impl H {
          }
          let g = &mut s.horizon;
          match self {
@@ -889,7 +2925,16 @@ index 8cfa9e0..8066a86 100644
              H::FarDetail => {
                  g.far_detail = step(&[FarDetail::Full, FarDetail::Reduced], g.far_detail, back)
              }
-@@ -1231,6 +1241,7 @@ fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
+@@ -1172,6 +1205,8 @@ impl H {
+                 set_graphics_api(s, next);
+             }
+             H::TranslucentBatching => g.translucent_batching = !g.translucent_batching,
++            H::KeepFullscreenOnEsc => g.keep_fullscreen_on_esc = !g.keep_fullscreen_on_esc,
++            H::MuteInBackground => g.mute_in_background = !g.mute_in_background,
+             H::Pacing => {
+                 g.pacing = match g.pacing {
+                     Pacing::Efficient => Pacing::Precise,
+@@ -1231,6 +1266,7 @@ fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
  fn graphics_key_item(key: &str) -> Option<H> {
      Some(match key {
          "preset" => H::Preset,
@@ -897,7 +2942,16 @@ index 8cfa9e0..8066a86 100644
          "lodDistance" => H::LodDistance,
          "farDetail" => H::FarDetail,
          "caveCulling" => H::CaveCulling,
-@@ -1467,6 +1478,7 @@ impl Item {
+@@ -1279,6 +1315,8 @@ fn graphics_key_item(key: &str) -> Option<H> {
+         "rayTracing" => H::RayTracing,
+         "graphicsApi" => H::GraphicsApi,
+         "batchTranslucent" => H::TranslucentBatching,
++        "keepFullscreenOnEsc" => H::KeepFullscreenOnEsc,
++        "muteInBackground" => H::MuteInBackground,
+         _ => return None,
+     })
+ }
+@@ -1467,6 +1505,7 @@ impl Item {
      pub fn switch(self, s: &Settings) -> Option<bool> {
          let g = &s.horizon;
          Some(match self {
@@ -905,7 +2959,16 @@ index 8cfa9e0..8066a86 100644
              Item::Horizon(H::CaveCulling) => g.cave_culling,
              Item::Horizon(H::OpaqueIce) => g.opaque_ice,
              Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
-@@ -1531,7 +1543,12 @@ impl Item {
+@@ -1487,6 +1526,8 @@ impl Item {
+             Item::Horizon(H::TranslucentBatching) => {
+                 g.translucent_batching && crate::graphics::translucent_batching_offered()
+             }
++            Item::Horizon(H::KeepFullscreenOnEsc) => g.keep_fullscreen_on_esc,
++            Item::Horizon(H::MuteInBackground) => g.mute_in_background,
+             Item::Vanilla(Opt::Vsync) => s.vsync,
+             Item::Extra(e) => return e.switch(&s.extras),
+             Item::Vanilla(Opt::Fullscreen) => s.fullscreen,
+@@ -1531,7 +1572,12 @@ impl Item {
          }
          match self {
              // Options.applyGraphicsPreset, as Video Settings' slider does it.
@@ -919,7 +2982,7 @@ index 8cfa9e0..8066a86 100644
              Item::Horizon(h) => h.set_slider(s, v),
              Item::Extra(_) | Item::Benchmark(_) => return,
          }
-@@ -1556,6 +1573,7 @@ impl Item {
+@@ -1556,6 +1602,7 @@ impl Item {
              Item::Extra(_)
                  | Item::Horizon(
                      H::Preset
@@ -927,7 +2990,40 @@ index 8cfa9e0..8066a86 100644
                          | H::Overlay
                          | H::ScreenshotQuality
                          | H::Pacing
-@@ -3390,6 +3408,16 @@ mod tests {
+@@ -1568,6 +1615,8 @@ impl Item {
+                         | H::RayTracing
+                         | H::GraphicsApi
+                         | H::TranslucentBatching
++                        | H::KeepFullscreenOnEsc
++                        | H::MuteInBackground
+                 )
+                 | Item::Vanilla(
+                     Opt::GuiScale
+@@ -1613,6 +1662,23 @@ impl Item {
+ 
+ /// Whether a setting is on the screen now: Upscaling only while TAA is, which does it.
+ fn shown(item: Item, s: &Settings) -> bool {
++    #[cfg(target_arch = "wasm32")]
++    match item {
++        Item::Vanilla(Opt::ExclusiveFullscreen | Opt::ExclusiveMode) => return false,
++        Item::Vanilla(Opt::Fullscreen) => return horizon_os::web::fullscreen_supported(),
++        Item::Horizon(H::KeepFullscreenOnEsc) => {
++            return horizon_os::web::keyboard_lock_supported();
++        }
++        Item::Horizon(H::MuteInBackground) => return true,
++        _ => {}
++    }
++    #[cfg(not(target_arch = "wasm32"))]
++    if matches!(
++        item,
++        Item::Horizon(H::KeepFullscreenOnEsc | H::MuteInBackground)
++    ) {
++        return false;
++    }
+     match item {
+         Item::Horizon(H::Upscaling) => s.horizon.taa,
+         Item::Extra(crate::extras::Item::Fullbright) => !s.fullbright_held,
+@@ -3390,6 +3456,16 @@ mod tests {
          assert!(s.horizon.fxaa && !s.horizon.taa && !s.horizon.msaa4x);
          assert_eq!(s.horizon.upscaling, Upscaling::Native);
  
@@ -944,11 +3040,161 @@ index 8cfa9e0..8066a86 100644
          // HDR and GraphicsApi clear their startup/watchdog holds, and GraphicsApi syncs options.txt.
          s.horizon.hdr_failed_start = Some("driver".into());
          s.horizon.safe_start = Some("driver".into());
+@@ -3423,6 +3499,27 @@ mod tests {
+         assert!(s.horizon.fog);
+         assert_eq!(s.horizon.workers, 128);
+     }
++
++    #[test]
++    fn web_fullscreen_and_background_mute_options_are_presetless_and_switchable() {
++        let mut s = Settings::default();
++        s.horizon.preset = Preset::Balanced;
++
++        assert!(!shown(Item::Horizon(H::KeepFullscreenOnEsc), &s));
++        assert!(!shown(Item::Horizon(H::MuteInBackground), &s));
++
++        set_key(&mut s, "keepFullscreenOnEsc", "false").unwrap();
++        set_key(&mut s, "muteInBackground", "true").unwrap();
++        assert!(!s.horizon.keep_fullscreen_on_esc);
++        assert!(s.horizon.mute_in_background);
++        assert_eq!(s.horizon.preset, Preset::Balanced);
++
++        Item::Horizon(H::KeepFullscreenOnEsc).cycle(&mut s, false, [1280, 720], &NONE);
++        Item::Horizon(H::MuteInBackground).cycle(&mut s, false, [1280, 720], &NONE);
++        assert!(s.horizon.keep_fullscreen_on_esc);
++        assert!(!s.horizon.mute_in_background);
++        assert_eq!(s.horizon.preset, Preset::Balanced);
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/horizon-client-render/src/hdr_stats.wgsl b/crates/horizon-client-render/src/hdr_stats.wgsl
+index b7213c9..0252964 100644
+--- a/crates/horizon-client-render/src/hdr_stats.wgsl
++++ b/crates/horizon-client-render/src/hdr_stats.wgsl
+@@ -20,11 +20,14 @@ struct Params {
+     // threshold lies, for bright parts and for all over (hdr.rs `Masks`).
+     parts: f32,
+     whole: f32,
++    // 16-byte uniform buffer alignment required by WebGL2 (DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED).
++    _pad0: f32,
++    _pad1: f32,
+ };
+ @group(0) @binding(8) var<uniform> params: Params;
+ 
+-fn texel(array: u32, at: vec2<i32>, layer: i32) -> vec4<f32> {
+-    switch array {
++fn texel(array_index: u32, at: vec2<i32>, layer: i32) -> vec4<f32> {
++    switch array_index {
+         case 0u: { return textureLoad(sprites, at, layer, 0); }
+         case 1u: { return textureLoad(sprites_1, at, layer, 0); }
+         case 2u: { return textureLoad(sprites_2, at, layer, 0); }
+@@ -43,10 +46,10 @@ fn texel(array: u32, at: vec2<i32>, layer: i32) -> vec4<f32> {
+ 
+ @fragment fn fs_stats(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+     let layer = i32(pos.x);
+-    let array = u32(pos.y);
++    let array_index = u32(pos.y);
+     // Only the first eight arrays are bound here: past them the thresholds stay 0 and
+     // every pixel of a light source may shine, as with HDR off.
+-    if array >= 8u {
++    if array_index >= 8u {
+         return vec4(0.0);
+     }
+     // Every array holds sprites of the same size.
+@@ -56,7 +59,7 @@ fn texel(array: u32, at: vec2<i32>, layer: i32) -> vec4<f32> {
+     var opaque = false;
+     for (var y = 0; y < size.y; y++) {
+         for (var x = 0; x < size.x; x++) {
+-            let c = texel(array, vec2(x, y), layer);
++            let c = texel(array_index, vec2(x, y), layer);
+             if c.a >= 0.5 {
+                 let b = brightness(c.rgb);
+                 lo = min(lo, b);
 diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
-index ebd9fc2..ff7eadd 100644
+index ebd9fc2..0389076 100644
 --- a/crates/horizon-client-render/src/hud.rs
 +++ b/crates/horizon-client-render/src/hud.rs
-@@ -1188,6 +1188,17 @@ impl HudAtlas {
+@@ -188,14 +188,20 @@ pub fn skinned(
+     drawn
+ }
+ /// Atlas rows reserved for glyphs rasterized at run time.
++#[cfg(not(target_arch = "wasm32"))]
+ pub const GLYPH_ROWS: u32 = 512;
++#[cfg(target_arch = "wasm32")]
++pub const GLYPH_ROWS: u32 = 256;
+ /// The largest atlas side: the 2D texture limit of the GPUs Horizon runs on
+ /// (Apple silicon, RADV and Intel allow 16384; NVIDIA 32768).
+ pub const MAX_ATLAS_SIZE: u32 = 16384;
+ /// 128x128 atlas slots for map textures. A lobby paints its signs as walls of
+ /// framed maps, so the pool holds a wall; too few slots re-upload every map
+ /// every frame. 26.3's `MapTextureManager` keeps a texture per map instead.
++#[cfg(not(target_arch = "wasm32"))]
+ pub const MAP_SLOTS: usize = 256;
++#[cfg(target_arch = "wasm32")]
++pub const MAP_SLOTS: usize = 32;
+ /// The atlas sprite of map slot `slot` (`horizon/map{slot}`), named once:
+ /// every map shown asks for its slot's each frame.
+ pub fn map_slot_sprite(slot: usize) -> Option<&'static str> {
+@@ -208,28 +214,46 @@ pub const MINIMAP_SPRITE: &str = "horizon/minimap";
+ /// A mod's own image (`mod_image`), drawn with `native_sprite`; big
+ /// enough for a world map's 1024 blocks at a block a pixel.
+ pub const MOD_IMAGE_SPRITE: &str = "horizon/modimage";
++#[cfg(not(target_arch = "wasm32"))]
+ pub const MOD_IMAGE_SIZE: u32 = 1024;
++#[cfg(target_arch = "wasm32")]
++pub const MOD_IMAGE_SIZE: u32 = 512;
+ /// Atlas slots for downloaded player skins (`skins/<sha1>`), 64x64 each.
+ /// Vanilla registers a texture per skin. Here the slots are shared
+ /// (`skins::SkinSlots`): skins drawn in the last frame keep theirs, and a
+ /// skin past them shows the default skin until a slot frees up.
++#[cfg(not(target_arch = "wasm32"))]
+ pub const SKIN_SLOTS: usize = 128;
++#[cfg(target_arch = "wasm32")]
++pub const SKIN_SLOTS: usize = 32;
+ /// Reused by the visible rows of the classic world selector.
++#[cfg(not(target_arch = "wasm32"))]
+ pub const WORLD_ICON_SLOTS: usize = 32;
++#[cfg(target_arch = "wasm32")]
++pub const WORLD_ICON_SLOTS: usize = 8;
+ /// Atlas slots for the pack icons on the pack screen, one per icon drawn
+ /// (`PackSelectionScreen.loadPackIcon` registers a texture per pack): two lists
+ /// of 36-pixel rows at GUI scale 2 on a 4K screen still fit.
++#[cfg(not(target_arch = "wasm32"))]
+ pub const PACK_ICON_SLOTS: usize = 64;
++#[cfg(target_arch = "wasm32")]
++pub const PACK_ICON_SLOTS: usize = 8;
+ /// A pack icon slot's side: vanilla's own icons are 128x128.
+ pub const PACK_ICON_SIZE: u32 = 128;
+ /// Atlas slots for armour trim textures made at run time (`trims`), each the
+ /// size of the largest trim texture.
++#[cfg(not(target_arch = "wasm32"))]
+ pub const TRIM_SLOTS: usize = 32;
++#[cfg(target_arch = "wasm32")]
++pub const TRIM_SLOTS: usize = 16;
+ /// The atlas slot native mods paint at run time (`native_canvas_upload`):
+ /// their own images, shapes and text, drawn with `native_sprite`.
+ pub const MOD_CANVAS_SPRITE: &str = "horizon/mod-canvas";
+ /// The mod canvas's size in pixels.
++#[cfg(not(target_arch = "wasm32"))]
+ pub const MOD_CANVAS_SIZE: (u32, u32) = (2048, 1024);
++#[cfg(target_arch = "wasm32")]
++pub const MOD_CANVAS_SIZE: (u32, u32) = (512, 512);
+ /// The atlas slot native mods paint world textures into at run time
+ /// (`native_entity_canvas_upload`): pictures for their geometry on entities
+ /// (`native_draw_quad`) and players' capes, apart from the GUI's canvas.
+@@ -1095,7 +1119,9 @@ impl HudAtlas {
+         // once the page returns to the browser: compressed here instead.
+         #[cfg(target_arch = "wasm32")]
+         {
+-            let _ = slot.set(lz4_flex::compress_prepend_size(&raw));
++            let mut compressed = lz4_flex::compress_prepend_size(&raw);
++            compressed.shrink_to_fit();
++            let _ = slot.set(compressed);
+             self.packed = Some(slot);
+             return;
+         }
+@@ -1188,6 +1214,17 @@ impl HudAtlas {
          ));
          Ok(atlas)
      }
@@ -966,7 +3212,30 @@ index ebd9fc2..ff7eadd 100644
      /// Empty slots written at run time: map textures (game/blocks/maps/mod.rs), the
      /// minimap, a native mod's own image, downloaded skins, world and pack
      /// icons and the on-screen keyboard's text. Their pixels are already zero
-@@ -1775,6 +1786,12 @@ impl HudAtlas {
+@@ -1245,17 +1282,20 @@ impl HudAtlas {
+             MOD_CANVAS_SPRITE.into(),
+             MOD_CANVAS_SIZE.0,
+             MOD_CANVAS_SIZE.1,
+-            vec![0; (MOD_CANVAS_SIZE.0 * MOD_CANVAS_SIZE.1 * 4) as usize],
++            Vec::new(),
+         ));
+         // Native mods' world textures (`native_entity_canvas_upload`), blank until they paint.
+         images.push((
+             MOD_ENTITY_CANVAS_SPRITE.into(),
+             MOD_ENTITY_CANVAS_SIZE.0,
+             MOD_ENTITY_CANVAS_SIZE.1,
+-            vec![0; (MOD_ENTITY_CANVAS_SIZE.0 * MOD_ENTITY_CANVAS_SIZE.1 * 4) as usize],
++            Vec::new(),
+         ));
+         // The on-screen keyboard's text and corner masks (ui_theme), rasterized at run time.
++        #[cfg(not(target_arch = "wasm32"))]
+         images.push(("horizon/ui-text".into(), 2048, 1024, Vec::new()));
++        #[cfg(target_arch = "wasm32")]
++        images.push(("horizon/ui-text".into(), 1024, 512, Vec::new()));
+     }
+     /// Only the font's metrics, for a game that draws nothing (the
+     /// integrated or dedicated server): text measures as with the full atlas,
+@@ -1775,6 +1815,12 @@ impl HudAtlas {
          {
              edition.3 = pixels;
          }
@@ -979,6 +3248,50 @@ index ebd9fc2..ff7eadd 100644
          images.push(("horizon/white".into(), 4, 4, vec![255; 64]));
          // The main menu's Mods button, unless a pack brought its own icon.
          let mods_icon = crate::mods_screen::icon_image();
+@@ -1868,9 +1914,10 @@ impl HudAtlas {
+                     );
+                     Ok(layout)
+                 })?;
+-        // A multiple of 1024 rather than a power of two: the default resources
+-        // need 4096x5120 (8192 rows before), Faithful 32x 4096x12288 (16384).
+-        let height = (glyph_region + GLYPH_ROWS).next_multiple_of(1024);
++        // A multiple of 1024 rather than a power of two (512 on browser WASM to save VRAM/RAM):
++        // the default resources need 4096x5120 (8192 rows before), Faithful 32x 4096x12288 (16384).
++        let band = if cfg!(target_arch = "wasm32") { 512 } else { 1024 };
++        let height = (glyph_region + GLYPH_ROWS).next_multiple_of(band);
+         let mut pixels = vec![0u8; (width * height * 4) as usize];
+         let mut sprites = HashMap::new();
+         let mut translucent = HashSet::new();
+@@ -2481,8 +2528,12 @@ impl HudBatch {
+     /// Clear all geometry and per-frame state for reuse with `window` and `inputs`,
+     /// retaining the backing allocations of its buffers.
+     pub fn reset(&mut self, window: [u32; 2], inputs: GuiScale) {
+-        let gui =
+-            horizon_client_input::window::GuiSize::new(window, inputs.requested, inputs.unicode);
++        let gui = gui_size_for(
++            window,
++            inputs.requested,
++            inputs.unicode,
++            GUI_AUTO_STEP_DOWN.load(std::sync::atomic::Ordering::Relaxed),
++        );
+         self.reset_with_gui_size(gui);
+     }
+     /// Clear all geometry and per-frame state for reuse with `gui`, retaining buffer capacity.
+diff --git a/crates/horizon-client-render/src/hud/dynamic_textures.rs b/crates/horizon-client-render/src/hud/dynamic_textures.rs
+index ffcf08f..aa5d632 100644
+--- a/crates/horizon-client-render/src/hud/dynamic_textures.rs
++++ b/crates/horizon-client-render/src/hud/dynamic_textures.rs
+@@ -24,7 +24,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
+ /// 32 x 32, or a whole byte budget (`DYNAMIC_TEXTURE_MOD_BYTES`) of images of one size whose sides
+ /// are powers of two from 32 to 1024 (`DYNAMIC_TEXTURE_MAX_SIDE`): 1024 of 32 x 32, 256 of
+ /// 64 x 64, ..., one of 1024 x 1024.
++#[cfg(not(target_arch = "wasm32"))]
+ const HALF: u32 = 32 * 33;
++#[cfg(target_arch = "wasm32")]
++const HALF: u32 = 16 * 33;
+ 
+ /// The page's size in texels: two halves side by side, 8.5 MiB of atlas, paid only by a game with
+ /// a client mod loaded. Its 1056 rows are 32 more than the atlas's 1024-row slots; the atlas
 diff --git a/crates/horizon-client-render/src/level_loading.rs b/crates/horizon-client-render/src/level_loading.rs
 index 952c1c7..b7261e8 100644
 --- a/crates/horizon-client-render/src/level_loading.rs
@@ -1009,6 +3322,26 @@ index 952c1c7..b7261e8 100644
      assert!(atlas.sprites.contains_key(MOJANG_STUDIOS_LOGO));
  
      let size = [320, 240];
+diff --git a/crates/horizon-client-render/src/oit_world.wgsl b/crates/horizon-client-render/src/oit_world.wgsl
+index 99e37c5..e147cd2 100644
+--- a/crates/horizon-client-render/src/oit_world.wgsl
++++ b/crates/horizon-client-render/src/oit_world.wgsl
+@@ -39,6 +39,7 @@ fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
+     @location(5) origin: vec4<f32>) -> OitAlphaWire {
+     return oit_alpha_vertex(position, terrain_uv(uv, origin.w), layer, light, origin.xyz, origin.w);
+ }
++// @horizon:storage-start
+ @vertex fn vs_terrain_flat_oit_alpha(
+     @builtin(vertex_index) vertex: u32,
+     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+@@ -47,6 +48,7 @@ fn oit_alpha_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32,
+     let origin = slot_origins[block_slots[vertex >> 6u]];
+     return oit_alpha_vertex(position, terrain_uv(uv, origin.w), layer, light, origin.xyz, origin.w);
+ }
++// @horizon:storage-end
+ // Alpha-only path for stages 1 and 2, which never read RGB.
+ fn oit_terrain_alpha(in: OitAlphaWire) -> f32 {
+     let raw_a = sprite(in.uv_alpha_vis.xy, in.layer).a * in.uv_alpha_vis.z;
 diff --git a/crates/horizon-client-render/src/options_file.rs b/crates/horizon-client-render/src/options_file.rs
 index 5945485..cf74b48 100644
 --- a/crates/horizon-client-render/src/options_file.rs
@@ -1032,7 +3365,7 @@ index 5945485..cf74b48 100644
              f.describe("key_key.forward").unwrap()["value"],
              "key.keyboard.w"
 diff --git a/crates/horizon-client-render/src/options_ui.rs b/crates/horizon-client-render/src/options_ui.rs
-index 67c6dd2..bdc7557 100644
+index 67c6dd2..9f6476b 100644
 --- a/crates/horizon-client-render/src/options_ui.rs
 +++ b/crates/horizon-client-render/src/options_ui.rs
 @@ -158,6 +158,7 @@ pub(crate) fn vanilla_control_options() -> Vec<Opt> {
@@ -1108,7 +3441,7 @@ index 67c6dd2..bdc7557 100644
              if installed.id == owner && mapping.id == id {
                  continue;
              }
-@@ -2074,12 +2087,19 @@ fn option_widget(s: &Settings, opt: Opt, x: f32, y: f32, w: f32) -> Widget {
+@@ -2074,12 +2087,20 @@ fn option_widget(s: &Settings, opt: Opt, x: f32, y: f32, w: f32) -> Widget {
  }
  /// The least GUI size a shell screen lays its keys out for, before it has been drawn at its own.
  const MIN_KEY_GUI: (f32, f32) = (480.0, 240.0);
@@ -1126,12 +3459,13 @@ index 67c6dd2..bdc7557 100644
 +    rows.push(Ok(crate::extras::Item::MfHudPowerStrip));
 +    rows.push(Ok(crate::extras::Item::MfHudQuests));
 +    rows.push(Ok(crate::extras::Item::MfHudWildsBadge));
++    rows.push(Ok(crate::extras::Item::MfHudWildsMinimap));
 +    rows.push(Ok(crate::extras::Item::MfHudHotkeys));
 +    rows
  }
  /// The items of PvP & HUD's rows whose label, with any of their first values, is wider than a
  /// half-width button holds (`width` measures text with the screen's font): those take the
-@@ -2624,10 +2644,33 @@ impl OptionsUi {
+@@ -2624,10 +2645,33 @@ impl OptionsUi {
                          .filter(|opt| matches(*opt))
                          .collect::<Vec<_>>(),
                  ),
@@ -1168,7 +3502,7 @@ index 67c6dd2..bdc7557 100644
                  }
                  _ => Vec::new(),
              };
-@@ -3068,6 +3111,16 @@ impl OptionsUi {
+@@ -3068,6 +3112,26 @@ impl OptionsUi {
                  )];
                  let controls = vanilla_control_options();
                  rows.extend(pairs(&controls));
@@ -1182,10 +3516,20 @@ index 67c6dd2..bdc7557 100644
 +                    self.extra_button(s, crate::extras::Item::MfZoomScroll),
 +                    Some(self.extra_button(s, crate::extras::Item::MfZoomSmooth)),
 +                ));
++                // Minefactory mobile/tablet touch control options, grouped cleanly under Controls.
++                rows.push(Row::Header("minefactory.options.header.touch"));
++                rows.push(Row::Buttons(
++                    self.extra_button(s, crate::extras::Item::MfTouchLeftHanded),
++                    Some(self.extra_button(s, crate::extras::Item::MfTouchSensitivity)),
++                ));
++                rows.push(Row::Buttons(
++                    self.extra_button(s, crate::extras::Item::MfTouchHudOpacity),
++                    Some(self.extra_button(s, crate::extras::Item::MfTouchHaptics)),
++                ));
                  // Horizon's controller page, after vanilla's rows.
                  rows.push(Row::Buttons(
                      button(
-@@ -9047,6 +9100,96 @@ mod tests {
+@@ -9047,6 +9111,96 @@ mod tests {
          assert_eq!(s.particles, 0);
          ui.shift = false;
      }
@@ -1283,10 +3627,125 @@ index 67c6dd2..bdc7557 100644
  
  fn preset_from_slider(v: f32) -> usize {
 diff --git a/crates/horizon-client-render/src/options_ui/layout.rs b/crates/horizon-client-render/src/options_ui/layout.rs
-index 24829e6..5134278 100644
+index 24829e6..9297e59 100644
 --- a/crates/horizon-client-render/src/options_ui/layout.rs
 +++ b/crates/horizon-client-render/src/options_ui/layout.rs
-@@ -390,18 +390,28 @@ impl OptionsUi {
+@@ -123,14 +123,6 @@ impl OptionsUi {
+                     list: false,
+                     row: 0,
+                 });
+-                out.push(option_widget(s, Opt::Fov, cx - 154.0, 29.0, 150.0));
+-                out.push(button(
+-                    cx + 4.0,
+-                    29.0,
+-                    150.0,
+-                    tr("options.online"),
+-                    Act::Push(Page::Online),
+-                ));
+                 let entries = [
+                     ("options.skinCustomisation", Some(Page::Skin)),
+                     ("options.sounds", Some(Page::Sound)),
+@@ -171,17 +163,73 @@ impl OptionsUi {
+                     .concat();
+                     &plain
+                 };
+-                let rows = entries.len().div_ceil(2) as f32;
+-                let gy = (61.0 + 30.0f32).min(h - 33.0 - rows * 24.0);
+-                for (i, (key, page)) in entries.iter().enumerate() {
+-                    let x = cx - 158.0 + 4.0 + (i % 2) as f32 * 158.0;
+-                    let y = gy + (i / 2) as f32 * 24.0;
+-                    let b = button(x, y, 150.0, tr(key), page.map_or(Act::None, Act::Push));
+-                    out.push(if page.is_some() { b } else { inactive(b) });
++                let rows_count = entries.len().div_ceil(2) as f32;
++                if h < 236.0 || w < 324.0 {
++                    // Compact mobile/short viewport: put FOV, Online, and all entries inside the
++                    // native scrollable list band so rows NEVER collide with the header or footer.
++                    let btn_w = ((w - 28.0) * 0.5).clamp(112.0, 150.0).floor();
++                    let left_x = (cx - btn_w - 4.0).floor();
++                    let right_x = (cx + 4.0).floor();
++                    let list_start = out.len();
++                    let mut y = top + 4.0 - self.scroll;
++                    rows.begin(&out, y);
++                    out.push(option_widget(s, Opt::Fov, left_x, y, btn_w));
++                    out.push(button(
++                        right_x,
++                        y,
++                        btn_w,
++                        tr("options.online"),
++                        Act::Push(Page::Online),
++                    ));
++                    y += 24.0;
++                    rows.end(&mut out, y);
++                    for pair in entries.chunks(2) {
++                        rows.begin(&out, y);
++                        let (k0, p0) = pair[0];
++                        let b0 = button(
++                            left_x,
++                            y,
++                            btn_w,
++                            tr(k0),
++                            p0.map_or(Act::None, Act::Push),
++                        );
++                        out.push(if p0.is_some() { b0 } else { inactive(b0) });
++                        if let Some(&(k1, p1)) = pair.get(1) {
++                            let b1 = button(
++                                right_x,
++                                y,
++                                btn_w,
++                                tr(k1),
++                                p1.map_or(Act::None, Act::Push),
++                            );
++                            out.push(if p1.is_some() { b1 } else { inactive(b1) });
++                        }
++                        y += 24.0;
++                        rows.end(&mut out, y);
++                    }
++                    content = y + self.scroll - top + 2.0;
++                    out[list_start..].iter_mut().for_each(|w| w.list = true);
++                    out.push(done(h - 27.0));
++                } else {
++                    out.push(option_widget(s, Opt::Fov, cx - 154.0, 29.0, 150.0));
++                    out.push(button(
++                        cx + 4.0,
++                        29.0,
++                        150.0,
++                        tr("options.online"),
++                        Act::Push(Page::Online),
++                    ));
++                    let gy = (61.0 + 30.0f32).min(h - 33.0 - rows_count * 24.0);
++                    for (i, (key, page)) in entries.iter().enumerate() {
++                        let x = cx - 158.0 + 4.0 + (i % 2) as f32 * 158.0;
++                        let y = gy + (i / 2) as f32 * 24.0;
++                        let b = button(x, y, 150.0, tr(key), page.map_or(Act::None, Act::Push));
++                        out.push(if page.is_some() { b } else { inactive(b) });
++                    }
++                    out.push(done(h - 27.0));
++                    top = 0.0;
++                    bottom = 0.0;
+                 }
+-                out.push(done(h - 27.0));
+-                top = 0.0;
+-                bottom = 0.0;
+             }
+             Page::Credits => {
+                 // CreditsAndAttributionScreen: the title header, three 210-wide
+@@ -268,8 +316,13 @@ impl OptionsUi {
+                     ca.cmp(&cb)
+                         .then_with(|| lang::get(a.0).cmp(&lang::get(b.0)))
+                 });
+-                let row_left = cx - 170.0;
+-                let scrollbar_x = row_left + 340.0 + 6.0 + 2.0;
++                let row_w = if w >= 364.0 {
++                    340.0
++                } else {
++                    (w - 24.0).max(240.0).floor()
++                };
++                let row_left = cx - (row_w * 0.5).floor();
++                let scrollbar_x = row_left + row_w + 6.0 + 2.0;
+                 // VideoSettingsScreen.addTitle: a changed graphics API needs a restart.
+                 if page == Page::Video && s.horizon.api != s.startup_api {
+                     out.push(Widget {
+@@ -390,18 +443,28 @@ impl OptionsUi {
                      let Some(page) = m.native.as_ref().filter(|p| !p.mappings.is_empty()) else {
                          continue;
                      };
@@ -1322,7 +3781,7 @@ index 24829e6..5134278 100644
                          let category = mapping.category.as_str();
                          if !category.is_empty() && category != last_category {
                              last_category = category;
-@@ -487,6 +497,9 @@ impl OptionsUi {
+@@ -487,6 +550,9 @@ impl OptionsUi {
                              continue;
                          };
                          for mapping in &page.mappings {
@@ -1363,6 +3822,121 @@ index 49c330a..3df92cd 100644
          rows
      }
  
+diff --git a/crates/horizon-client-render/src/particles.rs b/crates/horizon-client-render/src/particles.rs
+index 3290518..bf68215 100644
+--- a/crates/horizon-client-render/src/particles.rs
++++ b/crates/horizon-client-render/src/particles.rs
+@@ -1697,7 +1697,9 @@ impl ParticleEngine {
+         if !self.has_additive.swap(false, Ordering::AcqRel) {
+             return Vec::new();
+         }
+-        std::mem::take(&mut *self.additive.lock().unwrap_or_else(|e| e.into_inner()))
++        std::mem::take(
++            &mut *horizon_os::sync::lock(&self.additive).unwrap_or_else(|e| e.into_inner()),
++        )
+     }
+     /// Live GPU particle records (spawns, before `area` spreads them), for tests and status.
+     pub fn polytone_gpu_records(&self) -> usize {
+@@ -4884,7 +4886,8 @@ impl ParticleEngine {
+             let layer_hdr = overlay | (u32::from(hdr_tier(p.ty)) << 16);
+             let target: &mut Vec<Vertex> = if p.additive {
+                 additive_guard.get_or_insert_with(|| {
+-                    let mut guard = self.additive.lock().unwrap_or_else(|e| e.into_inner());
++                    let mut guard =
++                        horizon_os::sync::lock(&self.additive).unwrap_or_else(|e| e.into_inner());
+                     if !*additive_cleared {
+                         guard.clear();
+                         *additive_cleared = true;
+@@ -5044,8 +5047,7 @@ impl ParticleEngine {
+         let has_gpu = self.polytone_gpu.iter().any(|store| store.len() > 0);
+         if live_count == 0 && !has_gpu {
+             if self.has_additive.swap(false, Ordering::AcqRel) {
+-                self.additive
+-                    .lock()
++                horizon_os::sync::lock(&self.additive)
+                     .unwrap_or_else(|e| e.into_inner())
+                     .clear();
+             }
+@@ -5057,9 +5059,7 @@ impl ParticleEngine {
+         if live_count > 0 {
+             let mut small_light = [LightCacheSlot::EMPTY; SMALL_LIGHT_CACHE_SIZE];
+             let mut dense_guard = (live_count > DENSE_LIGHT_CACHE_THRESHOLD).then(|| {
+-                self.dense_light_cache
+-                    .lock()
+-                    .unwrap_or_else(|e| e.into_inner())
++                horizon_os::sync::lock(&self.dense_light_cache).unwrap_or_else(|e| e.into_inner())
+             });
+             let mut light_cache = if let Some(guard) = dense_guard.as_mut() {
+                 let cache = guard.get_or_insert_with(DenseLightCache::new);
+@@ -5122,7 +5122,8 @@ impl ParticleEngine {
+         if has_gpu {
+             let mut gpu_light_cache = ParticleLightCache::default();
+             let additive = additive_guard.get_or_insert_with(|| {
+-                let mut guard = self.additive.lock().unwrap_or_else(|e| e.into_inner());
++                let mut guard =
++                    horizon_os::sync::lock(&self.additive).unwrap_or_else(|e| e.into_inner());
+                 if !additive_cleared {
+                     guard.clear();
+                     additive_cleared = true;
+@@ -5148,8 +5149,7 @@ impl ParticleEngine {
+         let produced_additive = additive_guard.as_ref().is_some_and(|v| !v.is_empty());
+         drop(additive_guard);
+         if !additive_cleared {
+-            self.additive
+-                .lock()
++            horizon_os::sync::lock(&self.additive)
+                 .unwrap_or_else(|e| e.into_inner())
+                 .clear();
+         } else if produced_additive {
+diff --git a/crates/horizon-client-render/src/particles/polytone.rs b/crates/horizon-client-render/src/particles/polytone.rs
+index 64de372..da57723 100644
+--- a/crates/horizon-client-render/src/particles/polytone.rs
++++ b/crates/horizon-client-render/src/particles/polytone.rs
+@@ -1138,7 +1138,7 @@ impl super::ParticleController for Controller {
+         let def = self.def.clone();
+         self.ticks += 1;
+         if self.ticks.is_multiple_of(def.tick_interval.max(1)) {
+-            let Ok(frame) = registry.frame.read() else {
++            let Ok(frame) = horizon_os::sync::read(&registry.frame) else {
+                 return update;
+             };
+             // Expressions see the colour before the colormap.
+@@ -1335,7 +1335,7 @@ pub(super) fn make(
+         translucent: def.render_type != RenderType::Opaque,
+     };
+     let (mut custom, mut customs) = (0.0, BTreeMap::new());
+-    if let Ok(frame) = registry.frame.read() {
++    if let Ok(frame) = horizon_os::sync::read(&registry.frame) {
+         let mut ctx = Ctx {
+             subject: Subject::Particle(&mut particle),
+             random: &mut random,
+@@ -1430,7 +1430,7 @@ pub(super) fn modify(registry: &Registry, id: &str, source: Option<&str>, p: &mu
+     if modifiers.is_empty() {
+         return;
+     }
+-    let Ok(frame) = registry.frame.read() else {
++    let Ok(frame) = horizon_os::sync::read(&registry.frame) else {
+         return;
+     };
+     let mut random = std::mem::replace(&mut p.random, LegacyRandom::new(0));
+@@ -1500,7 +1500,7 @@ impl ParticleEngine {
+         if modifiers.is_empty() {
+             return;
+         }
+-        let Ok(frame) = registry.frame.read() else {
++        let Ok(frame) = horizon_os::sync::read(&registry.frame) else {
+             return;
+         };
+         let camera = self.camera;
+@@ -1556,7 +1556,7 @@ impl ParticleEngine {
+             return;
+         };
+         let modifiers = modifiers.clone();
+-        let Ok(frame) = registry.frame.read() else {
++        let Ok(frame) = horizon_os::sync::read(&registry.frame) else {
+             return;
+         };
+         let mut out = Vec::new();
 diff --git a/crates/horizon-client-render/src/pvp.rs b/crates/horizon-client-render/src/pvp.rs
 index 7cdbc53..24ae159 100644
 --- a/crates/horizon-client-render/src/pvp.rs
@@ -1454,13 +4028,28 @@ index 8428c55..e974780 100644
      QuitShortcuts,
      CtrlClickEmulatesRightClick,
 diff --git a/crates/horizon-client-render/src/skins.rs b/crates/horizon-client-render/src/skins.rs
-index 3e5077c..43c4f59 100644
+index 3e5077c..d1c2672 100644
 --- a/crates/horizon-client-render/src/skins.rs
 +++ b/crates/horizon-client-render/src/skins.rs
-@@ -1017,6 +1017,216 @@ pub fn own_look() -> Option<std::sync::Arc<OwnLook>> {
-     OWN_LOOK.lock().unwrap_or_else(|e| e.into_inner()).clone()
- }
+@@ -1002,7 +1002,7 @@ static OWN_LOOK: std::sync::Mutex<Option<std::sync::Arc<OwnLook>>> = std::sync::
  
+ /// Sets the player's own look ([`own_look`]).
+ pub fn set_own_look(skin: OwnSkin, slim: bool, cape: Option<Vec<u8>>) {
+-    let mut own = OWN_LOOK.lock().unwrap_or_else(|e| e.into_inner());
++    let mut own = horizon_os::sync::lock(&OWN_LOOK).unwrap_or_else(|e| e.into_inner());
+     let generation = own.as_ref().map_or(0, |l| l.generation + 1);
+     *own = Some(std::sync::Arc::new(OwnLook {
+         skin,
+@@ -1014,7 +1014,218 @@ pub fn set_own_look(skin: OwnSkin, slim: bool, cape: Option<Vec<u8>>) {
+ 
+ /// The look [`set_own_look`] set, if any.
+ pub fn own_look() -> Option<std::sync::Arc<OwnLook>> {
+-    OWN_LOOK.lock().unwrap_or_else(|e| e.into_inner()).clone()
++    horizon_os::sync::lock(&OWN_LOOK)
++        .unwrap_or_else(|e| e.into_inner())
++        .clone()
++}
++
 +/// Live peer skin synchronized from the Minefactory gateway (Zero-Trust validated).
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct RemoteBaf2Look {
@@ -1482,7 +4071,7 @@ index 3e5077c..43c4f59 100644
 +    if rgba.len() != 64 * 64 * 4 {
 +        return;
 +    }
-+    let mut map = remote_baf2_map().lock().unwrap_or_else(|e| e.into_inner());
++    let mut map = horizon_os::sync::lock(remote_baf2_map()).unwrap_or_else(|e| e.into_inner());
 +    if map.len() > 256 && !map.contains_key(&uuid) {
 +        map.clear();
 +    }
@@ -1497,8 +4086,7 @@ index 3e5077c..43c4f59 100644
 +}
 +
 +pub fn remote_baf2_look(uuid: u128) -> Option<std::sync::Arc<RemoteBaf2Look>> {
-+    remote_baf2_map()
-+        .lock()
++    horizon_os::sync::lock(remote_baf2_map())
 +        .unwrap_or_else(|e| e.into_inner())
 +        .get(&uuid)
 +        .cloned()
@@ -1669,16 +4257,79 @@ index 3e5077c..43c4f59 100644
 +            .map_err(|e| format!("PNG encode failed: {e}"))?;
 +    }
 +    Ok((rgba, clean_png))
-+}
-+
+ }
+ 
  /// The skin the launcher gives an offline name (`HORIZON_OFFLINE_SKIN`, a
- /// PNG's path, and `HORIZON_OFFLINE_SKIN_MODEL`, `classic` or `slim`;
- /// launcher/src/skins.rs): its 64x64 RGBA as `process_legacy_skin` lays it
+diff --git a/crates/horizon-client-render/src/sprites.rs b/crates/horizon-client-render/src/sprites.rs
+index 4444ff2..aaf180d 100644
+--- a/crates/horizon-client-render/src/sprites.rs
++++ b/crates/horizon-client-render/src/sprites.rs
+@@ -327,7 +327,18 @@ pub fn default_texture_budget_for_ram(ram_bytes: Option<u64>) -> u64 {
+ /// resources loaded from now on.
+ pub fn set_texture_budget(mib: u32) {
+     let bytes = match mib {
+-        0 => default_texture_budget_for_ram(horizon_system::ram_bytes()),
++        0 => {
++            #[cfg(target_arch = "wasm32")]
++            {
++                // Browser WASM lacks `horizon_system::ram_bytes()`; cap auto texture budget at
++                // 32 MiB (32 px sprites across ~1,650 layers) to avoid 200+ MiB mobile/WebGL2 OOM.
++                32u64 << 20
++            }
++            #[cfg(not(target_arch = "wasm32"))]
++            {
++                default_texture_budget_for_ram(horizon_system::ram_bytes())
++            }
++        }
+         mib => u64::from(mib) << 20,
+     };
+     TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
 diff --git a/crates/horizon-client-render/src/terrain.wgsl b/crates/horizon-client-render/src/terrain.wgsl
-index e059ebc..4794846 100644
+index e059ebc..995746c 100644
 --- a/crates/horizon-client-render/src/terrain.wgsl
 +++ b/crates/horizon-client-render/src/terrain.wgsl
-@@ -1112,7 +1112,92 @@ fn sky_finished(color: vec3<f32>) -> vec4<f32> {
+@@ -403,6 +403,7 @@ fn fade_code(w: f32) -> u32 {
+     return to_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+         origin.w));
+ }
++// @horizon:storage-start
+ // Flat section draws (gfx/flat.rs): one draw per arena page over the frame's
+ // index list. A section's vertices fill whole 64-vertex blocks of its page:
+ // the block gives its resident slot, the slot its camera-relative origin.
+@@ -417,6 +418,7 @@ fn fade_code(w: f32) -> u32 {
+     return to_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+         origin.w));
+ }
++// @horizon:storage-end
+ // Solid terrain draws in two passes, each over its own part of every mesh's quads
+ // (`mesher::Part`): first the quads with no cutout that are not fading, through
+ // `fs_opaque`, which never discards, so a tiled GPU (Apple's) keeps hiding the pixels
+@@ -449,6 +451,7 @@ fn left_out() -> TerrainOut {
+     return to_wire(terrain_vertex(position, terrain_uv(uv, origin.w), layer, color, light, origin.xyz,
+         origin.w));
+ }
++// @horizon:storage-start
+ @vertex fn vs_terrain_flat_opaque(
+     @builtin(vertex_index) vertex: u32,
+     @location(0) position: vec3<f32>, @location(1) uv: vec2<u32>,
+@@ -701,6 +704,7 @@ fn corner_vertex(c: ArenaCorner, origin: vec4<f32>) -> TerrainOut {
+     if opaque_quad(corner_layer(s.c), origin.w) { return to_wire(left_out()); }
+     return to_wire(corner_vertex(s.c, origin));
+ }
++// @horizon:storage-end
+ fn terrain_vertex(position: vec3<f32>, uv: vec2<f32>, layer: u32, color: vec4<f32>,
+     light: vec2<u32>, origin: vec3<f32>, w: f32) -> TerrainOut {
+     let pos = position + origin;
+@@ -976,7 +980,7 @@ struct NativeModelOut {
+ // clear colour (fog colour) elsewhere; the sunrise/sunset fan blended over
+ // it; the dark disc (y = -4) below the horizon when the camera is low.
+ struct SkyOut {
+-    @builtin(position) clip: vec4<f32>,
++    @builtin(position) @invariant clip: vec4<f32>,
+     @location(0) ndc: vec2<f32>,
+ }
+ @vertex fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
+@@ -1112,14 +1116,99 @@ fn sky_finished(color: vec3<f32>) -> vec4<f32> {
  @fragment fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
      return sky_finished(sky_along_ray(view_ray(in.ndc)));
  }
@@ -1771,6 +4422,14 @@ index e059ebc..4794846 100644
      return sky_finished(sky_along_ray_base(view_ray(in.ndc)));
  }
  // The sunrise/sunset fan as geometry: the clip position is projected by the
+ // CPU with the sky's unjittered view, and the apex weight (1 at the apex, 0 at
+ // the rim) interpolates exactly the barycentric the per-pixel test computed.
+ struct SunriseOut {
+-    @builtin(position) clip: vec4<f32>,
++    @builtin(position) @invariant clip: vec4<f32>,
+     @location(0) weight: f32,
+ }
+ @vertex fn vs_sunrise(@location(0) clip: vec4<f32>, @location(1) weight: f32) -> SunriseOut {
 diff --git a/crates/horizon-client-render/src/ui.rs b/crates/horizon-client-render/src/ui.rs
 index af02b8f..85ed338 100644
 --- a/crates/horizon-client-render/src/ui.rs

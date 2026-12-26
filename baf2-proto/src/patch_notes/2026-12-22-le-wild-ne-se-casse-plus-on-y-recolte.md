@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Le Wild ne se casse plus : on y récolte
 ---

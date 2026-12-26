@@ -26,7 +26,8 @@ use crate::{
 };
 use horizon_baf2_proto::{
     AchievementCategory, AchievementFrame, BAF2_ACHIEVEMENTS, BENCH_RECIPES, BatterySnapshot,
-    BlockSnapshot, ColliderSnapshot, MAX_CORE_TIER, ModalKind, PowerBreakdownRow, ReactorSnapshot,
+    BenchRecipe, BlockSnapshot, ColliderSnapshot, CoreChargeSnapshot, CoreReqProgress, MAX_CORE_TIER,
+    MAX_CRAFT_TIMES, ModalKind, PowerBreakdownRow, ReactorSnapshot,
     SORTING_FILTER_PRESETS, TerminalSnapshot, UiAction, WILDS_BIOMES, fluid_kind_label,
     format_compact_rate, reactor_heat_label, recipes_for_bench, tier_belt_cap,
     tier_display_name_i18n, tier_machine_cap, tier_short_code,
@@ -65,6 +66,7 @@ pub fn render_mod_screen(
         ModalKind::DropPad => render_drop_pad_modal(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::Achievements => render_achievements_modal(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::PatchNotes => crate::patch_notes::render_patch_notes_modal(host, draw, st, buttons, mouse, sw, sh),
+        ModalKind::PlayerProfile => crate::player_profile::render_player_profile_modal(host, draw, st, buttons, mouse, sw, sh),
         ModalKind::AdminPanel if st.hud.staff.is_some() => {
             crate::admin_panel::render_admin_panel_modal(host, draw, st, buttons, mouse, sw, sh)
         }
@@ -997,17 +999,31 @@ pub(crate) fn can_execute_bench_craft(
     max_craftable > 0 && (is_hand_craft || open_pos.is_some())
 }
 
-/// Pure helper (`D-BETA-08`): Computes max craftable batches (`0..=64`) for a bench recipe.
+/// Pure helper (`D-BETA-08`): how many times (`0..=MAX_CRAFT_TIMES`) the inventory allows a bench recipe.
 pub(crate) fn max_craftable_batches(
     ingredients: &[(&str, u32)],
     inv: &std::collections::BTreeMap<String, u32>,
 ) -> u32 {
-    let mut max_n = 64u32;
+    let mut max_n = MAX_CRAFT_TIMES;
     for &(iid, need) in ingredients {
         let have = inv.get(iid).copied().unwrap_or(0);
         max_n = max_n.min(have / need.max(1));
     }
     max_n
+}
+
+/// Orders the recipes of a bench: what the missions ask for comes first, in the order `wanted`
+/// names it, then (with `ready_first`) what the inventory allows.
+fn sort_bench_recipes(
+    recipes: &mut [&'static BenchRecipe],
+    wanted: &[String],
+    ready_first: bool,
+    inv: &std::collections::BTreeMap<String, u32>,
+) {
+    recipes.sort_by_key(|r| {
+        let rank = wanted.iter().position(|item| item == r.output_item).unwrap_or(usize::MAX);
+        (rank, ready_first && max_craftable_batches(r.ingredients, inv) == 0)
+    });
 }
 
 fn render_bench_modal(
@@ -1083,15 +1099,15 @@ fn render_bench_modal(
                     || r.output_item.to_lowercase().contains(&q_low))
         })
         .collect();
-    if st.bench_ready_first {
-        filtered.sort_by_key(|r| {
-            let can = max_craftable_batches(r.ingredients, &st.hud.inventory_counts) > 0;
-            !can
-        });
-    }
-
-    if st.bench_selected >= filtered.len() {
-        st.bench_selected = 0;
+    sort_bench_recipes(
+        &mut filtered,
+        &st.hud.quest_highlight_items,
+        st.bench_ready_first,
+        &st.hud.inventory_counts,
+    );
+    // The recipe picked stays picked while the list moves under it.
+    if !filtered.iter().any(|r| Some(r.id) == st.bench_selected) {
+        st.bench_selected = filtered.first().map(|r| r.id);
     }
 
     // Left 6-Column Native `#8B8B8B` Scrollable Slot Grid
@@ -1119,7 +1135,7 @@ fn render_bench_modal(
         let tile = [cx, cy, 25.0, 25.0];
         let can_craft = max_craftable_batches(rec.ingredients, &st.hud.inventory_counts) > 0;
         let need_quest = st.hud.quest_highlight_items.iter().any(|h| h == rec.output_item);
-        let sel = idx == st.bench_selected;
+        let sel = Some(rec.id) == st.bench_selected;
         let hov = point_in(mouse, tile) && point_in(mouse, clip_inner);
 
         // STRICT USER RULE: Uncraftable slot MUST stay unmistakably RED even when selected!
@@ -1155,10 +1171,10 @@ fn render_bench_modal(
             draw.fill([tile[0] + 16.0, tile[1] + 1.0, 8.0, 8.0], BX_AMBER);
             draw_scaled_text(draw, "!", [tile[0] + 18.5, tile[1] + 1.5], 0.68, BX_STROKE_DARK, true, false);
         }
-        if point_in(mouse, clip_inner) {
+        if let Some(hr) = crate::clip_hit_rect(tile, clip_inner) {
             buttons.push(HitButton {
-                rect: tile,
-                kind: ButtonAction::SelectBenchRecipe(idx),
+                rect: hr,
+                kind: ButtonAction::SelectBenchRecipe(rec.id),
             });
         }
         if hov {
@@ -1181,7 +1197,7 @@ fn render_bench_modal(
     let dp = [dp_x, y + 29.0, (x + w - 10.0 - dp_x).max(120.0), (h - 39.0).max(120.0)];
     draw_mc_panel_inset(draw, dp, Some(MC_BG_INSET), None);
 
-    if let Some(rec) = filtered.get(st.bench_selected) {
+    if let Some(rec) = filtered.iter().find(|r| Some(r.id) == st.bench_selected) {
         let loc_out = crate::i18n::item_label(host, fr, rec.output_item);
         draw_mc_slot(draw, [dp[0] + 8.0, dp[1] + 8.0, 24.0, 24.0], None);
         draw_item_id(host, draw, rec.output_item, [dp[0] + 12.0, dp[1] + 12.0], 16.0);
@@ -1240,7 +1256,7 @@ fn render_bench_modal(
                 false,
             );
         } else {
-            st.bench_times = st.bench_times.clamp(1, max_craftable.clamp(1, 64));
+            st.bench_times = st.bench_times.clamp(1, max_craftable.max(1));
             let times = st.bench_times;
             let qx = dp[0] + 8.0;
             draw_bx_button(draw, buttons, mouse, [qx, qy, 18.0, 15.0], "-", BxButtonStyle::Secondary, times <= 1, Some(ButtonAction::BenchTimesDelta(-1)));
@@ -1262,19 +1278,25 @@ fn render_bench_modal(
             );
         }
 
-        let craft_times = st.bench_times.clamp(1, max_craftable.clamp(1, 64));
+        let craft_times = st.bench_times.clamp(1, max_craftable.max(1));
         let made_cnt = craft_times * rec.output_count;
         let craft_lbl = if max_craftable > 0 && made_cnt > 1 {
             format!("{} ×{made_cnt}", crate::i18n::tr(fr, "Créer", "Craft"))
         } else {
             crate::i18n::tr(fr, "Fabriquer", "Craft").to_owned()
         };
+        // In parentheses, how many items the inventory allows in all.
+        let all_lbl = format!(
+            "{} ({})",
+            crate::i18n::tr(fr, "Tout", "Craft All"),
+            max_craftable * rec.output_count
+        );
         let half_btn = ((dp[2] - 20.0) * 0.5).floor();
         draw_bx_button(
             draw,
             buttons,
             mouse,
-            [dp[0] + 8.0, dp[1] + dp[3] - 28.0, half_btn + 8.0, 20.0],
+            [dp[0] + 8.0, dp[1] + dp[3] - 28.0, half_btn - 6.0, 20.0],
             &craft_lbl,
             BxButtonStyle::PrimaryGreen,
             !can_craft,
@@ -1291,8 +1313,8 @@ fn render_bench_modal(
             draw,
             buttons,
             mouse,
-            [dp[0] + 12.0 + half_btn + 8.0, dp[1] + dp[3] - 28.0, (dp[2] - 28.0 - half_btn).max(48.0), 20.0],
-            crate::i18n::tr(fr, "Tout", "Craft All"),
+            [dp[0] + 6.0 + half_btn, dp[1] + dp[3] - 28.0, (dp[2] - 14.0 - half_btn).max(48.0), 20.0],
+            &all_lbl,
             BxButtonStyle::PrimaryBlue,
             !can_craft,
             can_craft.then(|| {
@@ -1300,7 +1322,7 @@ fn render_bench_modal(
                     pos: bpos,
                     bench_id,
                     recipe_id: rec.id.to_owned(),
-                    times: max_craftable.clamp(1, 64),
+                    times: max_craftable.max(1),
                 })
             }),
         );
@@ -1443,8 +1465,8 @@ fn render_terminal_modal(
         st.terminal_selected = 0;
     }
 
-    // 7-Column Native `#8B8B8B` Slot Grid
-    let grid = [x + 10.0, y + 65.0, w - 20.0, 132.0];
+    // 7-Column Native `#8B8B8B` Slot Grid (dynamically sized to never overlap bottom action bar on compact screens)
+    let grid = [x + 10.0, y + 65.0, w - 20.0, (h - 97.0).max(56.0)];
     draw_mc_panel_inset(draw, grid, Some(0xFFA0A0A0), None);
     st.modal_clip_rect = Some(grid);
 
@@ -1486,8 +1508,8 @@ fn render_terminal_modal(
         let cstr = format_compact_rate(*cnt);
         let ctw = scaled_text_width(draw, &cstr, 0.68, false);
         draw_scaled_text(draw, &cstr, [tile[0] + 19.5 - ctw * 0.5, tile[1] + 21.0], 0.68, BX_TEXT_WHITE, false, true);
-        if point_in(mouse, clip_inner) {
-            buttons.push(HitButton { rect: tile, kind: ButtonAction::SelectTerminalItem(idx) });
+        if let Some(hr) = crate::clip_hit_rect(tile, clip_inner) {
+            buttons.push(HitButton { rect: hr, kind: ButtonAction::SelectTerminalItem(idx) });
         }
         if hov {
             tooltip = Some(vec![Text::literal(format!("{lbl} ({})", fmt_commas(*cnt as u64)))]);
@@ -2039,17 +2061,35 @@ fn render_condenser_modal(
     (rect, None)
 }
 
-/// Pure helper (`P0-25`): Computes `(row_h, pitch)` so ALL Core tier requirements (including
-/// Tier 5's 6 requirements with `minecraft:diamond ×4`) fit inside `avail_h` with ZERO `.take(5)` truncation!
+/// `(row_h, pitch)` for the Core's list, so that every item a tier asks for fits in `avail_h`:
+/// two lines a row where there is room (`CORE_ROW_TWO_LINES`), one line on a small screen.
 pub(crate) fn core_req_row_metrics(req_count: usize, avail_h: f32) -> (f32, f32) {
-    if req_count == 0 {
-        return (18.0, 20.0);
-    }
-    let pitch = (avail_h / req_count as f32).clamp(13.5, 21.0);
-    let row_h = (pitch - 1.5).max(12.0);
-    (row_h, pitch)
+    let pitch = (avail_h / req_count.max(1) as f32).clamp(13.5, 26.0);
+    ((pitch - 2.0).max(12.0), pitch)
 }
 
+/// Rows at least this tall show the progress bar under the name of the item.
+const CORE_ROW_TWO_LINES: f32 = 17.5;
+
+/// How far the next tier is, from 0 to 1: each item it asks for weighs the same.
+pub(crate) fn core_progress(reqs: &[CoreReqProgress]) -> f32 {
+    if reqs.is_empty() {
+        return 1.0;
+    }
+    let parts: f32 = reqs
+        .iter()
+        .map(|req| req.delivered.min(req.required) as f32 / req.required.max(1) as f32)
+        .sum();
+    parts / reqs.len() as f32
+}
+
+/// What the player carries of an item the Core still wants.
+pub(crate) fn core_deliverable(req: &CoreReqProgress, carried: u32) -> u32 {
+    carried.min(req.required.saturating_sub(req.delivered))
+}
+
+/// The Core: on the left what it asks for, one row and its own buttons per item; on the right
+/// what the next tier brings.
 fn render_core_modal(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
@@ -2059,267 +2099,308 @@ fn render_core_modal(
     sw: f32,
     sh: f32,
 ) -> ([f32; 4], Option<Vec<Text>>) {
+    use crate::i18n::tr;
     let fr = crate::i18n::client_is_french(host);
-    // Clean 2-pane `#C6C6C6` stone layout (`P0-25`, `D-BETA-03`, `D-BETA-08`):
-    // Left pane = next tier unlocks & rewards; Right pane = ALL requirements (6+!) + Charge (`ch.items`).
-    let rect = crate::i18n::clamp_modal_rect(sw, sh, 384.0, 232.0);
+    let rect = crate::i18n::clamp_modal_rect(sw, sh, 412.0, 232.0);
     let [x, y, w, h] = rect;
     let pos_opt = st.hud.open_block.as_ref().map(|b| b.pos);
     let tier = st.hud.core_tier.clamp(1, MAX_CORE_TIER);
     let next = (tier + 1).min(MAX_CORE_TIER);
     let at_max = st.hud.core_reqs.is_empty();
+    let mut tooltip = None;
 
     draw_mc_window(draw, rect, "");
     draw_item_id(host, draw, "baf2:homestead_core", [x + 8.0, y + 5.0], 16.0);
-    draw_scaled_text(draw, tier_display_name_i18n(tier, fr), [x + 28.0, y + 8.0], 0.90, MC_TEXT_DARK, false, false);
-    let sub_hdr = format!(
-        "{}×{} · {} {}/{} · {} {}/{}",
-        st.hud.island_size,
-        st.hud.island_size,
-        crate::i18n::tr(fr, "Mach.", "Mach."),
-        st.hud.machine_count,
-        st.hud.machine_cap,
-        crate::i18n::tr(fr, "Conv.", "Belts"),
-        st.hud.belt_count,
-        st.hud.belt_cap,
-    );
-    let sub_w = scaled_text_width(draw, &sub_hdr, 0.70, false);
-    draw_scaled_text(draw, &sub_hdr, [x + w - 24.0 - sub_w, y + 9.0], 0.70, MC_CYAN_DARK, false, false);
+    draw_scaled_text(draw, tier_display_name_i18n(tier, fr), [x + 28.0, y + 9.0], 0.90, MC_TEXT_DARK, false, false);
     draw_bx_close_btn(draw, buttons, mouse, [x + w - 19.0, y + 5.5, 13.0, 13.0], ButtonAction::CloseModScreen);
-    draw_mc_divider(draw, x + 8.0, y + 23.0, w - 16.0);
 
-    let pane_y = y + 27.0;
-    let pane_h = (h - 60.0).max(110.0);
-    let left_w = ((w - 26.0) * 0.42).floor().clamp(132.0, 156.0);
-    let right_x = x + 10.0 + left_w + 6.0;
-    let right_w = (x + w - 10.0 - right_x).max(150.0);
-
-    // === LEFT PANE: NEXT TIER PREVIEW & REWARDS (`#C6C6C6` recessed stone) ===
-    let lp = [x + 10.0, pane_y, left_w, pane_h];
-    draw_mc_panel_inset(draw, lp, Some(MC_BG_INSET), None);
-    let lx = lp[0] + 6.0;
-    let lw = lp[2] - 12.0;
-    if at_max {
-        draw_scaled_text(draw, crate::i18n::tr(fr, "Palier maximum", "Maximum Tier"), [lx, lp[1] + 6.0], 0.78, MC_GREEN_DARK, false, false);
-        draw_scaled_text(draw, tier_display_name_i18n(MAX_CORE_TIER, fr), [lx, lp[1] + 20.0], 0.76, MC_TEXT_DARK, false, false);
-        draw_scaled_text(
-            draw,
-            crate::i18n::tr(fr, "Continue sur la Forge Stellaire !", "Continue in the Endless Forge!"),
-            [lx, lp[1] + 36.0],
-            0.70,
-            MC_TEXT_SUB,
-            false,
-            false,
-        );
+    // The way to the next tier, over the whole width.
+    let done = core_progress(&st.hud.core_reqs);
+    let goal = if at_max {
+        tr(fr, "Palier maximum atteint", "Maximum tier reached").to_owned()
     } else {
-        draw_scaled_text(draw, crate::i18n::tr(fr, "Prochain palier", "Next Tier"), [lx, lp[1] + 5.0], 0.72, MC_TEXT_SUB, false, false);
-        draw_scaled_text(draw, &truncate_str(tier_display_name_i18n(next, fr), 22), [lx, lp[1] + 15.5], 0.80, MC_AMBER_DARK, false, false);
-        draw_mc_divider(draw, lx, lp[1] + 28.0, lw);
+        format!("{} {}", tr(fr, "Vers :", "Next:"), tier_display_name_i18n(next, fr))
+    };
+    let goal_w = scaled_text_width(draw, &goal, 0.74, false);
+    draw_scaled_text(
+        draw,
+        &goal,
+        [x + w - 25.0 - goal_w, y + 9.5],
+        0.74,
+        if at_max { MC_GREEN_DARK } else { MC_AMBER_DARK },
+        false,
+        false,
+    );
+    draw_bx_bar(draw, [x + 10.0, y + 25.0, w - 20.0, 8.0], done, BX_SAFE_GREEN);
+    // Rounded down: 100 % only once everything is in.
+    let percent = format!("{} %", (done * 100.0).floor() as u32);
+    let percent_w = scaled_text_width(draw, &percent, 0.66, true);
+    draw_scaled_text(draw, &percent, [x + (w - percent_w) * 0.5, y + 26.2], 0.66, BX_TEXT_WHITE, true, true);
 
-        let mut ly = lp[1] + 33.0;
-        let next_size = st.hud.next_island_size.max(st.hud.island_size);
-        let gain_lines = [
-            (
-                crate::i18n::tr(fr, "Île", "Island"),
-                format!("{}×{} → {}×{}", st.hud.island_size, st.hud.island_size, next_size, next_size),
-            ),
-            (
-                crate::i18n::tr(fr, "Machines", "Machines"),
-                format!("{} → {}", tier_machine_cap(tier), tier_machine_cap(next)),
-            ),
-            (
-                crate::i18n::tr(fr, "Convoyeurs", "Belts"),
-                format!("{} → {}", tier_belt_cap(tier), tier_belt_cap(next)),
-            ),
-        ];
-        for (lbl, val) in gain_lines {
-            draw_scaled_text(draw, lbl, [lx, ly], 0.70, MC_TEXT_SUB, false, false);
-            let vw = scaled_text_width(draw, &val, 0.70, false);
-            draw_scaled_text(draw, &val, [lx + lw - vw, ly], 0.70, MC_GREEN_DARK, false, false);
-            ly += 11.5;
-        }
-        let new_recs = BENCH_RECIPES.iter().filter(|r| r.min_tier == next).count();
-        if new_recs > 0 {
-            let rec_txt = if fr {
-                format!("+{new_recs} nouvelles recettes")
-            } else {
-                format!("+{new_recs} new recipes")
-            };
-            draw_scaled_text(draw, &rec_txt, [lx, ly + 1.0], 0.70, MC_BLUE_DARK, false, false);
-            ly += 12.5;
-        }
+    let pane_y = y + 37.0;
+    let pane_h = (h - 67.0).max(60.0);
+    let gains_w = ((w - 26.0) * 0.34).floor().clamp(96.0, 136.0);
+    let list = [x + 10.0, pane_y, w - 26.0 - gains_w, pane_h];
+    let gains = [x + w - 10.0 - gains_w, pane_y, gains_w, pane_h];
+    draw_mc_panel_inset(draw, list, Some(MC_BG_INSET), None);
+    draw_mc_panel_inset(draw, gains, Some(MC_BG_INSET), None);
+    render_core_gains(host, draw, st, gains, at_max, fr);
 
-        if !st.hud.next_tier_reward_items.is_empty() {
-            draw_mc_divider(draw, lx, ly + 2.0, lw);
-            ly += 6.0;
-            draw_scaled_text(draw, crate::i18n::tr(fr, "Récompenses", "Rewards"), [lx, ly], 0.70, MC_TEXT_SUB, false, false);
-            ly += 10.5;
-            for (rid, qty) in st.hud.next_tier_reward_items.iter().take(4) {
-                if ly + 13.0 > lp[1] + lp[3] - 4.0 {
-                    break;
-                }
-                draw_item_id(host, draw, rid, [lx, ly], 11.0);
-                let rl = format!("{qty}× {}", crate::i18n::item_label(host, fr, rid));
-                draw_scaled_text(draw, &truncate_str(&rl, 20), [lx + 14.0, ly + 2.0], 0.68, MC_TEXT_DARK, false, false);
-                ly += 13.0;
-            }
-        }
+    let (lx, lw) = (list[0] + 4.0, list[2] - 8.0);
+    let mut bottom = list[1] + list[3] - 3.0;
+    if let Some(ref charge) = st.hud.core_charge {
+        let charge_h = if charge.items.is_empty() { 28.0 } else { 41.0 };
+        bottom -= charge_h;
+        render_core_charge(host, draw, buttons, mouse, charge, pos_opt, [lx, bottom, lw, charge_h], fr);
+        bottom -= 2.0;
+    }
+    if !st.hud.core_mission.is_empty() {
+        let title = if fr && !st.hud.core_mission_fr.is_empty() {
+            st.hud.core_mission_fr.as_str()
+        } else {
+            st.hud.core_mission.as_str()
+        };
+        bottom -= 10.0;
+        let line = format!("! {} {title}", tr(fr, "Mission à finir :", "Mission to finish:"));
+        draw_scaled_text(draw, &truncate_str(&line, (lw / 4.0) as usize), [lx + 2.0, bottom + 2.0], 0.68, MC_AMBER_DARK, false, false);
     }
 
-    // === RIGHT PANE: ALL REQUIREMENTS (NO `.take(5)`!) + MISSION + CHARGE (`ch.items`) ===
-    let rp = [right_x, pane_y, right_w, pane_h];
-    draw_mc_panel_inset(draw, rp, Some(MC_BG_INSET), None);
-    let rx = rp[0] + 6.0;
-    let rw = rp[2] - 12.0;
-    let has_charge = st.hud.core_charge.is_some();
-    let has_mission = !st.hud.core_mission.is_empty();
-    let charge_h = if let Some(ref ch) = st.hud.core_charge {
-        if ch.items.is_empty() { 30.0 } else { 42.0 }
-    } else {
-        0.0
-    };
-    let mission_h = if has_mission { 12.0 } else { 0.0 };
-
+    let mut ready = 0;
     if at_max {
         draw_scaled_text(
             draw,
-            crate::i18n::tr(fr, "Tous les paliers du Cœur sont terminés !", "All Core tiers complete!"),
-            [rx, rp[1] + 10.0],
+            tr(fr, "Le Cœur n'a plus besoin de rien.", "The Core needs nothing more."),
+            [lx + 4.0, list[1] + 9.0],
             0.78,
             MC_GREEN_DARK,
             false,
             false,
         );
-    } else {
         draw_scaled_text(
             draw,
-            crate::i18n::tr(fr, "Objets à livrer", "Upgrade Requirements"),
-            [rx, rp[1] + 5.0],
+            tr(fr, "La suite se joue à la Forge Stellaire.", "The Star Forge comes next."),
+            [lx + 4.0, list[1] + 21.0],
             0.72,
             MC_TEXT_SUB,
             false,
             false,
         );
-        let reqs_top = rp[1] + 16.0;
-        let reqs_avail = (rp[3] - 20.0 - charge_h - mission_h).max(78.0);
-        let (row_h, pitch) = core_req_row_metrics(st.hud.core_reqs.len(), reqs_avail);
-        let text_dy = (row_h - 7.0) * 0.5;
-        let icon_sz = (row_h - 3.0).clamp(10.0, 14.0);
-        let mut cy = reqs_top;
-        // ZERO `.take(5)`: renders EVERY requirement (including Tier 5's 6th item `minecraft:diamond ×4`!)
-        for req in &st.hud.core_reqs {
-            let rr = [rx, cy, rw, row_h];
-            let done = req.delivered >= req.required;
-            let carried = st.hud.inventory_counts.get(&req.item_id).copied().unwrap_or(0);
-            let deliverable = carried.min(req.required.saturating_sub(req.delivered));
-            draw_mc_stone_card(
-                draw,
-                rr,
-                Some(if done { 0xFFD2E8D6 } else if deliverable > 0 { 0xFFECE6D0 } else { MC_BG_LIGHT }),
-                Some(if done { MC_GREEN_DARK } else if deliverable > 0 { MC_AMBER_DARK } else { MC_TEXT_SUB }),
-                None,
-            );
-            draw_item_id(host, draw, &req.item_id, [rr[0] + 3.0, rr[1] + (row_h - icon_sz) * 0.5], icon_sz);
-            let loc_lbl = crate::i18n::item_label(host, fr, &req.item_id);
-            let cnt = if deliverable > 0 {
-                format!("{}/{} (+{deliverable})", req.delivered, req.required)
-            } else {
-                format!("{}/{}", req.delivered, req.required)
-            };
-            let cw = scaled_text_width(draw, &cnt, 0.72, false);
-            let name_max_ch = (((rr[2] - cw - 24.0) / 4.2).floor() as usize).clamp(8, 22);
-            draw_scaled_text(draw, &truncate_str(&loc_lbl, name_max_ch), [rr[0] + 19.0, rr[1] + text_dy], 0.72, MC_TEXT_DARK, false, false);
-            draw_scaled_text(
-                draw,
-                &cnt,
-                [rr[0] + rr[2] - cw - 4.0, rr[1] + text_dy],
-                0.72,
-                if done { MC_GREEN_DARK } else if deliverable > 0 { MC_BLUE_DARK } else { MC_AMBER_DARK },
-                false,
-                false,
-            );
-            cy += pitch;
-        }
     }
+    let top = list[1] + 4.0;
+    let (row_h, pitch) = core_req_row_metrics(st.hud.core_reqs.len(), bottom - top);
+    let two_lines = row_h >= CORE_ROW_TWO_LINES;
+    for (i, req) in st.hud.core_reqs.iter().enumerate() {
+        let row = [lx, top + i as f32 * pitch, lw, row_h];
+        let complete = req.delivered >= req.required;
+        let carried = st.hud.inventory_counts.get(&req.item_id).copied().unwrap_or(0);
+        let deliverable = core_deliverable(req, carried);
+        ready += deliverable;
+        draw_mc_stone_card(draw, row, complete.then_some(0xFFD2E8D6), complete.then_some(MC_GREEN_DARK), None);
 
-    if has_mission {
-        let m_title = if fr && !st.hud.core_mission_fr.is_empty() {
-            st.hud.core_mission_fr.as_str()
+        let icon = (row_h - 4.0).clamp(9.0, 16.0);
+        draw_item_id(host, draw, &req.item_id, [row[0] + 4.0, row[1] + (row_h - icon) * 0.5], icon);
+        let name = crate::i18n::item_label(host, fr, &req.item_id);
+        let count = format!("{}/{}", req.delivered.min(req.required), req.required);
+        let count_col = if complete { MC_GREEN_DARK } else { MC_TEXT_DARK };
+        let count_w = scaled_text_width(draw, &count, 0.70, false);
+
+        // The two buttons at the end of the row, or the word that says it is over.
+        let all_w = 56.0;
+        let one_w = 20.0;
+        let all_btn = [row[0] + row[2] - all_w - 3.0, row[1] + 1.5, all_w, row_h - 3.0];
+        let one_btn = [all_btn[0] - one_w - 2.0, all_btn[1], one_w, all_btn[3]];
+        if complete {
+            let over = tr(fr, "Livré ✓", "Delivered ✓");
+            let over_w = scaled_text_width(draw, over, 0.74, false);
+            let at = [row[0] + row[2] - over_w - 8.0, row[1] + (row_h - 6.0) * 0.5];
+            draw_scaled_text(draw, over, at, 0.74, MC_GREEN_DARK, false, false);
         } else {
-            st.hud.core_mission.as_str()
-        };
-        let line = format!(
-            "{} : {}",
-            crate::i18n::tr(fr, "Mission requise", "Requires mission"),
-            m_title
-        );
-        let my = rp[1] + rp[3] - charge_h - 11.5;
-        draw_scaled_text(draw, &truncate_str(&line, 38), [rx, my], 0.68, MC_AMBER_DARK, false, false);
-    }
-
-    if has_charge && let Some(ref ch) = st.hud.core_charge {
-        let cr = [rx, rp[1] + rp[3] - charge_h - 2.0, rw, charge_h];
-        draw_mc_monitor(draw, cr, Some(BX_GOLD));
-        let lbl = format!(
-            "{} {}/{}s · ⚡ {}/{} W/s",
-            crate::i18n::tr(fr, "Charge", "Charge"),
-            ch.elapsed_s,
-            ch.required_s,
-            ch.power_cur,
-            ch.power_req
-        );
-        draw_scaled_text(draw, &truncate_str(&lbl, 34), [cr[0] + 6.0, cr[1] + 4.0], 0.68, BX_GOLD, true, false);
-        draw_bx_bar(draw, [cr[0] + 6.0, cr[1] + 15.0, cr[2] - 60.0, 5.5], ch.elapsed_s as f32 / ch.required_s.max(1) as f32, BX_GOLD);
-        draw_bx_button(
-            draw,
-            buttons,
-            mouse,
-            [cr[0] + cr[2] - 50.0, cr[1] + 5.0, 45.0, 15.0],
-            if ch.active {
-                crate::i18n::tr(fr, "Pause", "Pause")
+            let send = |amount| pos_opt.map(|pos| ButtonAction::Send(UiAction::CoreDeliver { pos, item_id: req.item_id.clone(), amount }));
+            let nothing = deliverable == 0 || pos_opt.is_none();
+            let label = if deliverable > 0 {
+                format!("{} {deliverable}", tr(fr, "Livrer", "Deliver"))
             } else {
-                crate::i18n::tr(fr, "Lancer", "Charge")
-            },
-            BxButtonStyle::PrimaryBlue,
-            pos_opt.is_none(),
-            pos_opt.map(|pos| ButtonAction::Send(UiAction::CoreToggleCharge { pos })),
-        );
-        // Display `CoreChargeSnapshot.items` (per-minute belted/silo feed rates, `D-BETA-03`)!
-        if !ch.items.is_empty() {
-            let mut ix = cr[0] + 6.0;
-            let iy = cr[1] + 24.5;
-            for item in ch.items.iter().take(3) {
-                draw_item_id(host, draw, &item.item_id, [ix, iy], 11.0);
-                let rate = format!("{}/{}/m", item.cur_per_min, item.req_per_min);
-                let ok_col = if item.cur_per_min >= item.req_per_min { BX_SURPLUS_GREEN } else { 0xFFF2AA52 };
-                draw_scaled_text(draw, &rate, [ix + 13.0, iy + 2.0], 0.66, ok_col, true, false);
-                ix += 13.0 + scaled_text_width(draw, &rate, 0.66, true) + 8.0;
-            }
+                tr(fr, "Livrer", "Deliver").to_owned()
+            };
+            draw_bx_button(draw, buttons, mouse, one_btn, "+1", BxButtonStyle::Secondary, nothing, send(1));
+            draw_bx_button(draw, buttons, mouse, all_btn, &label, BxButtonStyle::PrimaryGreen, nothing, send(deliverable));
+        }
+
+        let text_x = row[0] + icon + 8.0;
+        let text_w = (one_btn[0] - 4.0 - text_x).max(20.0);
+        if two_lines {
+            let name_y = row[1] + (row_h - 16.0) * 0.5;
+            draw_scaled_text(draw, &truncate_str(&name, (text_w / 4.2) as usize), [text_x, name_y], 0.74, MC_TEXT_DARK, false, false);
+            let bar_w = (text_w - count_w - 4.0).max(12.0);
+            let ratio = req.delivered as f32 / req.required.max(1) as f32;
+            draw_bx_bar(draw, [text_x, name_y + 9.5, bar_w, 5.0], ratio, if complete { BX_SAFE_GREEN } else { BX_GOLD });
+            draw_scaled_text(draw, &count, [text_x + bar_w + 4.0, name_y + 9.0], 0.70, count_col, false, false);
+        } else {
+            let text_y = row[1] + (row_h - 6.0) * 0.5;
+            let name_chars = ((text_w - count_w - 4.0) / 4.2).max(4.0) as usize;
+            draw_scaled_text(draw, &truncate_str(&name, name_chars), [text_x, text_y], 0.70, MC_TEXT_DARK, false, false);
+            draw_scaled_text(draw, &count, [text_x + text_w - count_w, text_y], 0.70, count_col, false, false);
+        }
+        if point_in(mouse, [row[0], row[1], one_btn[0] - row[0], row_h]) {
+            let missing = req.required.saturating_sub(req.delivered);
+            tooltip = Some(vec![
+                Text::literal(name),
+                Text::literal(format!("{} {}", tr(fr, "Reste à livrer :", "Still wanted:"), fmt_commas(u64::from(missing)))),
+                Text::literal(format!("{} {}", tr(fr, "Sur vous :", "You carry:"), fmt_commas(u64::from(carried)))),
+            ]);
         }
     }
 
-    let btn_w = ((w - 28.0) * 0.5).floor();
+    let btn_w = ((w - 26.0) * 0.5).floor();
+    let all_label = if ready > 0 {
+        format!("{} ({ready})", tr(fr, "Tout livrer", "Deliver All"))
+    } else {
+        tr(fr, "Rien à livrer sur vous", "Nothing to Deliver").to_owned()
+    };
     draw_bx_button(
         draw,
         buttons,
         mouse,
-        [x + 10.0, y + h - 26.0, btn_w, 19.0],
-        crate::i18n::tr(fr, "Tout livrer depuis l'inventaire", "Deliver All from Inventory"),
+        [x + 10.0, y + h - 25.0, btn_w, 18.0],
+        &all_label,
         BxButtonStyle::PrimaryGreen,
-        pos_opt.is_none(),
+        pos_opt.is_none() || ready == 0,
         pos_opt.map(|pos| ButtonAction::Send(UiAction::CoreDeliverAll { pos })),
     );
+    // Never greyed out for want of moss: the answer says where it grows.
+    let moss = st.hud.inventory_counts.get("baf2:dusk_moss").copied().unwrap_or(0);
+    let feed = [x + 16.0 + btn_w, y + h - 25.0, btn_w, 18.0];
     draw_bx_button(
         draw,
         buttons,
         mouse,
-        [x + 18.0 + btn_w, y + h - 26.0, btn_w, 19.0],
-        crate::i18n::tr(fr, "Mousse Crépusculaire (+500 E)", "Feed Dusk Moss (+500 E)"),
+        feed,
+        &format!("{} ({moss}) : +500 E", tr(fr, "Mousse Crépusculaire", "Dusk Moss")),
         BxButtonStyle::PrimaryBlue,
         pos_opt.is_none(),
         pos_opt.map(|pos| ButtonAction::Send(UiAction::CoreFeedDuskMoss { pos })),
     );
-    (rect, None)
+    if point_in(mouse, feed) {
+        tooltip = Some(vec![
+            Text::literal(tr(fr, "Donne une Mousse Crépusculaire au Cœur", "Feeds one Dusk Moss to the Core")),
+            Text::literal(format!(
+                "{} {}/{}",
+                tr(fr, "Énergie de l'île :", "Island power:"),
+                format_compact_rate(st.hud.island_power.round() as u32),
+                format_compact_rate(st.hud.island_power_cap.round() as u32)
+            )),
+        ]);
+    }
+    (rect, tooltip)
+}
+
+/// What the island has today and what the next tier makes of it.
+fn render_core_gains(host: &dyn ClientHost, draw: &mut dyn DrawContext, st: &ClientUiState, pane: [f32; 4], at_max: bool, fr: bool) {
+    use crate::i18n::tr;
+    let tier = st.hud.core_tier.clamp(1, MAX_CORE_TIER);
+    let next = (tier + 1).min(MAX_CORE_TIER);
+    let (gx, gw) = (pane[0] + 6.0, pane[2] - 12.0);
+    let floor = pane[1] + pane[3] - 3.0;
+    let mut gy = pane[1] + 5.0;
+    let head = if at_max { tr(fr, "Votre île", "Your Island") } else { tr(fr, "Ce que vous gagnez", "What You Get") };
+    draw_scaled_text(draw, head, [gx, gy], 0.74, MC_TEXT_SUB, false, false);
+    gy += 10.0;
+    draw_mc_divider(draw, gx, gy, gw);
+    gy += 5.0;
+
+    let (size, bigger) = (st.hud.island_size, st.hud.next_island_size.max(st.hud.island_size));
+    let lines = if at_max {
+        [
+            (tr(fr, "Île", "Island"), format!("{size}×{size}")),
+            (tr(fr, "Machines", "Machines"), format!("{}/{}", st.hud.machine_count, st.hud.machine_cap)),
+            (tr(fr, "Convoyeurs", "Belts"), format!("{}/{}", st.hud.belt_count, st.hud.belt_cap)),
+        ]
+    } else {
+        [
+            (tr(fr, "Île", "Island"), format!("{size} → {bigger}")),
+            (tr(fr, "Machines", "Machines"), format!("{} → {}", tier_machine_cap(tier), tier_machine_cap(next))),
+            (tr(fr, "Convoyeurs", "Belts"), format!("{} → {}", tier_belt_cap(tier), tier_belt_cap(next))),
+        ]
+    };
+    for (label, value) in lines {
+        draw_scaled_text(draw, label, [gx, gy], 0.72, MC_TEXT_DARK, false, false);
+        let value_w = scaled_text_width(draw, &value, 0.72, false);
+        draw_scaled_text(draw, &value, [gx + gw - value_w, gy], 0.72, MC_GREEN_DARK, false, false);
+        gy += 11.0;
+    }
+    if at_max {
+        return;
+    }
+    let recipes = BENCH_RECIPES.iter().filter(|r| r.min_tier == next).count();
+    if recipes > 0 && gy + 9.0 < floor {
+        let line = format!("+{recipes} {}", tr(fr, "nouvelles recettes", "new recipes"));
+        draw_scaled_text(draw, &line, [gx, gy], 0.72, MC_BLUE_DARK, false, false);
+        gy += 12.0;
+    }
+    if st.hud.next_tier_reward_items.is_empty() || gy + 28.0 > floor {
+        return;
+    }
+    draw_mc_divider(draw, gx, gy, gw);
+    gy += 5.0;
+    draw_scaled_text(draw, tr(fr, "En cadeau", "Gifts"), [gx, gy], 0.72, MC_TEXT_SUB, false, false);
+    gy += 10.0;
+    for (item, count) in &st.hud.next_tier_reward_items {
+        if gy + 14.0 > floor {
+            break;
+        }
+        draw_item_id(host, draw, item, [gx, gy], 13.0);
+        let line = format!("{count}× {}", crate::i18n::item_label(host, fr, item));
+        draw_scaled_text(draw, &truncate_str(&line, ((gw - 16.0) / 4.0) as usize), [gx + 16.0, gy + 3.5], 0.70, MC_TEXT_DARK, false, false);
+        gy += 15.0;
+    }
+}
+
+/// The charge the high tiers must hold: time, power and the items they take in the meantime.
+#[allow(clippy::too_many_arguments)]
+fn render_core_charge(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    buttons: &mut Vec<HitButton>,
+    mouse: [f32; 2],
+    charge: &CoreChargeSnapshot,
+    pos_opt: Option<[i32; 3]>,
+    card: [f32; 4],
+    fr: bool,
+) {
+    use crate::i18n::tr;
+    draw_mc_monitor(draw, card, Some(BX_GOLD));
+    let mut line = format!("{} {}/{} s", tr(fr, "Charge", "Charge"), charge.elapsed_s, charge.required_s);
+    if charge.power_req > 0 {
+        line.push_str(&format!(" · ⚡ {}/{} W/s", format_compact_rate(charge.power_cur), format_compact_rate(charge.power_req)));
+    }
+    let btn = [card[0] + card[2] - 50.0, card[1] + 6.0, 45.0, 15.0];
+    let room = ((btn[0] - card[0] - 10.0) / 4.0) as usize;
+    draw_scaled_text(draw, &truncate_str(&line, room), [card[0] + 7.0, card[1] + 5.0], 0.70, BX_GOLD, true, false);
+    draw_bx_bar(
+        draw,
+        [card[0] + 7.0, card[1] + 15.0, btn[0] - card[0] - 13.0, 6.0],
+        charge.elapsed_s as f32 / charge.required_s.max(1) as f32,
+        BX_GOLD,
+    );
+    let label = if charge.active { tr(fr, "Pause", "Pause") } else { tr(fr, "Lancer", "Charge") };
+    draw_bx_button(
+        draw,
+        buttons,
+        mouse,
+        btn,
+        label,
+        BxButtonStyle::PrimaryBlue,
+        pos_opt.is_none(),
+        pos_opt.map(|pos| ButtonAction::Send(UiAction::CoreToggleCharge { pos })),
+    );
+    let mut ix = card[0] + 7.0;
+    for item in charge.items.iter().take(3) {
+        draw_item_id(host, draw, &item.item_id, [ix, card[1] + 25.0], 12.0);
+        let rate = format!("{}/{}/min", item.cur_per_min, item.req_per_min);
+        let color = if item.cur_per_min >= item.req_per_min { BX_SURPLUS_GREEN } else { BX_AMBER };
+        draw_scaled_text(draw, &rate, [ix + 14.0, card[1] + 28.0], 0.68, color, true, false);
+        ix += 14.0 + scaled_text_width(draw, &rate, 0.68, true) + 8.0;
+    }
 }
 
 fn render_star_forge_modal(
@@ -2524,14 +2605,20 @@ fn render_drop_pad_modal(
 
     draw_scaled_text(draw, crate::i18n::tr(fr, "Les sept contrées du Wild", "The Seven Biomes of the Wilds"), [x + 10.0, y + 63.0], 0.72, MC_TEXT_DARK, false, false);
     let mut tooltip: Option<Vec<Text>> = None;
+    let footer_y = y + h - 25.0;
+    let grid_top = y + 73.0;
+    let avail_grid_h = (footer_y - 4.0 - grid_top).max(60.0);
     let card_w = ((w - 24.0) * 0.5).floor();
+    let row_stride = (avail_grid_h / 4.0).clamp(15.0, 30.0);
+    let card_h = (row_stride - 2.0).max(13.0);
+    let show_icons = card_h >= 22.0;
     for (i, b) in WILDS_BIOMES.iter().take(7).enumerate() {
         let col = (i % 2) as f32;
         let row = (i / 2) as f32;
-        let cr = [x + 10.0 + col * (card_w + 4.0), y + 73.0 + row * 30.0, card_w, 27.5];
+        let cr = [x + 10.0 + col * (card_w + 4.0), grid_top + row * row_stride, card_w, card_h];
         let hov = point_in(mouse, cr);
         draw_mc_stone_card(draw, cr, Some(MC_BG_LIGHT), if hov { Some(MC_AMBER_DARK) } else { None }, Some(b.accent_argb));
-        draw_scaled_text(draw, &truncate_str(b.name, 20), [cr[0] + 7.0, cr[1] + 3.5], 0.74, MC_TEXT_DARK, false, false);
+        draw_scaled_text(draw, &truncate_str(b.name, 20), [cr[0] + 7.0, cr[1] + 3.0], 0.72, MC_TEXT_DARK, false, false);
         let (ptxt, pbg, pfg) = if b.pvp_enabled {
             ("PVP", 0xFF9E1F1F, 0xFFFFE4E4)
         } else {
@@ -2539,13 +2626,15 @@ fn render_drop_pad_modal(
         };
         let pw = scaled_text_width(draw, ptxt, 0.60, true) + 6.0;
         let px = cr[0] + cr[2] - pw - 4.0;
-        draw.fill([px, cr[1] + 3.0, pw, 8.5], pbg);
-        draw_scaled_text(draw, ptxt, [px + 3.0, cr[1] + 4.5], 0.60, pfg, true, false);
+        draw.fill([px, cr[1] + 2.5, pw, 8.5], pbg);
+        draw_scaled_text(draw, ptxt, [px + 3.0, cr[1] + 4.0], 0.60, pfg, true, false);
 
-        let mut ix = cr[0] + 7.0;
-        for &(item_id, _lbl) in b.loot_items.iter().take(5) {
-            draw_item_id(host, draw, item_id, [ix, cr[1] + 14.0], 11.0);
-            ix += 13.0;
+        if show_icons {
+            let mut ix = cr[0] + 7.0;
+            for &(item_id, _lbl) in b.loot_items.iter().take(5) {
+                draw_item_id(host, draw, item_id, [ix, cr[1] + 13.0], 10.0);
+                ix += 13.0;
+            }
         }
         if hov {
             let loot_list: Vec<String> = b.loot_items.iter().map(|&(id, _)| crate::i18n::item_label(host, fr, id)).collect();
@@ -2557,13 +2646,19 @@ fn render_drop_pad_modal(
             ]);
         }
     }
-    let note = [x + 10.0 + card_w + 10.0, y + 73.0 + 3.0 * 30.0 + 2.0];
-    draw_scaled_text(draw, crate::i18n::tr(fr, "Grottes, mines, fermes, coffres :", "Caves, mines, farms, chests:"), note, 0.62, MC_TEXT_SUB, false, false);
-    draw_scaled_text(draw, crate::i18n::tr(fr, "le bord de carte est plus riche.", "the outer edge holds richer loot."), [note[0], note[1] + 8.0], 0.62, MC_TEXT_SUB, false, false);
-    draw_scaled_text(draw, crate::i18n::tr(fr, "Les coffres rares exigent une clé.", "Rare chests require a Wilds key."), [note[0], note[1] + 16.0], 0.62, MC_TEXT_SUB, false, false);
+    let note = [x + 10.0 + card_w + 10.0, grid_top + 3.0 * row_stride + 1.0];
+    if row_stride >= 20.0 {
+        draw_scaled_text(draw, crate::i18n::tr(fr, "Grottes, mines, fermes, coffres :", "Caves, mines, farms, chests:"), note, 0.60, MC_TEXT_SUB, false, false);
+        draw_scaled_text(draw, crate::i18n::tr(fr, "le bord de carte est plus riche.", "the outer edge holds richer loot."), [note[0], note[1] + 7.0], 0.60, MC_TEXT_SUB, false, false);
+        if row_stride >= 24.0 {
+            draw_scaled_text(draw, crate::i18n::tr(fr, "Les coffres rares exigent une clé.", "Rare chests require a Wilds key."), [note[0], note[1] + 14.0], 0.60, MC_TEXT_SUB, false, false);
+        }
+    }
 
-    draw_bx_button(draw, buttons, mouse, [x + 10.0, y + h - 25.0, 206.0, 18.0], crate::i18n::tr(fr, "Retour Île (/home)", "Return Home (/home)"), BxButtonStyle::PrimaryBlue, false, Some(ButtonAction::Send(UiAction::TeleportHome)));
-    draw_bx_button(draw, buttons, mouse, [x + 222.0, y + h - 25.0, (w - 232.0).max(90.0), 18.0], "Hub (/hub)", BxButtonStyle::PrimaryBlue, false, Some(ButtonAction::Send(UiAction::TeleportHub)));
+    let home_w = ((w - 26.0) * 0.60).floor().max(110.0);
+    let hub_w = (w - 26.0 - home_w).max(80.0);
+    draw_bx_button(draw, buttons, mouse, [x + 10.0, footer_y, home_w, 18.0], crate::i18n::tr(fr, "Retour Île (/home)", "Return Home (/home)"), BxButtonStyle::PrimaryBlue, false, Some(ButtonAction::Send(UiAction::TeleportHome)));
+    draw_bx_button(draw, buttons, mouse, [x + 16.0 + home_w, footer_y, hub_w, 18.0], "Hub (/hub)", BxButtonStyle::PrimaryBlue, false, Some(ButtonAction::Send(UiAction::TeleportHub)));
     (rect, tooltip)
 }
 
@@ -2845,6 +2940,29 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
+    fn the_missions_craft_comes_first_at_the_bench() {
+        let mut recipes = recipes_for_bench("minecraft:crafting_table");
+        let logs = BTreeMap::from([("minecraft:oak_log".to_owned(), 3)]);
+        let wanted = ["minecraft:oak_planks".to_owned(), "baf2:machine_bench".to_owned()];
+        for ready_first in [true, false] {
+            sort_bench_recipes(&mut recipes, &wanted, ready_first, &logs);
+            let first: Vec<&str> = recipes.iter().take(2).map(|r| r.output_item).collect();
+            // The step at hand, then what it is for, though the player has nothing to make it yet.
+            assert_eq!(first, wanted, "ready_first {ready_first}");
+        }
+        sort_bench_recipes(&mut recipes, &[], true, &logs);
+        assert!(max_craftable_batches(recipes[0].ingredients, &logs) > 0);
+    }
+
+    #[test]
+    fn craft_all_counts_the_whole_inventory() {
+        let inv = BTreeMap::from([("minecraft:oak_log".to_owned(), 200), ("minecraft:coal".to_owned(), 7)]);
+        assert_eq!(max_craftable_batches(&[("minecraft:oak_log", 1)], &inv), 200);
+        assert_eq!(max_craftable_batches(&[("minecraft:oak_log", 1), ("minecraft:coal", 2)], &inv), 3);
+        assert_eq!(max_craftable_batches(&[("minecraft:stick", 1)], &inv), 0);
+    }
+
+    #[test]
     fn hand_craft_is_enabled_in_wilds_and_hub_without_open_block() {
         // `P0-26`: Hand Crafting (`minecraft:crafting_table`) MUST stay clickable even when
         // `open_block` is `None` (in the Wilds, Hub, or visiting another island)!
@@ -2857,15 +2975,36 @@ mod tests {
 
     #[test]
     fn core_modal_fits_all_six_tier5_requirements_without_truncation() {
-        // `P0-25`: Tier 5 (Starwright) has 6 requirements including `minecraft:diamond x4`.
-        let avail_h = 120.0;
-        let (row_h, pitch) = core_req_row_metrics(6, avail_h);
-        assert!(row_h >= 12.0, "row height {row_h} too small");
-        assert!(pitch * 6.0 <= avail_h + 0.5, "6 rows overflow available height");
+        // Tier 5 asks for six items: two lines each on a 1280x720 screen, one line on less.
+        for (avail_h, two_lines) in [(136.0, true), (96.0, false)] {
+            let (row_h, pitch) = core_req_row_metrics(6, avail_h);
+            assert!(row_h >= 12.0, "row height {row_h} too small");
+            assert!(pitch * 6.0 <= avail_h + 0.5, "6 rows overflow available height");
+            assert_eq!(row_h >= CORE_ROW_TWO_LINES, two_lines, "{avail_h}");
+        }
+        // Tier 14: five items above the charge, its item and the mission.
+        assert!(core_req_row_metrics(5, 232.0 - 67.0 - 7.0 - 43.0 - 10.0).0 >= CORE_ROW_TWO_LINES);
     }
 
     #[test]
-    fn max_craftable_batches_respects_all_ingredients_and_cap_64() {
+    fn the_core_counts_each_item_it_asks_for() {
+        let req = |delivered, required| CoreReqProgress {
+            item_id: "baf2:motor".to_owned(),
+            label: "Motor".to_owned(),
+            delivered,
+            required,
+        };
+        assert_eq!(core_progress(&[]), 1.0);
+        assert_eq!(core_progress(&[req(0, 40), req(2, 2)]), 0.5);
+        assert_eq!(core_progress(&[req(40, 40), req(3, 2)]), 1.0);
+        // Never more than the Core still wants, never more than what is carried.
+        assert_eq!(core_deliverable(&req(30, 40), 64), 10);
+        assert_eq!(core_deliverable(&req(30, 40), 4), 4);
+        assert_eq!(core_deliverable(&req(40, 40), 64), 0);
+    }
+
+    #[test]
+    fn max_craftable_batches_respects_all_ingredients_and_the_size_of_a_bag() {
         let mut inv = BTreeMap::new();
         inv.insert("minecraft:iron_ingot".to_owned(), 500);
         inv.insert("minecraft:coal".to_owned(), 7);
@@ -2876,7 +3015,12 @@ mod tests {
         inv.insert("minecraft:coal".to_owned(), 500);
         assert_eq!(
             max_craftable_batches(&[("minecraft:iron_ingot", 1)], &inv),
-            64
+            500
+        );
+        inv.insert("minecraft:iron_ingot".to_owned(), 9_000);
+        assert_eq!(
+            max_craftable_batches(&[("minecraft:iron_ingot", 1)], &inv),
+            MAX_CRAFT_TIMES
         );
     }
 }

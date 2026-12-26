@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Les arbres tombent, repoussent, et le Tree Cutter les coupe
 ---

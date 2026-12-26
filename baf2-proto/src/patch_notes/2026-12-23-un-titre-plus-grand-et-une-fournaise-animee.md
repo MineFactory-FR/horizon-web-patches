@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Un titre plus grand et une fournaise animée
 ---

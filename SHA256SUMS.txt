@@ -1,7 +1,7 @@
-8c5b14f1a72bc9e779c02fa38d538914a0ce34b456161763855614622d8119df  ops/patches/01-workspace-and-deps.patch
-06f3604409f67a4118d01d7f2064929d29ab92cad039688803db4e31e1dc4b19  ops/patches/02-web-shell-and-build.patch
-4e02d2a184046daea94dcf4dbb8751913aace40ead7950b6ee1d7ba2ea02be65  ops/patches/03-os-input-assets-and-narrator.patch
-3965c80ebad6df18692a58d93382eeaaebd5a59dca0582b99091f607ff0ac037  ops/patches/04-client-render-sky-and-options.patch
-8bfaee8d81c289faf0081fcce1aacbdc236e98f070c41283074991c86f11e8fa  ops/patches/05-client-ui-title-auth-and-lang.patch
-2df8a1fb19654934e429d08bbb8d3652071fed5b6d21cee01d002a7282b39e0f  ops/patches/06-client-runtime-network-and-modding.patch
-8ec6e6ac6d20a6ae2aedc066c0690963e17cb3b4d79552eeab32e1e2820e7e16  ops/patches/07-server-lan-void-and-game.patch
+a899fa21617a2100b79ea2b7e6748815394298126b9caba1aec6a4377e673675  ops/patches/01-workspace-and-deps.patch
+9526d0ec76702b439a50164802416a8b50e4d6601c1743967e6680f6dc05d40c  ops/patches/02-web-shell-and-build.patch
+69d3c81435a65a9497b5a0e6027959677150354942cc4f0fe2510a8fc78189f6  ops/patches/03-os-input-assets-and-narrator.patch
+3a83341bc1f26c250bd63a44d1a446e0c85889900b6b2060d8c5ab2b95a6e2a2  ops/patches/04-client-render-sky-and-options.patch
+016e75c2b045d3193818491772172b9bd199a9136a9df8306717fcfaa8e7df22  ops/patches/05-client-ui-title-auth-and-lang.patch
+e617197d39f6769861c3549882c5cc8adb0dab9b57a83b6a8a1cb49d66527388  ops/patches/06-client-runtime-network-and-modding.patch
+9e441c666c1754b1c2c0db2134c03eaba2c89d16e594f1ce78c0d4d2ce0f7473  ops/patches/07-server-lan-void-and-game.patch

@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Îles isolées en 192×192 et chargements fiabilisés
 ---

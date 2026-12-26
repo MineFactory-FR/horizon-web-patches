@@ -21,8 +21,9 @@
 use crate::wilds_world::{GEN_WILDS_ID, wilds_biome_at, wilds_biome_def, wilds_landing};
 use crate::world_db::{WorldDb, unix_now};
 use horizon_baf2_proto::{
-    DIM_WILDS_A, DIM_WILDS_B, DIM_WILDS_TEMPLATE, DIM_WILDS_TRANSIT,     WILDS_SKYFALL_ENTRY_HEIGHT, WILDS_SKYFALL_VELOCITY_Y, WildsHudSnapshot, WildsLootChip,
-    WildsTransitSnapshot, is_wilds_dimension, wilds_biome_is_pvp,
+    DIM_WILDS_A, DIM_WILDS_B, DIM_WILDS_TEMPLATE, DIM_WILDS_TRANSIT, WILDS_DROP_PAD_ENTRY_HEIGHT,
+    WILDS_SKYFALL_ENTRY_HEIGHT, WILDS_SKYFALL_VELOCITY_Y, WildsHudSnapshot, WildsLootChip,
+    WildsTransitSnapshot, is_wilds_dimension, wilds_biome_is_pvp, wilds_biome_tier,
 };
 use mod_api::{
     ChunkRequestTicket, ChunkTicketState, EntityRef, ParticleKey, ParticleOptions, PlayerRef,
@@ -47,6 +48,29 @@ pub struct SkyfallPreload {
     pub tickets: Vec<ChunkRequestTicket>,
     pub started_tick: u64,
     pub release_after_tick: Option<u64>,
+}
+
+/// Pending Wilds entry (Drop Pad, `/wilds`, Comet Beacon, or `/back` into Wilds) preloading the
+/// full `5×5` (25-chunk) landing grid BEFORE `teleport_to_level` so `server_travel` never holds
+/// `g.landing = true` and the player never experiences rollback or double-fall!
+pub struct PendingWildsDrop {
+    pub seed: i64,
+    pub biome_index: u8,
+    pub landing: [f64; 3],
+    pub sky_height_offset: f64,
+    pub entry_vy: f64,
+    pub rot: Option<[f32; 2]>,
+    pub tickets: Vec<ChunkRequestTicket>,
+    pub started_tick: u64,
+    pub is_back_tp: bool,
+}
+
+/// Outcome returned by `tick_pending_drops` when a preloaded Wilds entry executes cleanly.
+#[derive(Clone, Debug)]
+pub struct CompletedWildsDrop {
+    pub player_uuid: u128,
+    pub biome_index: u8,
+    pub is_back_tp: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +109,14 @@ pub struct WildsLifecycle {
     pub player_biomes: HashMap<u128, PlayerWildsTracker>,
     pub sky_drop_immunity_until: HashMap<u128, u64>,
     pub skyfall_preloads: HashMap<u128, SkyfallPreload>,
+    /// Preloading Drop Pad / `/wilds` / Comet Beacon / `/back` entries awaiting full 5×5 chunk ready.
+    pub pending_drops: HashMap<u128, PendingWildsDrop>,
+    /// Downward velocity applied in `player_changed_dimension` AFTER Horizon's `Respawn` +
+    /// `PlayerPosition` settles (never wiped to `0` by `g.new_body(true)`!).
+    pub pending_entry_velocity: HashMap<u128, f64>,
+    /// The landings each player already had in the cycle `landings_of`, the last one at the end.
+    landings_of: i64,
+    landings_seen: HashMap<u128, Vec<[i32; 2]>>,
     next_transition_seq: u32,
     rng_state: u64,
     /// How many cycles the terrain of a season lasts before a new one is drawn.
@@ -138,6 +170,10 @@ impl WildsLifecycle {
             player_biomes: HashMap::new(),
             sky_drop_immunity_until: HashMap::new(),
             skyfall_preloads: HashMap::new(),
+            pending_drops: HashMap::new(),
+            pending_entry_velocity: HashMap::new(),
+            landings_of: active_seed,
+            landings_seen: HashMap::new(),
             next_transition_seq: 1,
             rng_state: (now as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (active_seed as u64),
             season_cycles: season_cycles_from_env(),
@@ -175,17 +211,39 @@ impl WildsLifecycle {
             .is_some_and(|&until| tick < until)
     }
 
+    /// Returns `true` while `player_uuid` is actively plunging into the abyss, preloading a Wilds
+    /// entry, or descending under sky-drop immunity — used by `player_move_check` to exempt
+    /// legitimate high-speed vertical falls from `MoveFail::TooQuickly` rubber-banding.
+    pub fn is_skyfall_move_exempt(&self, player_uuid: u128, tick: u64) -> bool {
+        self.has_sky_drop_immunity(player_uuid, tick)
+            || self.skyfall_preloads.contains_key(&player_uuid)
+            || self.pending_drops.contains_key(&player_uuid)
+    }
+
+    pub fn has_pending_drop(&self, player_uuid: u128) -> bool {
+        self.pending_drops.contains_key(&player_uuid)
+    }
+
+    pub fn take_pending_entry_velocity(&mut self, player_uuid: u128) -> Option<f64> {
+        self.pending_entry_velocity.remove(&player_uuid)
+    }
+
     pub fn grant_sky_drop_immunity(&mut self, player_uuid: u128, tick: u64) {
         self.sky_drop_immunity_until
             .insert(player_uuid, tick.saturating_add(SKY_DROP_IMMUNITY_TICKS));
     }
 
     /// Draws where a player enters the Wild (`docs/WORLDS.md`, D-23): one of the landing spots of
-    /// the cycle, in a quiet biome and away from every place, never the same twice in a row.
-    /// Returns the feet position, the height of the ground and the biome.
-    pub fn pick_landing(&mut self) -> ([f64; 3], i32, u8) {
+    /// the cycle, in a quiet biome and away from every place, that this player did not have yet
+    /// and far from their last one. Returns the feet position, the height of the ground and the
+    /// biome.
+    pub fn pick_landing(&mut self, player_uuid: u128) -> ([f64; 3], i32, u8) {
         self.rng_state = splitmix64(self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15));
-        wilds_landing(self.rng_state, self.active_seed)
+        if self.landings_of != self.active_seed {
+            self.landings_of = self.active_seed;
+            self.landings_seen.clear();
+        }
+        wilds_landing(self.rng_state, self.active_seed, self.landings_seen.entry(player_uuid).or_default())
     }
 
     /// Ensures the initial active Wilds runtime level is opened at startup.
@@ -243,7 +301,7 @@ impl WildsLifecycle {
         let Some(wilds_level) = host.level(dim) else {
             return;
         };
-        let (landing, surf_y, biome_index) = self.pick_landing();
+        let (landing, surf_y, biome_index) = self.pick_landing(player_uuid);
         let cx = (landing[0].floor() as i32) >> 4;
         let cz = (landing[2].floor() as i32) >> 4;
         let mut tickets = Vec::with_capacity(25);
@@ -272,23 +330,22 @@ impl WildsLifecycle {
         }
     }
 
-    /// Returns whether the center 3×3 chunks of a player's Wilds preload are loaded (or timed out).
+    /// Returns whether ALL 25 chunks (`5×5`) of a player's Wilds preload are loaded (or timed out
+    /// after `70` ticks = 3.5 s). Matching Horizon's `arrive_server_trips` 5×5 check prevents
+    /// `g.landing = true` from silently dropping client movement packets on arrival!
     pub fn is_skyfall_preload_ready(&self, host: &dyn ServerHost, player_uuid: u128, tick: u64) -> bool {
         let Some(pre) = self.skyfall_preloads.get(&player_uuid) else {
             return true;
         };
-        if tick.saturating_sub(pre.started_tick) >= 24 {
+        if tick.saturating_sub(pre.started_tick) >= 70 {
             return true;
         }
         if pre.tickets.is_empty() {
             return true;
         }
-        let ready = pre
-            .tickets
+        pre.tickets
             .iter()
-            .filter(|t| t.state(host) == Some(ChunkTicketState::Ready))
-            .count();
-        ready >= pre.tickets.len().min(9)
+            .all(|t| t.state(host) == Some(ChunkTicketState::Ready))
     }
 
     /// Releases expired or abandoned Wilds skyfall preload tickets cleanly (zero ticket leaks).
@@ -332,13 +389,14 @@ impl WildsLifecycle {
         let (biome_index, landing, surf_y) = if let Some(pre) = self
             .skyfall_preloads
             .get_mut(&player_uuid)
-            .filter(|pre| pre.seed == self.active_seed)
+            // One that already served stays a while for its chunks: it is not drawn again.
+            .filter(|pre| pre.seed == self.active_seed && pre.release_after_tick.is_none())
         {
             pre.release_after_tick = Some(tick.saturating_add(160));
             (pre.biome_index, pre.landing, pre.surface_y)
         } else {
             self.release_player_skyfall_preload(host, player_uuid);
-            let (l, sy, b) = self.pick_landing();
+            let (l, sy, b) = self.pick_landing(player_uuid);
             (b, l, sy as f32)
         };
         let drop_pos = [
@@ -350,15 +408,233 @@ impl WildsLifecycle {
         if !EntityRef::from(player).teleport_to_level(host, dim, drop_pos, None) {
             return None;
         }
-        let _ = player.set_velocity(host, [0.0, WILDS_SKYFALL_VELOCITY_Y, 0.0]);
+        // Defer downward entry velocity until `player_changed_dimension` runs AFTER Horizon's
+        // `run_level_teleports` + `g.new_body(true)` + `PlayerPosition(delta=0)` settle!
+        self.pending_entry_velocity
+            .insert(player_uuid, WILDS_SKYFALL_VELOCITY_Y);
         self.grant_sky_drop_immunity(player_uuid, tick);
         self.force_set_player_biome(player_uuid, biome_index);
         Some((biome_index, surf_y))
     }
 
+    /// Requests all 25 (`5×5`) landing chunks around `target` (or a freshly picked landing) before
+    /// executing a Drop Pad / `/wilds` / Comet Beacon / `/back` teleport into The Wilds.
+    /// - Returns `Ok(Some(biome))` if all 25 chunks were ALREADY resident & the drop ran immediately.
+    /// - Returns `Ok(None)` if preloading was queued (auto-completes inside `tick_pending_drops`).
+    /// - Returns `Err(reason)` if The Wilds is currently unavailable / transiting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_sky_drop_preload(
+        &mut self,
+        host: &mut dyn ServerHost,
+        player: PlayerRef,
+        player_uuid: u128,
+        target: Option<[f64; 3]>,
+        tick: u64,
+        sky_height_offset: f64,
+        entry_vy: f64,
+        rot: Option<[f32; 2]>,
+        ctrl: Option<TicketController>,
+        is_back_tp: bool,
+    ) -> Result<Option<u8>, &'static str> {
+        if !matches!(self.phase, WildsPhase::Running) {
+            return Err("Le Wild est en cours de génération : réessayez dans 2 s.");
+        }
+        let dim = self.active_dim();
+        if !host.runtime_levels().is_open(dim) {
+            return Err("Le Wild est en cours de génération : réessayez dans 2 s.");
+        }
+        let (landing, biome_index) = match target {
+            Some(at) => (
+                at,
+                wilds_biome_at(at[0].floor() as i32, at[2].floor() as i32, self.active_seed),
+            ),
+            None => {
+                let (landing, _, biome) = self.pick_landing(player_uuid);
+                (landing, biome)
+            }
+        };
+
+        let mut tickets = Vec::with_capacity(25);
+        if let (Some(wilds_level), Some(ctrl)) = (host.level(dim), ctrl) {
+            let cx = (landing[0].floor() as i32) >> 4;
+            let cz = (landing[2].floor() as i32) >> 4;
+            for dx in -2..=2 {
+                for dz in -2..=2 {
+                    if let Some(t) = wilds_level.request_chunk(host, [cx + dx, cz + dz], ctrl, true)
+                    {
+                        tickets.push(t);
+                    }
+                }
+            }
+        }
+        let all_ready = tickets.is_empty()
+            || tickets
+                .iter()
+                .all(|t| t.state(&*host) == Some(ChunkTicketState::Ready));
+        if all_ready {
+            // Keep the 5×5 preload tickets pinned for 6 seconds so chunks stay lit throughout descent.
+            if !tickets.is_empty()
+                && let Some(old) = self.skyfall_preloads.insert(
+                    player_uuid,
+                    SkyfallPreload {
+                        seed: self.active_seed,
+                        biome_index,
+                        landing,
+                        surface_y: landing[1] as f32,
+                        tickets,
+                        started_tick: tick,
+                        release_after_tick: Some(tick.saturating_add(120)),
+                    },
+                )
+            {
+                for t in old.tickets {
+                    let _ = t.release(host);
+                }
+            }
+            let drop_pos = [landing[0], landing[1] + sky_height_offset, landing[2]];
+            if !EntityRef::from(player).teleport_to_level(host, dim, drop_pos, rot) {
+                return Err("Téléportation vers The Wilds impossible pour le moment.");
+            }
+            if entry_vy.abs() > 0.01 {
+                self.pending_entry_velocity.insert(player_uuid, entry_vy);
+            }
+            self.grant_sky_drop_immunity(player_uuid, tick);
+            self.force_set_player_biome(player_uuid, biome_index);
+            let _ = player.play_sound(
+                host,
+                "minecraft:entity.enderman.teleport",
+                SoundSource::Players,
+                0.75,
+                1.15,
+            );
+            return Ok(Some(biome_index));
+        }
+
+        if let Some(old) = self.pending_drops.insert(
+            player_uuid,
+            PendingWildsDrop {
+                seed: self.active_seed,
+                biome_index,
+                landing,
+                sky_height_offset,
+                entry_vy,
+                rot,
+                tickets,
+                started_tick: tick,
+                is_back_tp,
+            },
+        ) {
+            for t in old.tickets {
+                let _ = t.release(host);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Steps pending preloaded Wilds drops every tick and executes them the instant all 25 (`5×5`)
+    /// landing chunks report `Ready` (or after a 60-tick = 3 s safety timeout).
+    pub fn tick_pending_drops(
+        &mut self,
+        host: &mut dyn ServerHost,
+        tick: u64,
+    ) -> Vec<CompletedWildsDrop> {
+        if self.pending_drops.is_empty() {
+            return Vec::new();
+        }
+        if !matches!(self.phase, WildsPhase::Running) {
+            for (_, pd) in self.pending_drops.drain() {
+                for t in pd.tickets {
+                    let _ = t.release(host);
+                }
+            }
+            return Vec::new();
+        }
+        let dim = self.active_dim();
+        if !host.runtime_levels().is_open(dim) {
+            return Vec::new();
+        }
+        let ready_ids: Vec<u128> = self
+            .pending_drops
+            .iter()
+            .filter_map(|(&uid, pd)| {
+                let timed_out = tick.saturating_sub(pd.started_tick) >= 60;
+                let seed_mismatch = pd.seed != self.active_seed;
+                let all_ready = pd.tickets.is_empty()
+                    || pd
+                        .tickets
+                        .iter()
+                        .all(|t| t.state(&*host) == Some(ChunkTicketState::Ready));
+                (timed_out || seed_mismatch || all_ready).then_some(uid)
+            })
+            .collect();
+
+        let mut completed = Vec::new();
+        for uid in ready_ids {
+            let Some(pd) = self.pending_drops.remove(&uid) else {
+                continue;
+            };
+            if pd.seed != self.active_seed {
+                for t in pd.tickets {
+                    let _ = t.release(host);
+                }
+                continue;
+            }
+            let Some(player) = host.player(uid) else {
+                for t in pd.tickets {
+                    let _ = t.release(host);
+                }
+                continue;
+            };
+            if !pd.tickets.is_empty()
+                && let Some(old) = self.skyfall_preloads.insert(
+                    uid,
+                    SkyfallPreload {
+                        seed: self.active_seed,
+                        biome_index: pd.biome_index,
+                        landing: pd.landing,
+                        surface_y: pd.landing[1] as f32,
+                        tickets: pd.tickets,
+                        started_tick: tick,
+                        release_after_tick: Some(tick.saturating_add(120)),
+                    },
+                )
+            {
+                for t in old.tickets {
+                    let _ = t.release(host);
+                }
+            }
+            let drop_pos = [
+                pd.landing[0],
+                pd.landing[1] + pd.sky_height_offset,
+                pd.landing[2],
+            ];
+            if EntityRef::from(player).teleport_to_level(host, dim, drop_pos, pd.rot) {
+                if pd.entry_vy.abs() > 0.01 {
+                    self.pending_entry_velocity.insert(uid, pd.entry_vy);
+                }
+                self.grant_sky_drop_immunity(uid, tick);
+                self.force_set_player_biome(uid, pd.biome_index);
+                let _ = player.play_sound(
+                    host,
+                    "minecraft:entity.enderman.teleport",
+                    SoundSource::Players,
+                    0.75,
+                    1.15,
+                );
+                completed.push(CompletedWildsDrop {
+                    player_uuid: uid,
+                    biome_index: pd.biome_index,
+                    is_back_tp: pd.is_back_tp,
+                });
+            }
+        }
+        completed
+    }
+
     /// Sky-drops `player` into the active Wild (`surface + 24` drop, temporary fall immunity,
     /// immediate native biome banner trigger): at `target` when one is given (the feet position),
     /// at a landing drawn for them otherwise. Returns the biome they land in.
+    #[allow(dead_code)]
     pub fn sky_drop_player(
         &mut self,
         host: &mut dyn ServerHost,
@@ -391,7 +667,7 @@ impl WildsLifecycle {
         let (landing, biome_index) = match target {
             Some(at) => (at, wilds_biome_at(at[0].floor() as i32, at[2].floor() as i32, self.active_seed)),
             None => {
-                let (landing, _, biome) = self.pick_landing();
+                let (landing, _, biome) = self.pick_landing(player_uuid);
                 (landing, biome)
             }
         };
@@ -494,6 +770,11 @@ impl WildsLifecycle {
                 let _ = t.release(host);
             }
         }
+        if let Some(pd) = self.pending_drops.remove(&player_uuid) {
+            for t in pd.tickets {
+                let _ = t.release(host);
+            }
+        }
     }
 
     pub fn remove_transit_player(&mut self, player_uuid: u128) {
@@ -507,6 +788,7 @@ impl WildsLifecycle {
         self.remove_transit_player(player_uuid);
         self.player_biomes.remove(&player_uuid);
         self.sky_drop_immunity_until.remove(&player_uuid);
+        self.pending_entry_velocity.remove(&player_uuid);
     }
 
     /// Builds the native `WildsHudSnapshot` for a player currently standing inside `The Wilds`.
@@ -544,6 +826,13 @@ impl WildsLifecycle {
             reset_in_secs: self.reset_in_secs(now_unix),
             monument_hint: String::new(),
             streak: 0,
+            wilds_seed: self.active_seed,
+            biome_tier: wilds_biome_tier(def.index),
+            minimap_markers: Vec::new(),
+            active_waypoint: None,
+            minimap_mode: 0,
+            monument_name: String::new(),
+            monument_target: None,
         }
     }
 
@@ -649,12 +938,18 @@ impl WildsLifecycle {
             }
         }
 
-        // Release ALL pending skyfall preloads tied to the old Wilds seed (`P0-26`)
+        // Release ALL pending skyfall preloads & pending drops tied to the old Wilds seed (`P0-26`)
         for (_, pre) in self.skyfall_preloads.drain() {
             for t in pre.tickets {
                 let _ = t.release(host);
             }
         }
+        for (_, pd) in self.pending_drops.drain() {
+            for t in pd.tickets {
+                let _ = t.release(host);
+            }
+        }
+        self.pending_entry_velocity.clear();
         self.phase = WildsPhase::Transiting {
             old_dim,
             new_dim,
@@ -869,8 +1164,66 @@ impl WildsLifecycle {
                 }
 
                 let new_ready = host.runtime_levels().is_open(new_dim);
+                // Pre-warm the full 5×5 landing grid in `new_dim` for every transiting player
+                // during the 3.5s cosmic scene so the post-reset return drop has 0 rollback!
+                if new_ready
+                    && let (Some(new_lvl), Some(&ctrl)) =
+                        (host.level(new_dim), crate::TICKET_CONTROLLER.get())
+                {
+                    for &(uid, _) in &players {
+                        let already = self
+                            .skyfall_preloads
+                            .get(&uid)
+                            .is_some_and(|pre| pre.seed == new_seed);
+                        if already {
+                            continue;
+                        }
+                        self.rng_state =
+                            splitmix64(self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15));
+                        let (landing, surf_y, biome_index) =
+                            wilds_landing(self.rng_state, new_seed, &mut Vec::new());
+                        let cx = (landing[0].floor() as i32) >> 4;
+                        let cz = (landing[2].floor() as i32) >> 4;
+                        let mut tickets = Vec::with_capacity(25);
+                        for dx in -2..=2 {
+                            for dz in -2..=2 {
+                                if let Some(t) =
+                                    new_lvl.request_chunk(host, [cx + dx, cz + dz], ctrl, true)
+                                {
+                                    tickets.push(t);
+                                }
+                            }
+                        }
+                        if let Some(old) = self.skyfall_preloads.insert(
+                            uid,
+                            SkyfallPreload {
+                                seed: new_seed,
+                                biome_index,
+                                landing,
+                                surface_y: surf_y as f32,
+                                tickets,
+                                started_tick: current_tick,
+                                release_after_tick: None,
+                            },
+                        ) {
+                            for t in old.tickets {
+                                let _ = t.release(host);
+                            }
+                        }
+                    }
+                }
+                let transit_chunks_ready = players.iter().all(|(uid, _)| {
+                    self.skyfall_preloads.get(uid).is_none_or(|pre| {
+                        pre.seed == new_seed
+                            && pre
+                                .tickets
+                                .iter()
+                                .all(|t| t.state(&*host) == Some(ChunkTicketState::Ready))
+                    })
+                });
                 let delete_settled = delete_done || elapsed >= TRANSIT_SCENE_TICKS + 200;
-                if elapsed >= TRANSIT_SCENE_TICKS && new_ready && delete_settled {
+                let chunks_settled = transit_chunks_ready || elapsed >= TRANSIT_SCENE_TICKS + 60;
+                if elapsed >= TRANSIT_SCENE_TICKS && new_ready && delete_settled && chunks_settled {
                     if !delete_done {
                         log::error!(
                             "baf2 wilds: proceeding after timeout without delete confirmation for '{old_dim}'"
@@ -886,8 +1239,8 @@ impl WildsLifecycle {
                     let _ = db.set_meta("wilds_active_seed", &new_seed.to_string());
                     self.phase = WildsPhase::Running;
 
-                    // Sky-drop ONLY players still inside `DIM_WILDS_TRANSIT` into the new map, each at
-                    // a landing of their own: the old map is gone, so is where they stood.
+                    // Sky-drop ONLY players still inside `DIM_WILDS_TRANSIT` into their preloaded
+                    // 5×5 landing in the new map (ZERO rollback!).
                     for (uid, _prev_biome) in &players {
                         if let Some(p) = host.player(*uid) {
                             let still_in_transit = EntityRef::from(p)
@@ -895,9 +1248,30 @@ impl WildsLifecycle {
                                 .and_then(|l| l.dimension().id(&*host))
                                 .is_some_and(|d| d == DIM_WILDS_TRANSIT);
                             if !still_in_transit {
+                                self.release_player_skyfall_preload(host, *uid);
                                 continue;
                             }
-                            self.sky_drop_player_unchecked(host, p, *uid, None, current_tick, 24.0);
+                            let pre_target = self
+                                .skyfall_preloads
+                                .get_mut(uid)
+                                .filter(|pre| pre.seed == new_seed)
+                                .map(|pre| {
+                                    pre.release_after_tick = Some(current_tick.saturating_add(120));
+                                    pre.landing
+                                });
+                            if self
+                                .sky_drop_player_unchecked(
+                                    host,
+                                    p,
+                                    *uid,
+                                    pre_target,
+                                    current_tick,
+                                    WILDS_DROP_PAD_ENTRY_HEIGHT,
+                                )
+                                .is_some()
+                            {
+                                self.pending_entry_velocity.insert(*uid, -0.35);
+                            }
                             completed_reset_players.push(*uid);
                         }
                     }
@@ -908,13 +1282,7 @@ impl WildsLifecycle {
                         completed_reset_players.len()
                     );
                 } else {
-                    // Release ALL pending skyfall preloads tied to the old Wilds seed (`P0-26`)
-        for (_, pre) in self.skyfall_preloads.drain() {
-            for t in pre.tickets {
-                let _ = t.release(host);
-            }
-        }
-        self.phase = WildsPhase::Transiting {
+                    self.phase = WildsPhase::Transiting {
                         old_dim,
                         new_dim,
                         new_seed,
@@ -1093,14 +1461,14 @@ mod tests {
 
         let mut seen = HashSet::new();
         for _ in 0..60 {
-            let (at, ground, biome) = lc.pick_landing();
+            let (at, ground, biome) = lc.pick_landing(7);
             let (x, z) = (at[0].floor() as i32, at[2].floor() as i32);
             assert!(!wilds_biome_is_pvp(biome), "a player must land where PvP is off");
             assert_eq!(at[1], f64::from(ground + 1));
             assert!(plan.site_at(x, z).is_none(), "a player landed inside a place");
             seen.insert((x, z));
         }
-        assert!(seen.len() >= 15, "only {} different landings in 60 entries", seen.len());
+        assert!(seen.len() >= plan.landings.len().min(60), "only {} different landings in 60 entries", seen.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

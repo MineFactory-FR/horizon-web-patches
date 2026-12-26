@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: balance
 title: Combat Nova, Barrière, Réacteur, Collisionneur et Wild v2
 ---

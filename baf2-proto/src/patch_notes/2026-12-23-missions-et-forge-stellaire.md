@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: feature
 title: Missions plus justes et commandes de la Forge Stellaire
 ---

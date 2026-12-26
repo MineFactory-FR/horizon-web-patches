@@ -16,11 +16,12 @@ use crate::{
 };
 use crate::quest_guide;
 use crate::quest_hud::{self, QuestHudAnim};
+use crate::wilds_minimap::{self, WildsMinimapCache, WildsMinimapMode};
 use horizon_baf2_proto::{
     AchievementFrame, AchievementToast, AlertBannerHud, BlockCategory, BlockSnapshot,
-    ChannelBarSnapshot, HudSync, WildsHudSnapshot, WildsTransitSnapshot, WorldOverlaySync,
-    fluid_kind_label, format_compact_rate, reactor_port_mode_short, tier_short_code,
-    waila_description,
+    ChannelBarSnapshot, HudSync, WildsHudSnapshot, WildsTransitSnapshot, WildsWaypointSync,
+    WorldOverlaySync, fluid_kind_label, format_compact_rate, reactor_port_mode_short,
+    tier_short_code, waila_description,
 };
 use mod_api::{
     ClientHost, DrawContext, RenderLevelStage, RenderLevelStageEvent, WorldBeam, WorldDepth,
@@ -65,6 +66,8 @@ pub fn render_hud_overlays(
     skyfall_abyss: f32,
     skyfall_veil: f32,
     tick_counter: u32,
+    wilds_minimap_mode: WildsMinimapMode,
+    wilds_minimap_cache: &mut WildsMinimapCache,
 ) {
     let [sw, sh] = draw.size();
     // During peak abyssal blackout (`veil >= 0.96`), draw pure pitch-black without HUD clutter or flash!
@@ -182,17 +185,23 @@ pub fn render_hud_overlays(
         && !quest_anim.banner_showing()
         && let Some(ref waila) = hud.waila
     {
-        render_waila(host, draw, waila, sw);
+        render_waila(host, draw, waila, sw, sh);
     }
 
     // 2b. Prominent Server / Reset Alert HUD Banner (pulsing red when urgent, warm amber for returning offline notices)
     if let Some(ref alert) = hud.alert_banner {
-        render_alert_banner(draw, alert, sw, tick_counter);
+        render_alert_banner(host, draw, alert, sw, sh, tick_counter);
     }
 
     // 3. Top-right quest cards, the marker over the guide's target, the hotbar pointer and the
     //    "mission accomplished" banner (`quest_hud`). Paused during the 4.4s Wilds biome banner.
-    let mut qy = 4.0;
+    //    On narrow Touch screens / 4:3 high-scale tablets, clear the top-center Touch HUD bar.
+    let touch_mode = horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH;
+    let mut qy = if touch_mode && sw < 460.0 {
+        touch_top_clearance(true, sh, horizon_os::touch_top_inset_frac(), 4.0)
+    } else {
+        4.0
+    };
     if opts.hud_quests && !wilds_banner_active {
         let target_view = hud
             .world_overlay
@@ -216,14 +225,38 @@ pub fn render_hud_overlays(
         render_achievement_toast(host, draw, ach, sw, qy.max(4.0), achievement_toast_ticks);
     }
 
-    // 3b. Discreet Permanent Wilds Biome Mini-Badge + 3h Reset Countdown (`ADR-0010`)
-    //     Hidden cleanly while the large Wilds transition banner is active to avoid clutter!
-    if opts.hud_wilds_badge
-        && wilds_banner_ticks == 0
+    // 3b. Native Wilds Minimap (top-left directly under Island Power strip, fused with Wilds
+    //     biome status footer). Defaults to `Compact` (reduced map); cycles Compact -> Normal ->
+    //     Dezoom via `[M]` with server-persisted choice in `player_prefs`.
+    if (opts.hud_wilds_minimap || opts.hud_wilds_badge)
         && let Some(ref wh) = hud.wilds_hud
         && wh.in_wilds
     {
-        left_stack_y += render_wilds_mini_badge(host, draw, wh, 4.0, left_stack_y) + 4.0;
+        let eff_mode = if opts.hud_wilds_minimap {
+            wilds_minimap_mode
+        } else {
+            WildsMinimapMode::Compact
+        };
+        left_stack_y += wilds_minimap::render_wilds_minimap(
+            host,
+            draw,
+            wh,
+            wilds_minimap_cache,
+            eff_mode,
+            opts.hud_wilds_minimap,
+            4.0,
+            left_stack_y,
+            tick_counter,
+        ) + 4.0;
+    }
+
+    // 3c. Wilds-Only Active Waypoint HUD Projected Marker / Screen-Edge Compass Tab
+    if let Some(ref wh) = hud.wilds_hud
+        && wh.in_wilds
+        && let Some(ref wp) = wh.active_waypoint
+        && let Some(view) = quest_hud::target_view(host, wp.target, [sw, sh])
+    {
+        render_wilds_waypoint_hud(draw, wp, view, qy, left_stack_y, tick_counter);
     }
 
     // 4. Translucent Reactor Construction Tutorial Banner (only when placing an unformed reactor)
@@ -252,12 +285,21 @@ pub fn render_hud_overlays(
         );
     }
 
-    // 4b. Large Cinematic Temporary Wilds Biome Transition Overlay with Real Item Icons (`ADR-0010`)
+    // 4b. 100% Native "Solar Pop" Wilds Biome Transition Ribbon with Real Item Icons (NO "THE WILDS" eyebrow!)
     if wilds_banner_ticks > 0
         && let Some(ref wh) = hud.wilds_hud
         && wh.in_wilds
     {
-        render_wilds_transition_banner(host, draw, wh, sw, wilds_banner_ticks);
+        let touch_mode = horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH;
+        let top_inset = horizon_os::touch_top_inset_frac();
+        let top_clearance = if hud.alert_banner.is_some() {
+            touch_top_clearance(touch_mode, sh, top_inset, 5.0) + 42.0
+        } else if opts.hud_waila && hud.waila.is_some() {
+            touch_top_clearance(touch_mode, sh, top_inset, 4.0) + 27.0
+        } else {
+            touch_top_clearance(touch_mode, sh, top_inset, 20.0)
+        };
+        render_wilds_transition_banner(host, draw, wh, sw, sh, top_clearance, wilds_banner_ticks);
     }
 
     // 4c. Immersive Cosmic `wilds_transit` 3h Regeneration Overlay
@@ -328,26 +370,66 @@ pub fn render_hud_overlays(
     }
 }
 
+pub(crate) fn touch_top_clearance(
+    touch_mode: bool,
+    sh: f32,
+    top_inset_frac: f32,
+    default_y: f32,
+) -> f32 {
+    if !touch_mode {
+        return default_y;
+    }
+    let frac = if top_inset_frac.is_finite() {
+        top_inset_frac.clamp(0.0, 0.35)
+    } else {
+        0.0
+    };
+    let dynamic_y = if sh.is_finite() && sh > 0.0 && frac > 0.0 {
+        (sh * frac).ceil().min((sh * 0.32).max(34.0))
+    } else {
+        34.0
+    };
+    dynamic_y.max(34.0)
+}
+
+pub(crate) fn alert_banner_badge_label(urgent: bool, is_french: bool) -> &'static str {
+    if urgent {
+        if is_french {
+            "⚠ ALERTE SERVEUR"
+        } else {
+            "⚠ SERVER ALERT"
+        }
+    } else if is_french {
+        "ℹ INFO RESET"
+    } else {
+        "ℹ RESET NOTICE"
+    }
+}
+
 fn render_alert_banner(
+    host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
     alert: &AlertBannerHud,
     sw: f32,
+    sh: f32,
     tick_counter: u32,
 ) {
     let w = 344.0f32.min(sw - 16.0).max(160.0);
     let h = 38.0;
     let x = ((sw - w) * 0.5).floor();
-    let y = 5.0;
+    let touch_mode = horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH;
+    let y = touch_top_clearance(touch_mode, sh, horizon_os::touch_top_inset_frac(), 5.0);
+    let fr = crate::i18n::client_is_french(host);
+    let badge_txt = alert_banner_badge_label(alert.urgent, fr);
 
     let pulse = ((tick_counter as f32 * 0.25).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-    let (bg, border, accent, badge_bg, badge_txt, title_col) = if alert.urgent {
+    let (bg, border, accent, badge_bg, title_col) = if alert.urgent {
         let bdr = if pulse > 0.5 { 0xFFFF5A5F } else { BX_DANGER_RED };
         (
             0xEB3B0910u32,
             bdr,
             0xFFFF3B3F,
             0xFF7A0D18,
-            "⚠ ALERTE SERVEUR",
             0xFFFFF4E6,
         )
     } else {
@@ -356,7 +438,6 @@ fn render_alert_banner(
             BX_AMBER,
             BX_GOLD,
             0xFF5C3408,
-            "ℹ INFO RESET",
             0xFFFFF7DC,
         )
     };
@@ -412,7 +493,13 @@ fn render_alert_banner(
     );
 }
 
-fn render_waila(host: &dyn ClientHost, draw: &mut dyn DrawContext, waila: &BlockSnapshot, sw: f32) {
+fn render_waila(
+    host: &dyn ClientHost,
+    draw: &mut dyn DrawContext,
+    waila: &BlockSnapshot,
+    sw: f32,
+    sh: f32,
+) {
     let fr = crate::i18n::client_is_french(host);
     let accent = match waila.category {
         BlockCategory::ReactorCore | BlockCategory::ReactorPart => BX_AMBER,
@@ -512,7 +599,11 @@ fn render_waila(host: &dyn ClientHost, draw: &mut dyn DrawContext, waila: &Block
         .max(scaled_text_width(draw, &detail_str, 0.74, false));
     let (x, w) = crate::i18n::waila_layout(sw, text_w);
     let h = 23.0;
-    let y = 4.0;
+    // On mobile Touch mode, shift WAILA cleanly below the top-center Touch HUD shortcut bar
+    // using its live measured viewport fraction so short Safari Landscape viewports (~283 CSS px)
+    // never overlap `Cœur d'Île` or other block tooltips.
+    let touch_mode = horizon_os::active_input_mode() == horizon_os::INPUT_MODE_TOUCH;
+    let y = touch_top_clearance(touch_mode, sh, horizon_os::touch_top_inset_frac(), 4.0);
     let max_chars = ((w - 28.0) / 4.2).floor().max(12.0) as usize;
     let title_fit = truncate_str(&title_str, max_chars);
     let detail_fit = truncate_str(&detail_str, (max_chars + 6).min(34));
@@ -526,180 +617,300 @@ fn render_waila(host: &dyn ClientHost, draw: &mut dyn DrawContext, waila: &Block
     draw_scaled_text(draw, &detail_fit, [x + 24.0, y + 13.5], 0.74, 0xFFC8D0E0, false, true);
 }
 
-/// Draws the Wild's badge and returns its height: the biome, the time left in the cycle, then
-/// the nearest monument and the expedition streak when there is one.
-fn render_wilds_mini_badge(host: &dyn ClientHost, draw: &mut dyn DrawContext, wh: &WildsHudSnapshot, x: f32, y: f32) -> f32 {
-    let fr = crate::i18n::client_is_french(host);
-    let w = 148.0;
-    let streak_line = (wh.streak > 0).then(|| {
-        let pct = horizon_baf2_proto::wilds_streak_bonus_percent(wh.streak);
-        if fr {
-            format!("Série {} : butin +{} %", wh.streak, pct)
-        } else {
-            format!("Streak {}: loot +{}%", wh.streak, pct)
-        }
-    });
-    let extra = [(!wh.monument_hint.is_empty()).then(|| wh.monument_hint.clone()), streak_line];
-    let h = 27.0 + 10.0 * extra.iter().flatten().count() as f32;
-    draw.fill([x, y, w, h], 0xAE0D1018);
-    draw_rect_outline(draw, [x, y, w, h], 1.0, 0x99646B7A);
-    draw.fill([x + 1.0, y + 1.0, 2.5, h - 2.0], wh.accent_argb);
-
-    let title = truncate_str(&wh.biome_name, 19);
-    draw_scaled_text(draw, &title, [x + 6.5, y + 3.5], 0.76, BX_TEXT_WHITE, true, true);
-
-    let (pill_txt, pill_bg, pill_fg) = if wh.pvp_enabled {
-        ("PVP", 0xCC9E1E1E, 0xFFFFD8D6)
-    } else if fr {
-        ("CALME", 0xCC1B6E36, 0xFFD9FFE4)
-    } else {
-        ("SAFE", 0xCC1B6E36, 0xFFD9FFE4)
-    };
-    let pw = scaled_text_width(draw, pill_txt, 0.64, true) + 6.0;
-    let px = x + w - pw - 4.0;
-    draw.fill([px, y + 3.0, pw, 9.5], pill_bg);
-    draw_scaled_text(draw, pill_txt, [px + 3.0, y + 4.5], 0.64, pill_fg, true, false);
-
-    let timer_col = if wh.reset_in_secs <= 60 {
-        BX_DANGER_RED
-    } else if wh.reset_in_secs <= 300 {
-        BX_AMBER
-    } else {
-        0xFFC8D2E4
-    };
-    let timer_str = format!("Reset {} · /home", format_countdown(wh.reset_in_secs));
-    draw_scaled_text(draw, &timer_str, [x + 6.5, y + 15.0], 0.68, timer_col, false, true);
-    for (i, line) in extra.iter().flatten().enumerate() {
-        let colour = if i == 0 && !wh.monument_hint.is_empty() { 0xFFE8D9A8 } else { 0xFF9FE0B0 };
-        draw_scaled_text(draw, &truncate_str(line, 34), [x + 6.5, y + 25.0 + 10.0 * i as f32], 0.68, colour, false, true);
+/// Renders the projected HUD marker (or off-screen directional compass tab) for the active
+/// Wilds-only waypoint (death, pinned supply drop, shooting star, or tablet wonder).
+fn render_wilds_waypoint_hud(
+    draw: &mut dyn DrawContext,
+    wp: &WildsWaypointSync,
+    view: quest_hud::TargetView,
+    right_cards_bottom: f32,
+    left_stack_bottom: f32,
+    tick_counter: u32,
+) {
+    if view.dist < 4.0 {
+        return;
     }
-    h
+    let [sw, sh] = draw.size();
+    let dist_txt = format!("{} m", view.dist.round() as u32);
+    let label = wp.label.trim();
+    let accent = wp.accent_argb;
+
+    if let Some(at) = view.screen {
+        let mut l_scale = 0.74f32;
+        let mut lw = scaled_text_width(draw, label, l_scale, true);
+        let dw = scaled_text_width(draw, &dist_txt, 0.70, false);
+        let max_pill_w = (sw - 12.0).max(96.0);
+        if 13.0 + lw + 6.0 + dw + 6.0 > max_pill_w {
+            l_scale = 0.62;
+            lw = scaled_text_width(draw, label, l_scale, true);
+        }
+        let w = (13.0 + lw + 6.0 + dw + 6.0).min(max_pill_w);
+        let h = 13.0;
+        let mut x = (at[0] - w * 0.5).round().clamp(4.0, (sw - w - 4.0).max(4.0));
+        let y = (at[1] - 18.0).round().clamp(16.0, (sh - 58.0).max(16.0));
+        if y < right_cards_bottom && x + w > sw - quest_hud::CARD_W - 8.0 {
+            x = (sw - quest_hud::CARD_W - 8.0 - w).max(4.0);
+        }
+        draw.fill([x, y, w, h], 0xD80A_0E1A);
+        draw_rect_outline(draw, [x, y, w, h], 0.9, accent);
+        // Glowing diamond pin icon
+        let dx = x + 6.5;
+        let dy = y + h * 0.5;
+        draw.quad(
+            [[dx, dy - 3.0], [dx + 3.0, dy], [dx, dy + 3.0], [dx - 3.0, dy]],
+            accent,
+        );
+        draw_scaled_text(draw, label, [x + 12.5, y + 3.2], l_scale, BX_TEXT_WHITE, true, true);
+        draw_scaled_text(draw, &dist_txt, [x + 12.5 + lw + 5.0, y + 3.4], 0.70, accent, false, true);
+        return;
+    }
+
+    // Off-screen: sleek edge compass tab pointing left or right (zero "..." truncation)
+    let to_right = view.angle >= 0.0;
+    let mut l_scale = 0.70f32;
+    let mut lw = scaled_text_width(draw, label, l_scale, true);
+    let dw = scaled_text_width(draw, &dist_txt, 0.70, false);
+    let max_tab_w = (sw * 0.46).max(118.0).min(sw - 8.0);
+    if 14.0 + lw + 5.0 + dw + 10.0 > max_tab_w {
+        l_scale = 0.60;
+        lw = scaled_text_width(draw, label, l_scale, true);
+    }
+    let w = (14.0 + lw + 5.0 + dw + 10.0).min(max_tab_w);
+    let h = 15.0;
+    let nudge = ((tick_counter as f32) * 0.30).sin().abs() * 2.0;
+    let x = if to_right { sw - w - 4.0 + nudge } else { 4.0 - nudge };
+    let mut y = (sh * 0.46).round();
+    if to_right && y < right_cards_bottom + 4.0 {
+        y = right_cards_bottom + 4.0;
+    } else if !to_right && y < left_stack_bottom + 4.0 {
+        y = (left_stack_bottom + 4.0).min((sh - 62.0).max(20.0));
+    }
+    draw.fill([x, y, w, h], 0xDE0B_0F1A);
+    draw_rect_outline(draw, [x, y, w, h], 1.0, accent);
+    let chev_x = if to_right { x + w - 9.0 } else { x + 4.0 };
+    let dir = if to_right { 1.0 } else { -1.0 };
+    let cy = y + h * 0.5;
+    draw.quad(
+        [
+            [chev_x, cy - 3.5],
+            [chev_x + dir * 4.0, cy],
+            [chev_x, cy + 3.5],
+            [chev_x + dir * 1.6, cy],
+        ],
+        accent,
+    );
+    let tx = if to_right { x + 5.0 } else { x + 12.0 };
+    draw_scaled_text(draw, label, [tx, y + 4.2], l_scale, BX_TEXT_WHITE, true, true);
+    draw_scaled_text(draw, &dist_txt, [tx + lw + 4.5, y + 4.2], 0.70, accent, false, true);
 }
 
+/// 100% Native "Solar Pop" cinematic Wilds biome transition ribbon:
+/// - ZERO `"THE WILDS"` / `"LE WILD"` eyebrow
+/// - Feathered translucent twilight ribbon (`fill_gradient`) with biome-accent top/bottom hairlines
+///   & glowing diamond finials (`quad`), smooth cubic ease-out entrance, SAFE/PVP + TIER pills,
+///   large bold localized biome title, short bilingual benefits line, and native item loot chips!
 fn render_wilds_transition_banner(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
     wh: &WildsHudSnapshot,
     sw: f32,
+    sh: f32,
+    top_clearance_y: f32,
     ticks_left: u16,
 ) {
     let elapsed = WILDS_BANNER_DURATION_TICKS.saturating_sub(ticks_left);
-    let alpha = if elapsed < 8 {
-        (f32::from(elapsed) + 1.0) / 8.0
-    } else if ticks_left < 16 {
-        f32::from(ticks_left) / 16.0
+    let alpha = if elapsed < 10 {
+        let t = (f32::from(elapsed) + 1.0) / 10.0;
+        1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    } else if ticks_left < 18 {
+        let t = f32::from(ticks_left) / 18.0;
+        t * t
     } else {
         1.0
     };
-    if alpha <= 0.04 {
+    if alpha <= 0.03 {
         return;
     }
 
-    let has_chips = !wh.loot_items.is_empty();
-    let title_w = scaled_text_width(draw, &wh.biome_name, 1.44, true);
-    let ben_clipped = truncate_str(&wh.benefits, 54);
-    let ben_w = scaled_text_width(draw, &ben_clipped, 0.74, false);
-    // Centered below Top-Left Power Strip (`y = 4..41`) & strictly above crosshair (`sh/2 >= 133` at 1280x800)!
-    // Top-Right Quest Tracker & WAILA pause for 4.4s while active -> guaranteed 0px overlap at every resolution.
-    let max_center_w = (sw - 24.0).clamp(216.0, 340.0);
-    let w = title_w.max(ben_w).add_pad(36.0).clamp(216.0, max_center_w).floor();
-    let h = if has_chips { 72.0 } else { 52.0 };
-    let x = ((sw - w) * 0.5).floor();
-    let y = 45.0;
-
-    // Translucent dark glass backdrop + double biome-accent trim
-    draw.fill([x, y, w, h], mul_alpha(0xDC0B0F1A, alpha));
-    draw.fill([x, y, w, 2.5], mul_alpha(wh.accent_argb, alpha));
-    draw.fill([x, y + h - 2.0, w, 2.0], mul_alpha(wh.accent_argb, alpha * 0.85));
-    draw_rect_outline(draw, [x, y, w, h], 1.0, mul_alpha(0xAA7A8499, alpha));
-    draw.fill([x + 1.0, y + 2.5, 2.5, h - 4.5], mul_alpha(wh.accent_argb, alpha));
-    draw.fill([x + w - 3.5, y + 2.5, 2.5, h - 4.5], mul_alpha(wh.accent_argb, alpha));
-
-    // Row 1: Eyebrow + SAFE/PVP pill centered
     let fr = crate::i18n::client_is_french(host);
-    let eyebrow = if fr { "LE WILD" } else { "THE WILDS" };
-    let (badge_txt, badge_bg, badge_fg) = if wh.pvp_enabled {
+    let biome_title = crate::i18n::wilds_biome_name(wh.biome_index, &wh.biome_name, fr);
+    let benefits_loc = crate::i18n::wilds_biome_benefits(wh.biome_index, &wh.benefits, fr);
+    let has_chips = !wh.loot_items.is_empty();
+
+    let title_scale = if sw < 380.0 { 1.32 } else { 1.56 };
+    let title_w = scaled_text_width(draw, &biome_title, title_scale, true);
+    let max_w = (sw - 16.0).clamp(210.0, 420.0);
+    let ben_lines = crate::wilds_minimap::wrap_words_no_ellipsis(
+        &benefits_loc,
+        (max_w - 44.0).max(150.0),
+        |s| scaled_text_width(draw, s, 0.74, false),
+    );
+    let ben_w = ben_lines
+        .iter()
+        .map(|l| scaled_text_width(draw, l, 0.74, false))
+        .fold(0.0f32, f32::max);
+
+    let mut chip_entries: Vec<(String, String, f32)> = Vec::with_capacity(wh.loot_items.len().min(5));
+    let mut chips_total_w = 0.0f32;
+    for chip in wh.loot_items.iter().take(5) {
+        let lbl = if fr {
+            chip.label.clone()
+        } else {
+            crate::i18n::item_label(host, false, &chip.item_id)
+        };
+        let lw = scaled_text_width(draw, &lbl, 0.70, false);
+        let cw = 15.5 + lw + 6.0;
+        chip_entries.push((chip.item_id.clone(), lbl, cw));
+        chips_total_w += cw + 4.0;
+    }
+    if chips_total_w > 4.0 {
+        chips_total_w -= 4.0;
+    }
+
+    let w = title_w
+        .max(ben_w)
+        .max(chips_total_w)
+        .add_pad(52.0)
+        .clamp(224.0, max_w)
+        .floor();
+    let ben_extra_h = (ben_lines.len().saturating_sub(1)) as f32 * 9.0;
+    let h = (if has_chips { 70.0 } else { 50.0 }) + ben_extra_h;
+    let x = ((sw - w) * 0.5).floor();
+
+    let base_y = top_clearance_y.min((sh * 0.48 - h).max(12.0));
+    let slide_in = if elapsed < 10 {
+        let rem = 1.0 - (f32::from(elapsed) + 1.0) / 10.0;
+        -10.0 * rem * rem * rem
+    } else {
+        0.0
+    };
+    let y = (base_y + slide_in).floor();
+
+    // Feathered Solar Pop translucent ribbon (horizontal soft fade wings + vertical twilight gradient)
+    let wing = (w * 0.14).clamp(18.0, 44.0);
+    let core_x = x + wing;
+    let core_w = (w - wing * 2.0).max(80.0);
+    let bg_top = mul_alpha(0xD208_0D19, alpha);
+    let bg_bot = mul_alpha(0xB80E_1628, alpha);
+    draw.fill_gradient([core_x, y, core_w, h], bg_top, bg_bot);
+    // 5 smooth alpha steps on left and right wings for a silky feathered edge
+    let steps = 5usize;
+    let step_w = wing / steps as f32;
+    for i in 0..steps {
+        let frac = (i as f32 + 0.5) / steps as f32;
+        let w_top = mul_alpha(0xD208_0D19, alpha * frac * frac);
+        let w_bot = mul_alpha(0xB80E_1628, alpha * frac * frac);
+        let lx = x + i as f32 * step_w;
+        let rx = core_x + core_w + (steps - 1 - i) as f32 * step_w;
+        draw.fill_gradient([lx, y, step_w + 0.5, h], w_top, w_bot);
+        draw.fill_gradient([rx, y, step_w + 0.5, h], w_top, w_bot);
+    }
+
+    // Top & bottom biome-accent hairlines with glowing diamond finials (Solar Pop ornament)
+    let line_x = x + wing * 0.45;
+    let line_w = (w - wing * 0.90).max(60.0);
+    let accent_hi = mul_alpha(wh.accent_argb, alpha);
+    let accent_soft = mul_alpha(wh.accent_argb, alpha * 0.65);
+    draw.fill([line_x, y, line_w, 1.5], accent_hi);
+    draw.fill([line_x, y + h - 1.5, line_w, 1.5], accent_soft);
+    // Subtle inner accent halo directly under the top line
+    draw.fill_gradient(
+        [core_x, y + 1.5, core_w, 10.0],
+        mul_alpha(wh.accent_argb, alpha * 0.20),
+        0x0000_0000,
+    );
+    for &(dx, dy) in &[
+        (line_x, y + 0.75),
+        (line_x + line_w, y + 0.75),
+        (line_x, y + h - 0.75),
+        (line_x + line_w, y + h - 0.75),
+    ] {
+        draw.quad(
+            [[dx, dy - 2.6], [dx + 2.6, dy], [dx, dy + 2.6], [dx - 2.6, dy]],
+            accent_hi,
+        );
+    }
+
+    // Row 1: Status Pill (ZONE CALME / ZONE PVP) + Biome Tier Pill (PALIER X / TIER X) — NO "THE WILDS"!
+    let (badge_txt, badge_bg, badge_fg, badge_border) = if wh.pvp_enabled {
         (
-            crate::i18n::tr(fr, "PVP ACTIF · EXTRACTION 3s", "PVP ACTIVE · 3s EXTRACTION"),
-            0xD8A82222,
-            0xFFFFE6E6,
+            crate::i18n::tr(fr, "⚔ ZONE PVP · EXTRACTION 3s", "⚔ PVP ZONE · 3s EXTRACTION"),
+            0xD696_1C20,
+            0xFFFF_EAEB,
+            0xFFFF_5E63,
         )
     } else {
         (
-            crate::i18n::tr(fr, "ZONE SÛRE · PVP OFF", "SAFE ZONE · PVP OFF"),
-            0xD81D7A3D,
-            0xFFE2FFEA,
+            crate::i18n::tr(fr, "ZONE CALME", "SAFE ZONE"),
+            0xD019_6C3B,
+            0xFFE2_FFEC,
+            0xFF4A_DE80,
         )
     };
-    let ew = scaled_text_width(draw, eyebrow, 0.68, true);
-    let bw = scaled_text_width(draw, badge_txt, 0.64, true) + 8.0;
-    let top_row_w = ew + 8.0 + bw;
-    let tx0 = x + ((w - top_row_w) * 0.5).floor();
-    draw_scaled_text(draw, eyebrow, [tx0, y + 7.0], 0.68, mul_alpha(wh.accent_argb, alpha), true, true);
-    draw.fill([tx0 + ew + 8.0, y + 5.5, bw, 10.0], mul_alpha(badge_bg, alpha));
-    draw_scaled_text(
-        draw,
-        badge_txt,
-        [tx0 + ew + 12.0, y + 7.2],
-        0.64,
-        mul_alpha(badge_fg, alpha),
-        true,
-        false,
-    );
+    let tier_num = wh.biome_tier.clamp(1, 5);
+    let tier_txt = if fr {
+        format!("PALIER {tier_num}")
+    } else {
+        format!("TIER {tier_num}")
+    };
+    let bw = scaled_text_width(draw, badge_txt, 0.64, true) + 9.0;
+    let tw_p = scaled_text_width(draw, &tier_txt, 0.64, true) + 8.0;
+    let row1_w = bw + 6.0 + tw_p;
+    let r1x = x + ((w - row1_w) * 0.5).floor();
+    draw.fill([r1x, y + 5.0, bw, 10.5], mul_alpha(badge_bg, alpha));
+    draw_rect_outline(draw, [r1x, y + 5.0, bw, 10.5], 0.75, mul_alpha(badge_border, alpha * 0.85));
+    draw_scaled_text(draw, badge_txt, [r1x + 4.5, y + 6.8], 0.64, mul_alpha(badge_fg, alpha), true, false);
 
-    // Row 2: Large Cinematic Bold Biome Title
+    let tpx = r1x + bw + 6.0;
+    draw.fill([tpx, y + 5.0, tw_p, 10.5], mul_alpha(0xCC14_1C2E, alpha));
+    draw_rect_outline(draw, [tpx, y + 5.0, tw_p, 10.5], 0.75, mul_alpha(wh.accent_argb, alpha * 0.90));
+    draw_scaled_text(draw, &tier_txt, [tpx + 4.0, y + 6.8], 0.64, mul_alpha(BX_TEXT_WHITE, alpha), true, false);
+
+    // Row 2: Hero Bold Biome Title
     let title_x = x + ((w - title_w) * 0.5).floor();
     draw_scaled_text(
         draw,
-        &wh.biome_name,
-        [title_x, y + 18.5],
-        1.44,
+        &biome_title,
+        [title_x, y + 18.0],
+        title_scale,
         mul_alpha(BX_TEXT_WHITE, alpha),
         true,
         true,
     );
 
-    // Row 3: Benefits / Resources summary line
-    let ben_x = x + ((w - ben_w) * 0.5).floor();
-    draw_scaled_text(
-        draw,
-        &ben_clipped,
-        [ben_x, y + 36.0],
-        0.74,
-        mul_alpha(0xFFD6DFEE, alpha),
-        false,
-        true,
-    );
+    // Row 3: Concise Localized Benefits Subtitle (word-wrapped cleanly, zero "...")
+    for (li, line) in ben_lines.iter().enumerate() {
+        let lw = scaled_text_width(draw, line, 0.74, false);
+        let ben_x = x + ((w - lw) * 0.5).floor();
+        draw_scaled_text(
+            draw,
+            line,
+            [ben_x, y + 36.5 + li as f32 * 9.0],
+            0.74,
+            mul_alpha(0xFFD6_E0F2, alpha),
+            false,
+            true,
+        );
+    }
 
-    // Row 4: Native Item Icon Loot Chips (`draw_item_id`)
-    if has_chips {
-        let mut chip_widths: Vec<f32> = Vec::with_capacity(wh.loot_items.len().min(5));
-        let mut total_w = 0.0f32;
-        for chip in wh.loot_items.iter().take(5) {
-            let lw = scaled_text_width(draw, &chip.label, 0.72, false);
-            let cw = 16.0 + lw + 6.0;
-            chip_widths.push(cw);
-            total_w += cw + 4.0;
-        }
-        if total_w > 4.0 {
-            total_w -= 4.0;
-        }
-        let mut cx = x + ((w - total_w) * 0.5).max(8.0).floor();
-        let cy = y + 51.0;
-        for (chip, cw) in wh.loot_items.iter().take(5).zip(chip_widths) {
+    // Row 4: Native Item Loot Chips (`draw_item_id`)
+    if !chip_entries.is_empty() {
+        let mut cx = x + ((w - chips_total_w) * 0.5).max(8.0).floor();
+        let cy = y + 49.5 + ben_extra_h;
+        for (item_id, lbl, cw) in chip_entries {
             if cx + cw > x + w - 6.0 {
                 break;
             }
-            draw.fill([cx, cy, cw, 17.0], mul_alpha(0xC8141A29, alpha));
-            draw_rect_outline(draw, [cx, cy, cw, 17.0], 0.85, mul_alpha(wh.accent_argb, alpha * 0.85));
+            draw.fill([cx, cy, cw, 16.0], mul_alpha(0xBE10_1624, alpha));
+            draw_rect_outline(draw, [cx, cy, cw, 16.0], 0.80, mul_alpha(wh.accent_argb, alpha * 0.85));
             if alpha >= 0.25 {
-                draw_item_id(host, draw, &chip.item_id, [cx + 2.0, cy + 2.0], 13.0);
+                draw_item_id(host, draw, &item_id, [cx + 2.0, cy + 1.5], 12.5);
             }
             draw_scaled_text(
                 draw,
-                &chip.label,
-                [cx + 16.5, cy + 5.0],
-                0.72,
+                &lbl,
+                [cx + 16.0, cy + 4.6],
+                0.70,
                 mul_alpha(BX_TEXT_WHITE, alpha),
                 false,
                 true,
@@ -845,6 +1056,7 @@ pub fn render_world_overlay(
     event: &mut RenderLevelStageEvent<'_>,
     overlay: &WorldOverlaySync,
     cam_look: Option<(f32, f32)>,
+    wilds_waypoint: Option<&WildsWaypointSync>,
 ) {
     if event.stage != RenderLevelStage::AfterTranslucentBlocks {
         return;
@@ -859,6 +1071,35 @@ pub fn render_world_overlay(
         && let Some(ref wp) = overlay.quest_waypoint
     {
         quest_guide::push_quest_guide(&mut quads, &mut lines, cam, cam_look, wp, time_s);
+    }
+
+    // 1b. Wilds-Only 3D GPU Sky Beacon + Pulsing Ground Diamond Ring (`death` / `drop` / `star` / `wonder`)
+    if let Some(wp) = wilds_waypoint {
+        let [tx, ty, tz] = wp.target;
+        let _ = event.draw.beam(&WorldBeam::new(
+            [tx, ty.max(1.0), tz],
+            128,
+            wp.accent_argb,
+            WorldDepth::Tested,
+        ));
+        let dist = (tx - cam[0]).hypot(tz - cam[2]);
+        let r = 1.2 + 0.35 * (time_s * 4.5).sin().abs();
+        let ring_y = ty + 0.25;
+        let p0 = [tx, ring_y, tz - r];
+        let p1 = [tx + r, ring_y, tz];
+        let p2 = [tx, ring_y, tz + r];
+        let p3 = [tx - r, ring_y, tz];
+        let depth = if dist <= 160.0 {
+            WorldDepth::ThroughWalls
+        } else {
+            WorldDepth::Tested
+        };
+        let fill_col = (0x54 << 24) | (wp.accent_argb & 0x00FF_FFFF);
+        quads.push(WorldQuad::new([p0, p1, p2, p3], fill_col, depth));
+        quads.push(WorldQuad::new([p3, p2, p1, p0], fill_col, depth));
+        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+            lines.push(WorldLine::new(a, b, wp.accent_argb, 2.8, depth));
+        }
     }
 
     // 2. Reactor & Battery Plan Mode 3D Ghost Blocks + Pulsing RED Misplaced Block Alert!
@@ -1085,5 +1326,31 @@ mod tests {
         assert_eq!(mul_alpha(0xFF11_2233, 1.0), 0xFF11_2233);
         assert_eq!(mul_alpha(0xFF11_2233, 0.0), 0x0011_2233);
         assert_eq!(mul_alpha(0x80AA_BBCC, 0.5), 0x40AA_BBCC);
+
+        assert_eq!(touch_top_clearance(false, 0.0, 0.0, 5.0), 5.0);
+        assert_eq!(touch_top_clearance(true, 0.0, 0.0, 5.0), 34.0);
+        assert_eq!(touch_top_clearance(false, 283.0, 0.16, 4.0), 4.0);
+        assert_eq!(touch_top_clearance(true, 283.0, 0.16, 4.0), 46.0);
+        assert_eq!(touch_top_clearance(true, 262.0, 0.12, 4.0), 34.0);
+        assert_eq!(touch_top_clearance(true, 283.0, f32::NAN, 4.0), 34.0);
+        assert_eq!(alert_banner_badge_label(true, true), "⚠ ALERTE SERVEUR");
+        assert_eq!(alert_banner_badge_label(true, false), "⚠ SERVER ALERT");
+        assert_eq!(alert_banner_badge_label(false, true), "ℹ INFO RESET");
+        assert_eq!(alert_banner_badge_label(false, false), "ℹ RESET NOTICE");
+    }
+
+    #[test]
+    fn wilds_biome_banner_labels_are_localized_and_omit_wilds_eyebrow() {
+        for idx in 0..7u8 {
+            for fr in [true, false] {
+                let name = crate::i18n::wilds_biome_name(idx, "", fr);
+                let ben = crate::i18n::wilds_biome_benefits(idx, "", fr);
+                assert!(!name.is_empty(), "empty biome name for idx {idx} fr={fr}");
+                assert!(!ben.is_empty(), "empty biome benefits for idx {idx} fr={fr}");
+                let upper = name.to_uppercase();
+                assert!(!upper.contains("THE WILDS"), "biome name must not contain THE WILDS: {name}");
+                assert!(!upper.contains("LE WILD"), "biome name must not contain LE WILD: {name}");
+            }
+        }
     }
 }

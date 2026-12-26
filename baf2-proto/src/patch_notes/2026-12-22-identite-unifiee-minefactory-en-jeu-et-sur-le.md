@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Identité unifiée Minefactory en jeu et sur le wiki
 ---

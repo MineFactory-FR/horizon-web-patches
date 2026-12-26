@@ -131,28 +131,64 @@ pub(crate) fn is_collider_actively_running(rt: &FactoryRuntime, pos: [i32; 3], r
         && slot_power_get(rt, isl_slot) >= draw
 }
 
-/// Refunds any fuel currently sitting in a burner machine's Fuel slot so an installed Coupler's
-/// electrified GREEN/RED lightning slot is never obscured by leftover coal!
-pub(crate) fn clear_and_refund_fuel_slot(
+/// Gives back the fuel of a burner that gets a Coupler: the stack in its fuel slot and the piece it
+/// was burning. The slot shows the lightning bolt from then on.
+fn refund_fuel(
     host: &mut dyn ServerHost,
     level: LevelRef,
+    rt: &mut FactoryRuntime,
     player: PlayerRef,
     pos: [i32; 3],
     block_id: &str,
 ) {
-    let fuel_slot: Option<u32> = match block_id {
-        "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln" => Some(1),
-        "baf2:burner_drill" | "baf2:tree_cutter" => Some(0),
-        _ => None,
+    let Some(slot) = fuel_slot_of(block_id).and_then(|slot| u32::try_from(slot).ok()) else {
+        return;
     };
-    if let Some(si) = fuel_slot
-        && let Some((fid, fcnt)) = native_slots::read_slot(&*host, level, pos, si)
-    {
-        if fcnt > 0 {
-            give_item(host, player, &fid, fcnt);
-        }
-        let _ = native_slots::write_slot(host, level, pos, si, None);
+    if let Some((fuel, count)) = native_slots::read_slot(&*host, level, pos, slot) {
+        let _ = native_slots::write_slot(host, level, pos, slot, None);
+        give_item(host, player, &fuel, count);
     }
+    if let Some(fuel) = machine_ops::put_out_fire(rt, pos) {
+        give_item(host, player, &fuel, 1);
+    }
+}
+
+/// Fits the Coupler `coupler_id`, already taken from the player, on the machine at `pos`. The one it
+/// replaces and the fuel left in the machine go back to the player.
+pub(crate) fn fit_coupler(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+    pos: [i32; 3],
+    block_id: &str,
+    coupler_id: &str,
+) {
+    let Some((new_level, speed, watts)) = recipes::coupler_spec_for_item(coupler_id) else {
+        return;
+    };
+    if let Some(previous) = recipes::coupler_item_for_level(machine_ops::coupler_level_at(rt, pos)) {
+        give_item(host, player, previous, 1);
+    }
+    refund_fuel(host, level, rt, player, pos, block_id);
+    rt.persisted.coupler_levels.insert(pos, new_level);
+    rt.persisted.electrified.insert(pos);
+    rt.dirty = true;
+    play_oneshot(host, level, rt, player, "baf2:power_pulse", 0.78, 1.1 + 0.08 * f32::from(new_level));
+    spawn_particle(
+        host,
+        level,
+        |pal| pal.electric_spark,
+        [f64::from(pos[0]) + 0.5, f64::from(pos[1]) + 1.1, f64::from(pos[2]) + 0.5],
+        [0.35, 0.25, 0.35],
+        0.06,
+        12,
+    );
+    set_toast(
+        rt,
+        player.uuid(),
+        format!("{} -> {} ({speed}x, {watts:.0} W/s)", short_name(block_id), short_name(coupler_id)),
+    );
 }
 
 /// Scans N/E/S/W up to 3 blocks around a Particle Collider for aimed `baf2:laser` emitters.
@@ -719,6 +755,11 @@ pub(crate) fn build_block_snapshot(
         Some("Needs Water pipe".into())
     } else if rt.live.water_short.contains(&pos) {
         Some("Not enough Water".into())
+    } else if let Some(why) = (block_id == "baf2:sky_tap")
+        .then(|| machine_ops::sky_tap_misplaced(host, level, pos))
+        .flatten()
+    {
+        Some(why.into())
     } else if rt.live.makers_unpowered.contains(&pos) {
         Some("No Island Power".into())
     } else if outputs_full {
@@ -783,6 +824,11 @@ pub(crate) fn build_block_snapshot(
         }
     }
 
+    let product = input_item
+        .as_deref()
+        .and_then(|item| machine_ops::product_of(rt, pos, &block_id, item, true, rt.tick))
+        .map(|(item, count, _, _)| (item.to_owned(), count));
+
     Some(BlockSnapshot {
         pos,
         display_name: short_name(&block_id),
@@ -834,6 +880,7 @@ pub(crate) fn build_block_snapshot(
         water_rate_net,
         cryo_rate_net,
         slot_occupied_mask,
+        product,
     })
 }
 
@@ -1148,6 +1195,7 @@ pub(crate) fn build_hud_sync(
         is_sandbox_island,
         &inventory_counts,
         player_pos,
+        dim_id == DIM_ISLANDS,
     );
     // The hotbar slot that holds what the step needs in hand, for the marker on the hotbar.
     let mut active_main_card = active_main_card;
@@ -1258,23 +1306,270 @@ pub(crate) fn build_hud_sync(
             player_pos[1].floor() as i32,
             player_pos[2].floor() as i32,
         ];
+        let staff = shared_staff();
+        let viewer_perm = player_opt
+            .and_then(|p| p.permission_level(host))
+            .unwrap_or(0);
+        let viewer_is_staff = staff.effective_role(uuid, viewer_perm).is_staff();
         rt.wilds.as_ref().map(|w| {
+            let seed = w.active_seed;
             let mut snap = w.build_hud_snapshot(uuid, bpos, now_unix);
             snap.streak = rt.wilds_expedition.streak(uuid);
-            // A place a player is close to is named, with the way to it: the Wild is found by
-            // walking it, not by reading a map.
-            let plan = wilds_plan::Plan::get(w.active_seed);
+            snap.minimap_mode = rt
+                .player_wilds_minimap_mode
+                .get(&uuid)
+                .copied()
+                .unwrap_or(0)
+                .min(2);
+            let plan = wilds_plan::Plan::get(seed);
             if let Some((site, distance)) = plan.nearest(bpos[0], bpos[2], |_| true)
                 && distance <= wilds_places::PLACE_HINT_RADIUS
             {
-                let yaw = player_opt.and_then(|p| EntityRef::from(p).rotation(host)).map_or(0.0, |r| r[0]);
-                snap.monument_hint = wilds_expedition::place_hint(
-                    site.kind.short(),
-                    f64::from(site.x) + 0.5 - player_pos[0],
-                    f64::from(site.z) + 0.5 - player_pos[2],
-                    yaw,
-                );
+                let dx = f64::from(site.x) + 0.5 - player_pos[0];
+                let dz = f64::from(site.z) + 0.5 - player_pos[2];
+                let dist_m = dx.hypot(dz).round() as i64;
+                snap.monument_name = site.kind.short().to_owned();
+                snap.monument_target = Some([site.x, site.z]);
+                snap.monument_hint = if dist_m <= 12 {
+                    format!("{} · ici", site.kind.short())
+                } else {
+                    format!("{} · {} m", site.kind.short(), dist_m)
+                };
             }
+
+            // Populate Wilds minimap markers (strictly capped <= 72, prioritized cleanly).
+            const MAX_MARKERS: usize = 72;
+            let mut markers: Vec<WildsMinimapMarker> = Vec::with_capacity(48);
+
+            // 1. Global active events (Supply Drops, Shooting Stars, Called Comets)
+            for (pos, _placed) in rt.wilds_events.active_drops() {
+                markers.push(WildsMinimapMarker {
+                    x: pos[0],
+                    z: pos[2],
+                    kind: WildsMarkerKind::SupplyDrop,
+                    item_id: "baf2:wilds_chest_2".to_owned(),
+                    label: "Largage".to_owned(),
+                    global: true,
+                });
+            }
+            for (pos, _falling) in rt.wilds_events.active_stars() {
+                markers.push(WildsMinimapMarker {
+                    x: pos[0],
+                    z: pos[2],
+                    kind: WildsMarkerKind::ShootingStar,
+                    item_id: "minecraft:nether_star".to_owned(),
+                    label: "Étoile".to_owned(),
+                    global: true,
+                });
+            }
+            for comet in rt.falling_comets.iter().filter(|c| c.seed == seed) {
+                markers.push(WildsMinimapMarker {
+                    x: comet.heart[0],
+                    z: comet.heart[2],
+                    kind: WildsMarkerKind::Comet,
+                    item_id: "baf2:comet_shard".to_owned(),
+                    label: "Comète".to_owned(),
+                    global: true,
+                });
+            }
+
+            // 2. Last Wilds death in this cycle (global)
+            if let Some(&(dseed, dpos)) = rt.player_wilds_death_pos.get(&uuid)
+                && dseed == seed
+            {
+                markers.push(WildsMinimapMarker {
+                    x: dpos[0],
+                    z: dpos[2],
+                    kind: WildsMarkerKind::Death,
+                    item_id: String::new(),
+                    label: "Mort".to_owned(),
+                    global: true,
+                });
+            }
+
+            // 3. All 12 Return Relays (global) + Discovered Wonders (global)
+            let wonders_seen = rt
+                .player_wilds_wonders_seen
+                .get(&uuid)
+                .filter(|(s, _)| *s == seed)
+                .map(|(_, set)| set);
+            for site in &plan.sites {
+                if site.kind == wilds_plan::SiteKind::Relay {
+                    markers.push(WildsMinimapMarker {
+                        x: site.x,
+                        z: site.z,
+                        kind: WildsMarkerKind::Relay,
+                        item_id: String::new(),
+                        label: "Relais".to_owned(),
+                        global: true,
+                    });
+                } else if site.kind.is_wonder()
+                    && matches!(site.kind, wilds_plan::SiteKind::Wonder { part: 0, .. })
+                    && wonders_seen.is_some_and(|set| set.contains(&site.id))
+                {
+                    markers.push(WildsMinimapMarker {
+                        x: site.x,
+                        z: site.z,
+                        kind: WildsMarkerKind::Wonder,
+                        item_id: String::new(),
+                        label: site.kind.short().to_owned(),
+                        global: true,
+                    });
+                }
+            }
+
+            // 4. Nearby other players in the active Wilds dimension (stealth-safe for vanished Staff;
+            //    <= 64 blocks in PvP zones, <= 128 blocks in Calm zones).
+            let viewer_pvp = snap.pvp_enabled;
+            let mut nearby_players: Vec<(f64, [i32; 3], bool, String)> = Vec::new();
+            for (&other_uid, other_dim) in &rt.player_dims {
+                if other_uid == uuid || other_dim != &dim_id {
+                    continue;
+                }
+                if !viewer_is_staff && staff.is_vanished(other_uid) {
+                    continue;
+                }
+                let Some(op) = host.player(other_uid) else {
+                    continue;
+                };
+                let Some(opos) = EntityRef::from(op).position(host) else {
+                    continue;
+                };
+                let dist = (opos[0] - player_pos[0]).hypot(opos[2] - player_pos[2]);
+                let obpos = [
+                    opos[0].floor() as i32,
+                    opos[1].floor() as i32,
+                    opos[2].floor() as i32,
+                ];
+                let other_pvp = horizon_baf2_proto::wilds_biome_is_pvp(
+                    wilds_world::wilds_biome_at(obpos[0], obpos[2], seed),
+                );
+                let max_range = if viewer_pvp || other_pvp { 64.0 } else { 128.0 };
+                if dist <= max_range {
+                    let pname: String = op
+                        .name(host)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(16)
+                        .collect();
+                    nearby_players.push((dist, obpos, other_pvp, pname));
+                }
+            }
+            nearby_players.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (_, opos, other_pvp, pname) in nearby_players.into_iter().take(8) {
+                if markers.len() >= MAX_MARKERS {
+                    break;
+                }
+                markers.push(WildsMinimapMarker {
+                    x: opos[0],
+                    z: opos[2],
+                    kind: if other_pvp {
+                        WildsMarkerKind::PlayerPvp
+                    } else {
+                        WildsMarkerKind::PlayerSafe
+                    },
+                    item_id: String::new(),
+                    label: pname,
+                    global: false,
+                });
+            }
+
+            // 5. Nearby sites & unopened chests (local <= 104 blocks)
+            let mut nearby_sites: Vec<(f32, &wilds_plan::Site)> = plan
+                .sites
+                .iter()
+                .filter(|s| s.kind != wilds_plan::SiteKind::Relay)
+                .map(|s| {
+                    let d = ((s.x - bpos[0]) as f32).hypot((s.z - bpos[2]) as f32);
+                    (d, s)
+                })
+                .filter(|(d, _)| *d <= 104.0)
+                .collect();
+            nearby_sites.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut chests_added = 0usize;
+            for (i, (_, site)) in nearby_sites.iter().enumerate() {
+                if i < 5 && !site.kind.is_wonder() && markers.len() < MAX_MARKERS {
+                    markers.push(WildsMinimapMarker {
+                        x: site.x,
+                        z: site.z,
+                        kind: WildsMarkerKind::Site,
+                        item_id: String::new(),
+                        label: site.kind.short().to_owned(),
+                        global: false,
+                    });
+                }
+                if chests_added < 8 {
+                    for mark in plan.marks(site.id) {
+                        if chests_added >= 8 || markers.len() >= MAX_MARKERS {
+                            break;
+                        }
+                        if let wilds_kit::MarkKind::Chest { .. } = mark.kind {
+                            let md = ((mark.pos[0] - bpos[0]) as f32)
+                                .hypot((mark.pos[2] - bpos[2]) as f32);
+                            if md <= 96.0
+                                && rt
+                                    .wilds_chests
+                                    .state(uuid, mark.pos)
+                                    .is_none_or(|st| !st.emptied(3))
+                            {
+                                markers.push(WildsMinimapMarker {
+                                    x: mark.pos[0],
+                                    z: mark.pos[2],
+                                    kind: WildsMarkerKind::Chest,
+                                    item_id: "baf2:wilds_chest_2".to_owned(),
+                                    label: String::new(),
+                                    global: false,
+                                });
+                                chests_added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. Nearby live mobs (local <= 96 blocks, Boss > Elite > Hostile > Animal)
+            for (mpos, mkind) in rt.wilds_mobs.minimap_mobs(host, player_pos, 96.0).into_iter().take(12) {
+                if markers.len() >= MAX_MARKERS {
+                    break;
+                }
+                markers.push(WildsMinimapMarker {
+                    x: mpos[0],
+                    z: mpos[2],
+                    kind: mkind,
+                    item_id: String::new(),
+                    label: String::new(),
+                    global: false,
+                });
+            }
+
+            // 7. Nearby non-emptied harvestable ore outcrops (local <= 96 blocks, sorted by rarity)
+            let mut ores = wilds_compose::nearby_ore_outcrops(&plan, [bpos[0], bpos[2]], 96);
+            ores.retain(|(pos, _, _)| rt.wilds_harvest.emptied_look(uuid, *pos).is_none());
+            ores.sort_by(|a, b| {
+                let da = (a.0[0] - bpos[0]).pow(2) + (a.0[2] - bpos[2]).pow(2);
+                let db = (b.0[0] - bpos[0]).pow(2) + (b.0[2] - bpos[2]).pow(2);
+                b.2.cmp(&a.2).then_with(|| da.cmp(&db))
+            });
+            for (opos, icon, _) in ores.into_iter().take(16) {
+                if markers.len() >= MAX_MARKERS {
+                    break;
+                }
+                markers.push(WildsMinimapMarker {
+                    x: opos[0],
+                    z: opos[2],
+                    kind: WildsMarkerKind::Resource,
+                    item_id: icon.to_owned(),
+                    label: String::new(),
+                    global: false,
+                });
+            }
+
+            snap.minimap_markers = markers;
+            snap.active_waypoint = rt
+                .player_wilds_waypoint
+                .get(&uuid)
+                .filter(|(wseed, _)| *wseed == seed)
+                .map(|(_, wp)| wp.clone());
             snap
         })
     } else {
@@ -1400,11 +1695,183 @@ pub(crate) fn build_hud_sync(
                 v
             })
             .unwrap_or_default(),
-        patch_notes: if open_modal == ModalKind::PatchNotes { patch_note_entries() } else { Vec::new() },
+        // Patch notes are pushed ONCE on journal open / `UiAction::RequestPatchNotes` via
+        // `send_patch_notes_once`, never re-serialized on periodic 2 Hz `build_hud_sync` ticks!
+        patch_notes: Vec::new(),
+        patch_notes_epoch: String::new(),
         staff: admin_handlers::build_staff_hud_for_player(host, rt, uuid),
+        open_profile: modal_sess
+            .filter(|s| s.kind == ModalKind::PlayerProfile)
+            .map(|s| build_player_profile_snapshot(host, rt, uuid, &s.bench_id)),
         alert_banner: shared_staff().effective_alert_banner_for(uuid, world_db::unix_now()),
         edit_permission: Some(build_edit_permission_hint(host, rt, uuid, &dim_id, player_pos)),
         is_guest: shared_staff().is_guest(uuid),
+    }
+}
+
+/// Builds the authoritative `PlayerProfileSnapshot` for the native Horizon `ModalKind::PlayerProfile`
+/// modal, enforcing Vanish stealth for non-staff viewers and exposing moderation flags only to Staff.
+pub(crate) fn build_player_profile_snapshot(
+    host: &dyn Host,
+    rt: &FactoryRuntime,
+    viewer_uuid: u128,
+    requested_name: &str,
+) -> horizon_baf2_proto::PlayerProfileSnapshot {
+    let staff = shared_staff();
+    let viewer_perm = host
+        .player(viewer_uuid)
+        .and_then(|p| p.permission_level(host))
+        .unwrap_or(0);
+    let viewer_role = staff.effective_role(viewer_uuid, viewer_perm);
+    let viewer_is_staff = viewer_role.is_staff();
+
+    let wanted = requested_name.trim();
+    let online_match = if wanted.is_empty() {
+        host.player(viewer_uuid)
+    } else {
+        SHARED_ONLINE_PLAYERS
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|map| {
+                map.iter()
+                    .find(|(_, (n, _))| n.eq_ignore_ascii_case(wanted))
+                    .map(|(&uid, _)| uid)
+            })
+            .and_then(|uid| host.player(uid))
+            .or_else(|| {
+                host.player(viewer_uuid).filter(|p| {
+                    p.name(host)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(wanted))
+                })
+            })
+    };
+
+    let target_vanished = online_match.is_some_and(|p| staff.is_vanished(p.uuid()));
+    let visible_online = online_match.filter(|p| p.uuid() == viewer_uuid || viewer_is_staff || !target_vanished);
+
+    let canonical_name = visible_online
+        .and_then(|p| p.name(host))
+        .unwrap_or_else(|| {
+            if wanted.is_empty() {
+                host.player(viewer_uuid)
+                    .and_then(|p| p.name(host))
+                    .unwrap_or_else(|| "Engineer".to_owned())
+            } else {
+                wanted.to_owned()
+            }
+        });
+
+    let target_uuid = visible_online.map(|p| p.uuid());
+    let target_uuid_str = target_uuid.map(format_uuid_dashed).unwrap_or_default();
+    let is_self = target_uuid == Some(viewer_uuid);
+
+    let (target_role, map_label, pvp_combat_secs, achievements_count) = if let Some(tp) = visible_online {
+        let tu = tp.uuid();
+        let tp_perm = tp.permission_level(host).unwrap_or(0);
+        let role = staff.effective_role(tu, tp_perm);
+        let dim = player_dim_id(host, tp);
+        let ml = map_display_name(&dim).to_owned();
+        let combat = rt.pvp_combat_remaining_secs(tu);
+        let ach = rt.player_achievements.get(&tu).map_or(0, |s| s.len() as u32);
+        (role, ml, combat, ach)
+    } else {
+        (
+            horizon_baf2_proto::StaffRole::Player,
+            "Hors ligne".to_owned(),
+            0,
+            0,
+        )
+    };
+
+    let viewer_uuid_str = format_uuid_dashed(viewer_uuid);
+    let mut island_id = String::new();
+    let mut island_name = String::new();
+    let mut island_tier = 1u32;
+    let mut island_public = true;
+    let mut same_coop = false;
+    let mut viewer_is_island_owner = false;
+    let mut target_is_my_coop_member = false;
+
+    if let Some(db) = shared_world_db() {
+        let viewer_isl = db.find_primary_island_for_player(&viewer_uuid_str).ok().flatten();
+        if let Some(ref vi) = viewer_isl {
+            viewer_is_island_owner = vi.owner_uuid == viewer_uuid_str;
+            if !is_self {
+                let members = db.list_island_members(&vi.island_id).unwrap_or_default();
+                if members.iter().any(|m| {
+                    (!target_uuid_str.is_empty() && m.player_uuid == target_uuid_str)
+                        || m.display_name.eq_ignore_ascii_case(&canonical_name)
+                }) {
+                    same_coop = true;
+                    target_is_my_coop_member = viewer_is_island_owner;
+                }
+            }
+        }
+        let target_isl = if !target_uuid_str.is_empty() {
+            db.find_primary_island_for_player(&target_uuid_str).ok().flatten()
+        } else {
+            db.find_island_by_owner_name(&canonical_name).ok().flatten()
+        };
+        if let Some(ti) = target_isl {
+            island_id = ti.island_id.clone();
+            island_name = ti.name.clone();
+            island_public = ti.allow_visitors;
+            if let Some(ref vi) = viewer_isl
+                && vi.island_id == ti.island_id
+            {
+                same_coop = true;
+            }
+            if let Some(tu) = target_uuid {
+                island_tier = rt.player_progress(tu).core_tier.max(1);
+            } else {
+                island_tier = ti.core_tier.max(1);
+            }
+        }
+    }
+
+    let is_ignored = target_uuid.is_some_and(|tu| rt.social.is_ignoring(viewer_uuid, tu))
+        || shared_world_db()
+            .and_then(|db| db.list_player_ignore_names(&viewer_uuid_str).ok())
+            .is_some_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(&canonical_name)));
+
+    let now_unix = world_db::unix_now();
+    let (is_frozen, is_muted, is_vanished, is_eco_frozen) = if viewer_is_staff {
+        if let Some(tu) = target_uuid {
+            (
+                staff.is_player_frozen(tu).is_some(),
+                staff.is_muted_now(tu, now_unix),
+                staff.is_vanished(tu),
+                staff.is_eco_frozen(tu),
+            )
+        } else {
+            (false, false, false, false)
+        }
+    } else {
+        (false, false, false, false)
+    };
+
+    horizon_baf2_proto::PlayerProfileSnapshot {
+        name: canonical_name.clone(),
+        uuid: if viewer_is_staff { target_uuid_str } else { String::new() },
+        online: visible_online.is_some(),
+        is_self,
+        role: target_role,
+        name_color_hex: chat_text::name_color_hex(&canonical_name),
+        map_label,
+        island_id,
+        island_name,
+        island_tier,
+        island_public,
+        same_coop,
+        viewer_is_island_owner,
+        target_is_my_coop_member,
+        is_ignored,
+        is_frozen,
+        is_muted,
+        is_vanished,
+        is_eco_frozen,
+        pvp_combat_secs,
+        achievements_count,
     }
 }
 
@@ -1716,7 +2183,33 @@ pub(crate) fn check_wilds_entry_cooldown(
     true
 }
 
-/// Serializes saved death stacks into `world_db::RecoveryItem`s and persists them to SQLite (`P0-26`).
+/// Returns `true` and notifies `player` if `/back` is locked by post-PvP-death revenge cooldown
+/// (90s) or post-combat-log cooldown (60s).
+pub(crate) fn check_back_pvp_lockout(
+    host: &mut dyn ServerHost,
+    overworld: LevelRef,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+) -> bool {
+    let uuid = player.uuid();
+    let Some(&until) = rt.back_pvp_lock_until.get(&uuid) else {
+        return false;
+    };
+    if rt.tick >= until {
+        rt.back_pvp_lock_until.remove(&uuid);
+        return false;
+    }
+    let rem = until.saturating_sub(rt.tick).div_ceil(20).max(1);
+    let msg = format!(
+        "[PvP] /back verrouillé encore {rem}s (anti-retour PvP / déconnexion en combat)."
+    );
+    let _ = player.tell(host, Text::literal(msg.clone()));
+    set_toast(rt, uuid, msg);
+    push_hud_sync(host, overworld, rt, player);
+    true
+}
+
+/// Serializes saved death stacks into `world_db::CarriedItem`s and persists them to SQLite (`P0-26`).
 pub(crate) fn persist_death_restore_to_db(
     host: &dyn ServerHost,
     player_uuid: u128,
@@ -1730,15 +2223,32 @@ pub(crate) fn persist_death_restore_to_db(
     for st in stacks {
         let count = st.count();
         if count > 0 {
-            items.push(world_db::RecoveryItem {
-                item_id: st.item().id(host),
-                count,
+            items.push(world_db::CarriedItem {
+                item: world_db::RecoveryItem {
+                    item_id: st.item().id(host),
+                    count,
+                },
+                damage: st.damage(),
             });
         }
     }
     if !items.is_empty() {
         let _ = db.save_pending_death_restore(&format_uuid_dashed(player_uuid), was_pvp, &items);
     }
+}
+
+/// Gives back an item saved by [`persist_death_restore_to_db`], as worn as it was.
+pub(crate) fn give_carried_item(host: &mut dyn ServerHost, player: PlayerRef, carried: &world_db::CarriedItem) {
+    let world_db::RecoveryItem { item_id, count } = &carried.item;
+    if carried.damage > 0
+        && let Some(mut stack) = make_stack(&*host, item_id, *count)
+    {
+        stack.set_damage(carried.damage);
+        if player.give_stack(host, stack).is_ok() {
+            return;
+        }
+    }
+    let _ = give_item(host, player, item_id, *count);
 }
 
 pub(crate) fn push_hud_sync(host: &mut dyn ServerHost, level: LevelRef, rt: &mut FactoryRuntime, player: PlayerRef) {
@@ -1809,7 +2319,28 @@ pub(crate) fn open_modal_for_player(
         },
     );
     log::info!("baf2_engine: opened ModScreen {kind:?} ({block_id} at {pos:?}) seq={}", rt.modal_seq_counter);
-    push_hud_sync(host, level, rt, player);
+    if kind == ModalKind::PatchNotes {
+        send_patch_notes_once(host, level, rt, player);
+    } else {
+        push_hud_sync(host, level, rt, player);
+    }
+}
+
+/// Sends a one-shot `HudSync` carrying the server's authoritative patch notes manifest without
+/// polluting `rt.last_hud_sent`, preventing repeated 20 KiB re-serializations on 2 Hz HUD ticks.
+pub(crate) fn send_patch_notes_once(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &FactoryRuntime,
+    player: PlayerRef,
+) {
+    let uuid = player.uuid();
+    let mut sync = build_hud_sync(&*host, level, rt, uuid);
+    sync.patch_notes = patch_note_entries();
+    sync.patch_notes_epoch = PATCH_NOTES_MANIFEST_EPOCH.to_owned();
+    if let Ok(bytes) = serde_json::to_vec(&sync) {
+        let _ = host.send_payload_to_players(&[player], &sync_payload_id(), PayloadBytes(bytes));
+    }
 }
 
 pub(crate) struct PendingNativeMenuOpen {
@@ -2035,7 +2566,19 @@ pub(crate) fn build_machine_holograms(
                         .and_then(|k| recipes::deposit_to_raw_ore(&k.id(host)))
                         .map(str::to_owned)
                 };
-                if let Some(ore_id) = ore {
+                let misplaced = (block_id == "baf2:sky_tap")
+                    .then(|| machine_ops::sky_tap_misplaced(host, level, pos))
+                    .flatten();
+                if let Some(why) = misplaced {
+                    out.insert(
+                        pos,
+                        HologramSpec {
+                            item_id: None,
+                            text: why.to_owned(),
+                            y_offset: 13,
+                        },
+                    );
+                } else if let Some(ore_id) = ore {
                     let running = block_id != "baf2:burner_drill"
                         || machine_ops::coupler_level_at(rt, pos) > 0
                         || rt

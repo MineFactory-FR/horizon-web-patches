@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: balance
 title: Chaque minerai du Wild demande son outil
 ---

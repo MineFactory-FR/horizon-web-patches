@@ -227,6 +227,9 @@ pub struct BlockSnapshot {
     /// Bitmask of occupied container slots (`bit i = 1` if slot `i` holds a real item stack).
     #[serde(default)]
     pub slot_occupied_mask: u16,
+    /// What the machine makes of `input_item`, and how many at a time.
+    #[serde(default)]
+    pub product: Option<(String, u32)>,
 }
 
 /// Authoritative server -> client HUD + WAILA + Open Panel snapshot (`baf2:sync`).
@@ -374,15 +377,20 @@ pub struct HudSync {
     /// Canonical IDs of all modded BAF2 achievements unlocked by this player (`ADR-0012`).
     #[serde(default)]
     pub unlocked_achievements: Vec<String>,
-    /// The patch notes of the server's build, newest first: sent when the server opens the journal
-    /// (`/patchnotes`) or the client asks for them (`UiAction::RequestPatchNotes`), empty otherwise.
-    /// The journal merges them with the client's own (`patch_notes`).
+    /// The patch notes of the server's build, strictly newest first: sent once when the server
+    /// opens the journal (`/patchnotes`) or answers `UiAction::RequestPatchNotes`, empty otherwise.
     #[serde(default)]
     pub patch_notes: Vec<PatchNoteEntry>,
+    /// Authoritative manifest epoch (`<latest_published_at>#<hash>`) accompanying `patch_notes`.
+    #[serde(default)]
+    pub patch_notes_epoch: String,
     /// Staff HUD pill, F3 debug telemetry & Admin Panel live state (`ADR-0018`).
     /// Strictly `None` for non-staff players.
     #[serde(default)]
     pub staff: Option<StaffHudState>,
+    /// Live target player snapshot populated only while `open_modal == ModalKind::PlayerProfile`.
+    #[serde(default)]
+    pub open_profile: Option<PlayerProfileSnapshot>,
     /// Prominent temporary server/reset alert banner (red pulsing when urgent, optional countdown).
     #[serde(default)]
     pub alert_banner: Option<AlertBannerHud>,
@@ -452,6 +460,33 @@ fn default_island_size() -> u32 {
     23
 }
 
+/// Authoritative target player snapshot shown inside the 100% native Horizon
+/// `ModalKind::PlayerProfile` modal (Social info + RBAC-gated Staff/Admin controls).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerProfileSnapshot {
+    pub name: String,
+    pub uuid: String,
+    pub online: bool,
+    pub is_self: bool,
+    pub role: StaffRole,
+    pub name_color_hex: Option<String>,
+    pub map_label: String,
+    pub island_id: String,
+    pub island_name: String,
+    pub island_tier: u32,
+    pub island_public: bool,
+    pub same_coop: bool,
+    pub viewer_is_island_owner: bool,
+    pub target_is_my_coop_member: bool,
+    pub is_ignored: bool,
+    pub is_frozen: bool,
+    pub is_muted: bool,
+    pub is_vanished: bool,
+    pub is_eco_frozen: bool,
+    pub pvp_combat_secs: u8,
+    pub achievements_count: u32,
+}
+
 /// Authoritative client -> server UI action (`baf2:sync`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum UiAction {
@@ -472,6 +507,12 @@ pub enum UiAction {
     },
     CoreDeliverAll {
         pos: [i32; 3],
+    },
+    /// Hands the Core one of the items it asks for, at most `amount` of it.
+    CoreDeliver {
+        pos: [i32; 3],
+        item_id: String,
+        amount: u32,
     },
     CoreFeedDuskMoss {
         pos: [i32; 3],
@@ -615,6 +656,11 @@ pub enum UiAction {
     SetQuestSounds {
         enabled: bool,
     },
+    /// Persists the player's Wilds minimap display mode (`0 = Compact`, `1 = Normal`, `2 = Dezoom`)
+    /// into `player_prefs` so their choice survives reloads, restarts, and device switches.
+    SetWildsMinimapMode {
+        mode: u8,
+    },
     ReactorPlanResize {
         pos: [i32; 3],
         axis: u8,
@@ -662,6 +708,42 @@ pub enum UiAction {
     /// The client opened its patch notes journal: asks for the notes of the server's build
     /// (`HudSync::patch_notes`).
     RequestPatchNotes,
+    /// Opens or refreshes the native `ModalKind::PlayerProfile` modal for `target`.
+    OpenPlayerProfile {
+        target: String,
+    },
+    /// Requests to visit `target`'s island (same approval rules as `/visit <target>`).
+    SocialVisitPlayer {
+        target: String,
+    },
+    /// Sends `/tpa <target>` (`here == false`) or `/tpahere <target>` (`here == true`).
+    SocialTpaPlayer {
+        target: String,
+        here: bool,
+    },
+    /// Initiates a secure atomic trade request with `target` (`/trade <target>`).
+    SocialTradePlayer {
+        target: String,
+    },
+    /// Generates a Co-op invite code for the viewer's island (`/coop`).
+    SocialCoopInvite,
+    /// Removes `target` from the viewer's Co-op island (`/coop_kick <target>`).
+    SocialCoopKick {
+        target: String,
+    },
+    /// Toggles `/ignore` / `/unignore` for `target`.
+    SocialToggleIgnore {
+        target: String,
+    },
+    /// Submits a moderated in-game player report (`/report <target> <reason>`).
+    SocialReportPlayer {
+        target: String,
+        reason: String,
+    },
+    /// Toggles own island visitor privacy (`public` / `private`) from own profile.
+    SocialSetIslandPrivacy {
+        public: bool,
+    },
     /// Staff & Admin Lab control action (`ADR-0018`, server verifies authoritative `StaffRole`).
     Admin(AdminUiAction),
 }

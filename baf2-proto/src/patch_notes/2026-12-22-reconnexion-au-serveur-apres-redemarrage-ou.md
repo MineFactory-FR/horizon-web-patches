@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Reconnexion au serveur après redémarrage ou retour onglet
 ---

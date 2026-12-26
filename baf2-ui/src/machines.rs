@@ -27,13 +27,41 @@ use horizon_baf2_proto::{
     ASSEMBLER_TARGETS, BENCH_RECIPES, BlockSnapshot, MENU_ASSEMBLER_7, MENU_BURNER_5, MENU_DRILL_3,
     MENU_DRILL_BURNER_4, MENU_ELEC_4, MENU_GEN_1, MENU_MOB_7, SYNTHESIZER_PLANTS, UiAction,
     assembler_target_min_tier, format_compact_rate, machine_accordion_sections, machine_row_min_tier,
-    mob_farm_spec, pretty_item_name, slot_coords_for_menu as proto_slot_coords_for_menu, tier_display_name,
+    machine_rows_taking, mob_farm_spec, pretty_item_name, slot_coords_for_menu as proto_slot_coords_for_menu, tier_display_name,
 };
 use mod_api::{ClientHost, DrawContext, Text};
 
 /// Returns the exact native container slot coordinates `(x, y, is_output)` for each of the 7 `MenuPart`s.
 pub fn slot_coords_for_menu(menu_id: &str) -> &'static [(f32, f32, bool)] {
     proto_slot_coords_for_menu(menu_id)
+}
+
+/// The recipe row of the open machine that takes `item`: the selected one when it does, else the
+/// first one open at `tier`, else (a row stands for several foods) the one that makes what the
+/// server says it makes. `None` when the machine has nothing to make of it.
+fn recipe_row_of(snap: &BlockSnapshot, item: &str, selected: usize, tier: u32) -> Option<usize> {
+    let rows = || machine_rows_taking(&snap.block_id, item);
+    let made = || {
+        let (made, count) = snap.product.as_ref().filter(|_| snap.input_item.as_deref() == Some(item))?;
+        machine_accordion_sections(&snap.block_id)
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .position(|row| row.out_item == made && row.out_count == *count)
+    };
+    rows()
+        .find(|(i, _)| *i == selected)
+        .or_else(|| rows().find(|(_, row)| machine_row_min_tier(row) <= tier.max(1)))
+        .or_else(|| rows().next())
+        .map(|(i, _)| i)
+        .or_else(made)
+}
+
+/// The first recipe row of `machine` that makes `item`.
+fn row_making(machine: &str, item: &str) -> Option<usize> {
+    machine_accordion_sections(machine)
+        .iter()
+        .flat_map(|section| section.rows.iter())
+        .position(|row| row.out_item == item)
 }
 
 /// Renders the `176×196` vertical native Minecraft machine container + collapsible `150×196` right stone drawer.
@@ -75,6 +103,25 @@ pub fn render_horizontal_machine(
             .find(|(i, r)| open.contains(i) && st.hud.quest_highlight_items.iter().any(|h| h == r.out_item))
             .map(|(i, _)| i);
         st.selected_accordion_row = quest.or(open.first().copied()).unwrap_or(0);
+    }
+
+    // The recipe shown is the one of what is loaded: its products are the ones to expect.
+    let has_rows = matches!(menu_id, MENU_BURNER_5 | MENU_ELEC_4)
+        && snap.block_id != "baf2:crop_harvester"
+        && !machine_accordion_sections(&snap.block_id).is_empty();
+    let loaded = has_rows
+        .then(|| crate::open_menu_item(host, Some(0)).or_else(|| snap.input_item.clone()))
+        .flatten();
+    let loaded_row = loaded
+        .as_deref()
+        .map(|item| recipe_row_of(&snap, item, st.selected_accordion_row, st.hud.effective_tier));
+    // A drill has no choice to make: its recipe is the one of the vein under it.
+    let vein_row = snap
+        .deposit_yield
+        .as_deref()
+        .and_then(|vein| row_making(&snap.block_id, deposit_yield_to_item_id(Some(vein))));
+    if let Some(row) = loaded_row.flatten().or(vein_row) {
+        st.selected_accordion_row = row;
     }
 
     // =========================================================================
@@ -253,7 +300,8 @@ pub fn render_horizontal_machine(
         .flat_map(|sec| sec.rows.iter())
         .nth(st.selected_accordion_row)
         .is_some_and(|r| machine_row_min_tier(r) > st.hud.effective_tier.max(1));
-    let slot_ghosts = if ghost_locked {
+    // What the machine does not process makes nothing: no product is promised for it.
+    let slot_ghosts = if ghost_locked || loaded_row == Some(None) {
         Vec::new()
     } else {
         compute_machine_slot_ghosts(menu_id, &snap, st.selected_accordion_row, is_electrified)
@@ -262,6 +310,9 @@ pub fn render_horizontal_machine(
     for (slot_idx, &(sx, sy, is_out)) in coords.iter().enumerate() {
         let well = [x + sx - 1.0, y + sy - 1.0, 18.0, 18.0];
         let is_elec_fuel = elec_fuel_slot_idx == Some(slot_idx);
+        if snap.couplable && horizon_baf2_proto::fuel_slot_of(&snap.block_id) == Some(slot_idx) {
+            st.coupler_drop_rects.push(well);
+        }
         if is_elec_fuel {
             // Lock electrified FUEL slot so clicking cannot dump coal onto the lightning bolt!
             st.machine_protected_rects.push(well);
@@ -453,6 +504,7 @@ pub fn render_horizontal_machine(
         let ux = if menu_id == MENU_DRILL_3 { x + 93.0 } else { x + 101.0 };
         let urect = [ux, y + 23.0, 66.0, 16.0];
         st.machine_protected_rects.push(urect);
+        st.coupler_drop_rects.push(urect);
         let uhov = point_in(mouse, urect);
         draw_mc_panel_inset(
             draw,
@@ -488,7 +540,11 @@ pub fn render_horizontal_machine(
             if uhov {
                 tooltip = Some(vec![
                     Text::literal(format!("{short_name} Coupler ({speed} speed)")),
-                    Text::literal("Click to remove & return to inventory"),
+                    Text::literal(crate::i18n::tr(
+                        fr,
+                        "Clic : le reprendre. Déposez-en un autre pour l'échanger",
+                        "Click to take it back. Drop another one here to swap",
+                    )),
                 ]);
             }
         } else {
@@ -508,7 +564,11 @@ pub fn render_horizontal_machine(
             if uhov {
                 tooltip = Some(vec![
                     Text::literal("Upgrade Slot (Power / Advanced / Nova Coupler)"),
-                    Text::literal("Click to install highest Coupler from inventory"),
+                    Text::literal(crate::i18n::tr(
+                        fr,
+                        "Déposez un Coupler ici, ou cliquez pour poser le meilleur de l'inventaire",
+                        "Drop a Coupler here, or click to fit the best one you carry",
+                    )),
                 ]);
             }
         }
@@ -809,9 +869,9 @@ fn render_recipe_accordion(
                     },
                     None,
                 );
-                if point_in(mouse, clip_inner) {
+                if let Some(hr) = crate::clip_hit_rect(rrect, clip_inner) {
                     buttons.push(HitButton {
-                        rect: rrect,
+                        rect: hr,
                         kind: ButtonAction::SelectAccordionRow(row_i),
                     });
                 }
@@ -1004,9 +1064,9 @@ fn render_assembler_picker(
                 false,
                 false,
             );
-            if point_in(mouse, clip_inner) {
+            if let Some(hr) = crate::clip_hit_rect(rrect, clip_inner) {
                 buttons.push(HitButton {
-                    rect: rrect,
+                    rect: hr,
                     kind: ButtonAction::Send(UiAction::SetAssemblerTarget {
                         pos: snap.pos,
                         target_id: tid.to_owned(),
@@ -1369,3 +1429,43 @@ fn compute_machine_slot_ghosts(
 
 #[allow(dead_code)]
 const _KEEP_STONE_CONSTS: (u32, u32, u32, u32, u32) = (MC_BG, MC_SLOT_BG, MC_SLOT_HI, MC_SLOT_LO, BX_SAFE_GREEN);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_shows_the_recipe_of_what_the_machine_holds() {
+        let snap = |input: &str| BlockSnapshot {
+            block_id: "baf2:crusher".to_owned(),
+            input_item: Some(input.to_owned()),
+            ..BlockSnapshot::default()
+        };
+        let made = |input: &str, selected| {
+            let row = recipe_row_of(&snap(input), input, selected, 15)?;
+            let mut rows = machine_accordion_sections("baf2:crusher").iter().flat_map(|section| section.rows.iter());
+            rows.nth(row).map(|row| row.out_item)
+        };
+        // Whatever was selected before, Raw Voltite never shows the grit of another ore.
+        for selected in 0..8 {
+            assert_eq!(made("baf2:raw_voltite", selected), Some("baf2:voltite_dust"), "row {selected}");
+            assert_eq!(made("minecraft:raw_gold", selected), Some("baf2:gold_grit"), "row {selected}");
+        }
+        assert_eq!(made("minecraft:stick", 0), None);
+    }
+
+    #[test]
+    fn a_drill_shows_the_recipe_of_the_vein_under_it() {
+        for drill in ["baf2:burner_drill", "baf2:electric_drill", "baf2:deep_drill"] {
+            let rows: Vec<_> = machine_accordion_sections(drill).iter().flat_map(|section| section.rows.iter()).collect();
+            assert!(!rows.is_empty(), "{drill} has no recipe");
+            for row in rows {
+                let vein = deposit_yield_to_item_id(Some(&pretty_item_name(row.out_item)));
+                assert_eq!(vein, row.out_item, "{drill}");
+                let shown = row_making(drill, vein).expect(drill);
+                let mut all = machine_accordion_sections(drill).iter().flat_map(|section| section.rows.iter());
+                assert_eq!(all.nth(shown).map(|r| r.out_item), Some(row.out_item), "{drill}");
+            }
+        }
+    }
+}

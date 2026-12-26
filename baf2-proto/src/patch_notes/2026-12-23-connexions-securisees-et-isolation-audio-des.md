@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Connexions sécurisées et isolation audio des îles
 ---

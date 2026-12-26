@@ -514,7 +514,7 @@ index c889826..c779622 100644
 +    }
  }
 diff --git a/crates/horizon-game/Cargo.toml b/crates/horizon-game/Cargo.toml
-index a237ac0..535e798 100644
+index a237ac0..77a8f44 100644
 --- a/crates/horizon-game/Cargo.toml
 +++ b/crates/horizon-game/Cargo.toml
 @@ -13,6 +13,7 @@ horizon-theme = { path = "../horizon-theme" }
@@ -525,6 +525,14 @@ index a237ac0..535e798 100644
  
  # The page starts the game through horizon-os (`web::on_start`).
  [target.'cfg(target_arch = "wasm32")'.dependencies]
+@@ -42,6 +43,7 @@ alloc-census = ["horizon-client/alloc-census"]
+ alloc-count = ["horizon-client/alloc-count"]
+ windows-mimalloc = ["horizon-client/windows-mimalloc"]
+ windows-segment-heap = ["horizon-client/windows-segment-heap"]
++webgl-tier2 = ["horizon-client/webgl-tier2"]
+ 
+ [build-dependencies]
+ winresource = "0.1"
 diff --git a/crates/horizon-game/src/lib.rs b/crates/horizon-game/src/lib.rs
 index c58f1be..db29504 100644
 --- a/crates/horizon-game/src/lib.rs

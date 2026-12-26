@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: improvement
 title: Reconnexion intelligente et écran Horizon natif
 ---

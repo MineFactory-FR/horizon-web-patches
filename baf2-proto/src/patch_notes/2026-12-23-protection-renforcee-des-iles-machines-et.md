@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Protection renforcée des îles, machines et réacteurs
 ---

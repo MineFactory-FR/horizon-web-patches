@@ -1,5 +1,5 @@
 ---
-audience: players
+audience: internal
 category: fix
 title: Onglet en arrière-plan, reconnexion et écran d'erreur
 ---

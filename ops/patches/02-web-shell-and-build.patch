@@ -1,50 +1,337 @@
+diff --git a/web/audio.js b/web/audio.js
+index a13b101..4fbbca6 100644
+--- a/web/audio.js
++++ b/web/audio.js
+@@ -1,27 +1,71 @@
+-// Browsers keep sound off until the player clicks or presses a key: the
+-// game's audio contexts (cpal's) start suspended and are resumed then. Loaded
+-// before the game's glue, which keeps the AudioContext class it finds.
++// Browsers keep sound off until the player interacts (click, tap, key, or gamepad press):
++// the game's audio contexts (cpal's) start suspended and on iOS Safari transition to
++// `"interrupted"` after phone calls or app switching. Loaded before the game's glue.
+ const contexts = [];
+-if (globalThis.AudioContext) {
+-    const BrowserAudioContext = globalThis.AudioContext;
+-    globalThis.AudioContext = class extends BrowserAudioContext {
++const NativeAudioContext = globalThis.AudioContext || globalThis.webkitAudioContext;
++if (NativeAudioContext) {
++    const WrappedAudioContext = class extends NativeAudioContext {
+         constructor(...args) {
+             super(...args);
+             contexts.push(this);
+         }
+     };
++    globalThis.AudioContext = WrappedAudioContext;
++    if (globalThis.webkitAudioContext) {
++        globalThis.webkitAudioContext = WrappedAudioContext;
++    }
+     const resume = () => {
+         for (const ctx of contexts) {
+-            if (ctx.state === "suspended") ctx.resume().catch(() => {});
++            if (ctx.state && ctx.state !== "running") {
++                try {
++                    const p = ctx.resume();
++                    if (p && typeof p.catch === "function") p.catch(() => {});
++                } catch (_) {}
++            }
+         }
+     };
++    globalThis.horizonResumeAudio = resume;
+     addEventListener("pointerdown", resume, true);
++    addEventListener("touchend", resume, true);
+     addEventListener("keydown", resume, true);
++    if (typeof document !== "undefined") {
++        document.addEventListener("visibilitychange", () => {
++            if (document.visibilityState === "visible") resume();
++        });
++    }
+ }
+ 
+ // Each context's sound goes through one gain before the speakers, so a recording can hear all of
+-// it (horizon-os web.rs's recorder taps `horizonAudioMasters`).
++// it (horizon-os web.rs's recorder taps `horizonAudioMasters`). A second dedicated background
++// mute stage (`bgGates`) sits after the recorder tap so optional background-tab muting is smooth,
++// instant, and never interferes with master volume or canvas recordings.
+ globalThis.horizonAudioMasters = [];
++const bgGates = [];
++let bgMuted = Boolean(globalThis.__minefactory && globalThis.__minefactory.bgAudioMuted);
++
++function applyBgMute(gate, muted) {
++    try {
++        const target = muted ? 0 : 1;
++        const now = gate.context && typeof gate.context.currentTime === "number"
++            ? gate.context.currentTime
++            : 0;
++        if (typeof gate.gain.setTargetAtTime === "function") {
++            gate.gain.setTargetAtTime(target, now, 0.025);
++        } else {
++            gate.gain.value = target;
++        }
++    } catch (_) {
++        try { gate.gain.value = muted ? 0 : 1; } catch (_) {}
++    }
++}
++
++globalThis.horizonSetBackgroundAudioMuted = (muted) => {
++    bgMuted = !!muted;
++    for (const gate of bgGates) {
++        applyBgMute(gate, bgMuted);
++    }
++};
++
+ if (globalThis.AudioNode) {
+     const connect = AudioNode.prototype.connect;
+     const masters = new Map();
+@@ -30,9 +74,13 @@ if (globalThis.AudioNode) {
+             let master = masters.get(this.context);
+             if (!master) {
+                 master = this.context.createGain();
+-                connect.call(master, target);
++                const bgGate = this.context.createGain();
++                bgGate.gain.value = bgMuted ? 0 : 1;
++                connect.call(master, bgGate);
++                connect.call(bgGate, target);
+                 masters.set(this.context, master);
+                 globalThis.horizonAudioMasters.push(master);
++                bgGates.push(bgGate);
+             }
+             return connect.call(this, master, ...rest);
+         }
 diff --git a/web/build.sh b/web/build.sh
-index 5e1e813..ba0592c 100755
+index 5e1e813..5b0d4c8 100755
 --- a/web/build.sh
 +++ b/web/build.sh
-@@ -26,6 +26,7 @@ nightly=nightly-2026-10-14
- # The linker flags give the module a shared memory the page hands each
- # worker, and the thread-local storage symbols wasm-bindgen sets up per thread.
- flags=(
-+    -Zthreads="${RUSTC_THREADS:-8}"
-     '--cfg getrandom_backend="wasm_js"'
-     # simd128: 128-bit vectors (glam's maths, autovectorized loops in noise,
-     # meshing and copies). Every browser with WebGPU has it.
-@@ -78,13 +79,14 @@ if [ "$profile" = release ] && [ "${WASM_OPT:-1}" != 0 ]; then
+@@ -2,89 +2,148 @@
+ # Builds Horizon for the browser into web/dist: the game as WebAssembly, the
+ # page, and the prepared resources packed for download.
+ #
+-#   web/build.sh            the release build: LTO, then wasm-opt (binaryen) when installed
++#   web/build.sh            the release build: Tier 1 (WebGPU+MT+SIMD) + Tier 2 (WebGL2+ST+MVP)
++#   BUILD_TIER2=0 web/build.sh  build only Tier 1 (`pkg/`)
++#   BUILD_TIER1=0 web/build.sh  build only Tier 2 (`pkg-t2/`)
+ #   PROFILE=fast web/build.sh  optimized, no LTO or wasm-opt: quick to rebuild while working
+ #   WASM_OPT=0 web/build.sh skip wasm-opt
+ #   DIST=<folder> web/build.sh  build into another folder
+ #   BUNDLE=0 web/build.sh   only the game and the page, not the resources
+ #
+-# Threads are Web Workers on shared memory, which std only supports when it is
+-# rebuilt with atomics: that build needs the pinned nightly below with its
+-# rust-src (rustup component add rust-src --toolchain <it>).
+-# Needs: rustup target add wasm32-unknown-unknown, and the wasm-bindgen CLI of
+-# the version in Cargo.lock (cargo install wasm-bindgen-cli --version <it>); for
+-# the release build, wasm-opt (binaryen's package, e.g. pacman -S binaryen).
++# Tier 1 threads are Web Workers on shared memory, which std only supports when
++# rebuilt with atomics using the pinned nightly below. Tier 2 compiles cleanly
++# single-threaded without `+atomics` or `+simd128` for >= 98% browser coverage (ADR-0019).
+ set -euo pipefail
+ cd "$(dirname "$0")/.."
+ 
+ profile="${PROFILE:-release}"
+ resources="${HORIZON_RESOURCES:-.local/horizon-client/26.3}"
+ dist="${DIST:-web/dist}"
++build_tier1="${BUILD_TIER1:-1}"
++build_tier2="${BUILD_TIER2:-1}"
++copy_web_shell="${COPY_WEB_SHELL:-1}"
+ 
+-nightly=nightly-2026-10-14
+-# Replaces .cargo/config.toml's flags for the target, so it repeats them.
+-# The linker flags give the module a shared memory the page hands each
+-# worker, and the thread-local storage symbols wasm-bindgen sets up per thread.
+-flags=(
+-    '--cfg getrandom_backend="wasm_js"'
+-    # simd128: 128-bit vectors (glam's maths, autovectorized loops in noise,
+-    # meshing and copies). Every browser with WebGPU has it.
+-    -C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128
+-    -C link-arg=--shared-memory -C link-arg=--import-memory
+-    -C link-arg=--max-memory=4294967296
+-    # The page's own stack (workers get theirs from horizon_os): rustc's 1 MiB
+-    # overflowed into the heap when the loading screen's future grew, and the
+-    # page died with "memory access out of bounds" before the title screen.
+-    -C link-arg=-zstack-size=8388608
+-    -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size
+-    -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base
+-)
+-export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${flags[*]}"
+-cargo=(cargo "+$nightly" -Z build-std=std,panic_abort)
+-"${cargo[@]}" build --target wasm32-unknown-unknown --profile "$profile" \
+-    -p horizon-game --bin horizon-client --no-default-features --features audio,controllers
++rustc_threads="${RUSTC_THREADS:-0}"
++if ! [ "$rustc_threads" -gt 0 ] 2>/dev/null; then
++    rustc_threads="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8)"
++fi
+ 
++nightly=nightly-2026-10-14
+ target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+-mkdir -p "$dist/pkg"
+-bindgen=(wasm-bindgen --target web --no-typescript --out-dir "$dist/pkg")
+-# Function names (5 MB) only make stack traces readable: the release build drops them.
+-[ "$profile" = release ] && bindgen+=(--remove-name-section)
+-"${bindgen[@]}" "$target_dir/wasm32-unknown-unknown/$profile/horizon-client.wasm"
+-# The glue imports its snippets (`inline_js`) from folders named per crate, not
+-# per content: ask for each by its hash, so a cache can't hand the page an
+-# older one, and a changed snippet changes the glue's own hash (build.json).
+-python3 - "$dist/pkg/horizon-client.js" <<'PY'
++
++stamp_glue_snippets() {
++    local glue_file="$1"
++    local enforce_es2018="${2:-0}"
++    python3 - "$glue_file" "$enforce_es2018" <<'PY'
+ import hashlib, re, sys
+ from pathlib import Path
+ glue = Path(sys.argv[1])
++enforce_es2018 = sys.argv[2] == "1"
+ def stamp(m):
+     rel = m.group(3)
+     h = hashlib.sha256((glue.parent / rel).read_bytes()).hexdigest()[:16]
+     return f"{m.group(1)}{m.group(2)}{rel}?v={h}{m.group(2)}"
+-# Only the import statements: the module's import object keeps the plain names.
+-glue.write_text(re.sub(r"""(\bfrom\s*)(['"])(\./snippets/[^'"?]+\.js)\2""", stamp, glue.read_text()))
++text = re.sub(r"""(\bfrom\s*)(['"])(\./snippets/[^'"?]+\.js)\2""", stamp, glue.read_text())
++# Downlevel wasm-bindgen 0.2.130's single optional chaining expression so Tier 2 glue parses on Chrome 70-79 / TV Chromium 79 (ADR-0019).
++text = text.replace(
++    "const className = /\\[object ([^\\]]+)\\]/.exec(toStringOutput)?.[1];",
++    "const _mfClassMatch = /\\[object ([^\\]]+)\\]/.exec(toStringOutput); const className = _mfClassMatch ? _mfClassMatch[1] : undefined;",
++)
++glue.write_text(text)
++if enforce_es2018:
++    for js_file in sorted(glue.parent.rglob("*.js")):
++        js = js_file.read_text(errors="replace")
++        bad = re.findall(r"\?\.[A-Za-z_$\[(]|\?\?", js)
++        if bad:
++            raise SystemExit(f"ES2018 violation in Tier 2 glue {js_file}: {bad[:5]}")
+ PY
+-wasm="$dist/pkg/horizon-client_bg.wasm"
+-if [ "$profile" = release ] && [ "${WASM_OPT:-1}" != 0 ]; then
+-    if command -v wasm-opt > /dev/null; then
+-        # The features rustc's wasm32 target turns on, and the threaded build's atomics.
+-        wasm-opt -O2 --enable-threads --enable-bulk-memory --enable-mutable-globals --enable-simd \
+-            --enable-sign-ext --enable-nontrapping-float-to-int --enable-reference-types \
+-            --enable-multivalue "$wasm" -o "$wasm.opt"
+-        mv "$wasm.opt" "$wasm"
+-    else
+-        echo "wasm-opt not found: the module is left as rustc made it (install binaryen)" >&2
++}
++
++if [ "$build_tier1" != 0 ]; then
++    # Tier 1: WebGPU + Threads (+atomics) + SIMD128
++    flags=(
++        -Zthreads="$rustc_threads"
++        '--cfg getrandom_backend="wasm_js"'
++        -C target-feature=+atomics,+bulk-memory,+mutable-globals,+simd128
++        -C link-arg=--shared-memory -C link-arg=--import-memory
++        -C link-arg=--max-memory=4294967296
++        -C link-arg=-zstack-size=8388608
++        -C link-arg=--export=__wasm_init_tls -C link-arg=--export=__tls_size
++        -C link-arg=--export=__tls_align -C link-arg=--export=__tls_base
++    )
++    export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${flags[*]}"
++    cargo=(cargo "+$nightly" -Z build-std=std,panic_abort)
++    "${cargo[@]}" build --target wasm32-unknown-unknown --profile "$profile" \
++        -p horizon-game --bin horizon-client --no-default-features --features audio,controllers
++
++    mkdir -p "$dist/pkg"
++    bindgen=(wasm-bindgen --target web --no-typescript --out-dir "$dist/pkg")
++    [ "$profile" = release ] && bindgen+=(--remove-name-section)
++    "${bindgen[@]}" "$target_dir/wasm32-unknown-unknown/$profile/horizon-client.wasm"
++    stamp_glue_snippets "$dist/pkg/horizon-client.js"
++
++    wasm="$dist/pkg/horizon-client_bg.wasm"
++    if [ "$profile" = release ] && [ "${WASM_OPT:-1}" != 0 ]; then
++        if command -v wasm-opt > /dev/null; then
++            wasm-opt -O2 --enable-threads --enable-bulk-memory --enable-mutable-globals --enable-simd \
++                --enable-sign-ext --enable-nontrapping-float-to-int --enable-reference-types \
++                --enable-multivalue "$wasm" -o "$wasm.opt"
++            mv "$wasm.opt" "$wasm"
++        else
++            echo "wasm-opt not found: leaving Tier 1 module unoptimized" >&2
++        fi
++    fi
++fi
++
++if [ "$build_tier2" != 0 ]; then
++    # Tier 2 (ADR-0019): WebGL2 + Single-Thread + WASM MVP (no +atomics, no +simd128, 1.5 GiB virtual ceiling)
++    # Uses a separate target dir suffix so Cargo never collides with Tier 1 build-std artifacts.
++    t2_flags=(
++        -Zthreads="$rustc_threads"
++        '--cfg getrandom_backend="wasm_js"'
++        '--cfg horizon_web_single_thread'
++        -C target-feature=-simd128
++        -C link-arg=--max-memory=1610612736
++        -C link-arg=-zstack-size=4194304
++    )
++    t2_target_dir="${CARGO_TARGET_DIR_T2:-${target_dir}/t2}"
++    RUSTC_BOOTSTRAP=1 \
++    CARGO_TARGET_DIR="$t2_target_dir" \
++    CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="${t2_flags[*]}" \
++        cargo build --target wasm32-unknown-unknown --profile "$profile" \
++            -p horizon-game --bin horizon-client --no-default-features --features audio,controllers,webgl-tier2
++
++    mkdir -p "$dist/pkg-t2"
++    bindgen_t2=(wasm-bindgen --target web --no-typescript --out-dir "$dist/pkg-t2")
++    [ "$profile" = release ] && bindgen_t2+=(--remove-name-section)
++    "${bindgen_t2[@]}" "$t2_target_dir/wasm32-unknown-unknown/$profile/horizon-client.wasm"
++    stamp_glue_snippets "$dist/pkg-t2/horizon-client.js" 1
++
++    wasm_t2="$dist/pkg-t2/horizon-client_bg.wasm"
++    if [ "$profile" = release ] && [ "${WASM_OPT:-1}" != 0 ]; then
++        if command -v wasm-opt > /dev/null; then
++            wasm-opt -Oz --disable-simd --disable-threads --enable-bulk-memory \
++                --enable-mutable-globals --enable-sign-ext --enable-nontrapping-float-to-int \
++                --enable-reference-types --enable-multivalue "$wasm_t2" -o "$wasm_t2.opt"
++            mv "$wasm_t2.opt" "$wasm_t2"
++        else
++            echo "wasm-opt not found: leaving Tier 2 module unoptimized" >&2
++        fi
+     fi
  fi
- cp web/index.html web/main.js web/audio.js web/worker.js web/sw.js "$dist/"
+-cp web/index.html web/main.js web/audio.js web/worker.js web/sw.js "$dist/"
  
 -[ "${BUNDLE:-1}" = 0 ] && { ls -l "$dist/pkg"/*.wasm; exit 0; }
 -if [ ! -f "$dist/fs/boot.tar.gz" ] || [ "$resources/horizon-resources.json" -nt "$dist/fs/boot.tar.gz" ] \
 -    || [ web/bundle.py -nt "$dist/fs/boot.tar.gz" ]; then
 -    python3 web/bundle.py "$resources" "$dist/fs"
++if [ "$copy_web_shell" != 0 ]; then
++    cp web/index.html web/main.js web/audio.js web/worker.js web/sw.js "$dist/"
+ fi
+-# The large files' content hashes: the page asks for them with these, so the
+-# service worker (sw.js) can keep them until they change.
++
 +if [ "${BUNDLE:-1}" != 0 ]; then
 +    if [ ! -f "$dist/fs/ui-boot.tar.gz" ] || [ ! -f "$dist/fs/world-boot.tar.gz" ] \
 +        || [ "$resources/horizon-resources.json" -nt "$dist/fs/ui-boot.tar.gz" ] \
 +        || [ web/bundle.py -nt "$dist/fs/ui-boot.tar.gz" ]; then
 +        python3 web/bundle.py "$resources" "$dist/fs"
 +    fi
- fi
--# The large files' content hashes: the page asks for them with these, so the
--# service worker (sw.js) can keep them until they change.
++fi
 +# Always refresh build.json content hashes (even when BUNDLE=0!) so sw.js never serves stale WASM!
  python3 - "$dist" <<'PY'
  import hashlib, json, sys
  from pathlib import Path
-@@ -96,9 +98,40 @@ def digest(rel):
+@@ -95,10 +154,67 @@ def digest(rel):
+         for block in iter(lambda: f.read(1 << 20), b""):
              h.update(block)
      return h.hexdigest()[:16]
- files = {rel: digest(rel) for rel in (
+-files = {rel: digest(rel) for rel in (
 -    "pkg/horizon-client_bg.wasm", "fs/boot.tar.gz", "pkg/horizon-client.js", "main.js", "worker.js",
 -    "fs/manifest.txt")}
-+    "pkg/horizon-client_bg.wasm", "fs/ui-boot.tar.gz", "fs/world-boot.tar.gz",
-+    "pkg/horizon-client.js", "main.js", "worker.js", "audio.js", "fs/manifest.txt")}
++candidates = (
++    "pkg/horizon-client_bg.wasm", "pkg/horizon-client.js",
++    "pkg-t2/horizon-client_bg.wasm", "pkg-t2/horizon-client.js",
++    "fs/ui-boot.tar.gz", "fs/world-boot.tar.gz", "fs/mp-boot.tar.gz",
++    "main.js", "worker.js", "audio.js", "fs/manifest.txt",
++)
++files = {rel: digest(rel) for rel in candidates if (dist / rel).is_file()}
  (dist / "build.json").write_text(json.dumps(files) + "\n")
  PY
 -ls -l "$dist/pkg"/*.wasm
 +
-+# Always purge ALL old .br/.gz sidecars under pkg/ & root JS so ServeDir::precompressed_* can NEVER serve stale snippets!
-+find "$dist/pkg" -type f \( -name '*.br' -o -name '*.gz' \) -delete
++# Always purge ALL old .br/.gz sidecars under built tier dirs so ServeDir::precompressed_* can NEVER serve stale snippets!
++purge_dirs=()
++[ "$build_tier1" != 0 ] && [ -d "$dist/pkg" ] && purge_dirs+=("$dist/pkg")
++[ "$build_tier2" != 0 ] && [ -d "$dist/pkg-t2" ] && purge_dirs+=("$dist/pkg-t2")
++if [ "${#purge_dirs[@]}" -gt 0 ]; then
++    find "${purge_dirs[@]}" -type f \( -name '*.br' -o -name '*.gz' \) -delete 2>/dev/null || true
++fi
 +br_q="${BROTLI_QUALITY:-6}"
 +[ "$profile" = release ] && br_q="${BROTLI_QUALITY:-9}"
 +gz_q="${GZIP_LEVEL:-6}"
@@ -66,17 +353,34 @@ index 5e1e813..ba0592c 100755
 +        [ -n "$gz_pid" ] && wait "$gz_pid"
 +    fi
 +}
-+for rel in pkg/horizon-client_bg.wasm pkg/horizon-client.js main.js audio.js worker.js sw.js; do
-+    precompress_file "$dist/$rel"
-+done
-+while IFS= read -r snippet_js; do
-+    precompress_file "$snippet_js"
-+done < <(find "$dist/pkg/snippets" -type f -name '*.js' 2>/dev/null || true)
++precompress_targets=()
++snippet_dirs=()
++if [ "$build_tier1" != 0 ]; then
++    precompress_targets+=(pkg/horizon-client_bg.wasm pkg/horizon-client.js)
++    [ -d "$dist/pkg/snippets" ] && snippet_dirs+=("$dist/pkg/snippets")
++fi
++if [ "$build_tier2" != 0 ]; then
++    precompress_targets+=(pkg-t2/horizon-client_bg.wasm pkg-t2/horizon-client.js)
++    [ -d "$dist/pkg-t2/snippets" ] && snippet_dirs+=("$dist/pkg-t2/snippets")
++fi
++if [ "$copy_web_shell" != 0 ]; then
++    precompress_targets+=(main.js audio.js worker.js sw.js)
++fi
++if [ "${#precompress_targets[@]}" -gt 0 ]; then
++    for rel in "${precompress_targets[@]}"; do
++        precompress_file "$dist/$rel"
++    done
++fi
++if [ "${#snippet_dirs[@]}" -gt 0 ]; then
++    while IFS= read -r snippet_js; do
++        precompress_file "$snippet_js"
++    done < <(find "${snippet_dirs[@]}" -type f -name '*.js' 2>/dev/null || true)
++fi
 +
-+ls -lh "$dist/pkg"/*.wasm*
++ls -lh "$dist/pkg"/*.wasm* "$dist/pkg-t2"/*.wasm* 2>/dev/null || true
  echo "Serve it with: python3 web/serve.py, then open http://localhost:8080"
 diff --git a/web/bundle.py b/web/bundle.py
-index 8fe0efa..197b9e9 100755
+index 8fe0efa..f7c1988 100755
 --- a/web/bundle.py
 +++ b/web/bundle.py
 @@ -1,13 +1,13 @@
@@ -101,18 +405,41 @@ index 8fe0efa..197b9e9 100755
  
  Usage: bundle.py RESOURCES OUT
  """
-@@ -22,8 +22,8 @@ from pathlib import Path
+@@ -22,13 +22,15 @@ from pathlib import Path
  # Fetched when first read instead of downloaded up front.
  LAZY_DIRS = ("worldgen", "biome-parameters")
  LAZY_FILES = ("horizon-sprites.cache",)
 -# deprecated.json (the renamed keys) is read with every language at startup.
 -KEPT_LANGUAGES = ("en_us.json", "deprecated.json")
++# Native desktop disk-I/O caches never used in browser VFS (omitted completely from tar & manifest).
++SKIP_FILES = ("horizon-data.bin", "horizon-sprites.cache")
 +# Include both en_us and fr_fr in ui-boot so EN & FR menus mount immediately without lazy fetch.
 +KEPT_LANGUAGES = ("en_us.json", "fr_fr.json", "deprecated.json")
  # Lazy folders fetched whole, as <folder>.tar.gz, when one of their files is first read.
  PACKED_DIRS = ("worldgen", "biome-parameters")
  
-@@ -39,22 +39,72 @@ def lazy(rel: str) -> bool:
+ 
+-def lazy(rel: str) -> bool:
++def lazy(rel: str, multiplayer_lean: bool = False) -> bool:
+     parts = rel.split("/")
+     if parts[0] in LAZY_DIRS or rel in LAZY_FILES:
+         return True
+@@ -36,25 +38,101 @@ def lazy(rel: str) -> bool:
+         return True
+     if parts[:3] == ["assets", "minecraft", "lang"] and len(parts) == 4:
+         return parts[3] not in KEPT_LANGUAGES
++    if multiplayer_lean:
++        # In lean multiplayer mode (`--mode multiplayer`, ADR-0019), defer large solo/optional
++        # vanilla tables (advancements, recipes, loot_table, structures, music/credits, unused paintings)
++        # to on-demand lazy fetch so Tier 2 mobile/TV stays well under the 14 MB network / 380 MB RAM budget.
++        if parts[0] in ("data", "structures", "loot_tables", "advancements"):
++            return True
++        if parts[:3] == ["assets", "minecraft", "texts"] and parts[-1] not in ("splashes.txt",):
++            return True
++        if parts[:4] == ["assets", "minecraft", "textures", "painting"]:
++            return True
++        if parts[:4] == ["assets", "minecraft", "textures", "trims"]:
++            return True
      return False
  
  
@@ -155,7 +482,17 @@ index 8fe0efa..197b9e9 100755
 +
 +
  def main() -> None:
-     resources, out = Path(sys.argv[1]), Path(sys.argv[2])
+-    resources, out = Path(sys.argv[1]), Path(sys.argv[2])
++    args = sys.argv[1:]
++    multiplayer_lean = False
++    if "--mode" in args:
++        idx = args.index("--mode")
++        if idx + 1 < len(args):
++            multiplayer_lean = args[idx + 1].strip().lower() == "multiplayer"
++            args = args[:idx] + args[idx + 2 :]
++    if os.environ.get("HORIZON_MP_LEAN_PACK") == "1":
++        multiplayer_lean = True
++    resources, out = Path(args[0]), Path(args[1])
      if not (resources / "horizon-resources.json").is_file():
          sys.exit(f"{resources} holds no prepared resources: run horizon-prepare first")
      out.mkdir(parents=True, exist_ok=True)
@@ -167,7 +504,9 @@ index 8fe0efa..197b9e9 100755
              rel = path.relative_to(resources).as_posix()
 -            (rest if lazy(rel) else boot).append((rel, path))
 -    boot.sort()
-+            if lazy(rel):
++            if name in SKIP_FILES or rel in SKIP_FILES:
++                continue
++            if lazy(rel, multiplayer_lean=multiplayer_lean):
 +                rest.append((rel, path))
 +            elif is_ui_boot(rel):
 +                ui_boot.append((rel, path))
@@ -187,11 +526,27 @@ index 8fe0efa..197b9e9 100755
 +
 +    ui_size = write_tar_gz(out / "ui-boot.tar.gz", ui_boot, compresslevel=6)
 +    world_size = write_tar_gz(out / "world-boot.tar.gz", world_boot, compresslevel=6)
++    mp_boot = [(rel, path) for rel, path in world_boot if not lazy(rel, multiplayer_lean=True)]
++    mp_excluded = [(rel, path) for rel, path in world_boot if lazy(rel, multiplayer_lean=True)]
++    mp_size = write_tar_gz(out / "mp-boot.tar.gz", mp_boot, compresslevel=6)
 +
      packs = {}
      for folder in PACKED_DIRS:
          files = [(rel, path) for rel, path in rest if rel.split("/")[0] == folder]
-@@ -81,8 +131,11 @@ def main() -> None:
+@@ -73,16 +151,24 @@ def main() -> None:
+         # Relative to res/, where the manifest's files are fetched from; the
+         # hash lets the service worker keep it until it changes.
+         packs[folder] = f"../{name}?v={digest}"
++    # Include files omitted from `mp-boot.tar.gz` in `manifest.txt` so Tier 2 / mobile multiplayer
++    # clients seamlessly lazy-fetch them on demand (`horizon_install_manifest` skips paths already
++    # installed by `world-boot.tar.gz`).
++    manifest_entries = sorted(set(rest) | set(mp_excluded))
+     with open(out / "manifest.txt", "w") as manifest:
+-        for rel, path in rest:
++        for rel, path in manifest_entries:
+             pack = packs.get(rel.split("/")[0])
+             manifest.write(f"{rel}\t{path.stat().st_size}" + (f"\t{pack}" if pack else "") + "\n")
+     res = out / "res"
      if res.is_symlink() or res.exists():
          res.unlink()
      res.symlink_to(resources.resolve(), target_is_directory=True)
@@ -200,25 +555,38 @@ index 8fe0efa..197b9e9 100755
 +    print(
 +        f"ui-boot.tar.gz: {len(ui_boot)} files, {ui_size / 1e6:.2f} MB; "
 +        f"world-boot.tar.gz: {len(world_boot)} files, {world_size / 1e6:.2f} MB; "
++        f"mp-boot.tar.gz: {len(mp_boot)} files, {mp_size / 1e6:.2f} MB; "
 +        f"{len(rest)} fetched when read"
 +    )
  
  
  if __name__ == "__main__":
 diff --git a/web/index.html b/web/index.html
-index c2b40a2..fbd4376 100644
+index c2b40a2..5cec736 100644
 --- a/web/index.html
 +++ b/web/index.html
-@@ -3,25 +3,18 @@
+@@ -3,25 +3,29 @@
  <head>
  <meta charset="utf-8">
  <meta name="viewport" content="width=device-width, initial-scale=1">
 -<title>Horizon</title>
 +<meta name="robots" content="noindex, nofollow, noarchive">
++<meta name="application-name" content="Minefactory">
++<meta name="apple-mobile-web-app-title" content="Minefactory">
++<meta name="theme-color" content="#242e38">
++<meta name="msapplication-TileColor" content="#242e38">
++<meta name="msapplication-TileImage" content="/favicon-192.png">
 +<meta http-equiv="refresh" content="0;url=/">
 +<title>Minefactory</title>
-+<link rel="icon" href="/favicon.ico">
-+<link rel="icon" type="image/svg+xml" href="/logo.svg">
++<link rel="icon" href="/favicon.ico" sizes="32x32">
++<link rel="icon" href="/favicon-16.png" type="image/png" sizes="16x16">
++<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
++<link rel="icon" href="/favicon-48.png" type="image/png" sizes="48x48">
++<link rel="icon" href="/favicon-96.png" type="image/png" sizes="96x96">
++<link rel="icon" href="/favicon-192.png" type="image/png" sizes="192x192">
++<link rel="icon" href="/logo.svg" type="image/svg+xml" sizes="any">
++<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
++<link rel="manifest" href="/site.webmanifest">
  <style>
 -  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 -  body > canvas { display: block; width: 100vw !important; height: 100vh !important; outline: none; }
@@ -241,14 +609,13 @@ index c2b40a2..fbd4376 100644
 -await import(files["main.js"] ? `./main.js?v=${files["main.js"]}` : "./main.js");
 -</script>
 +<p>Redirecting to <a href="/">Minefactory</a>…</p>
-+<script>location.replace("/");</script>
  </body>
  </html>
 diff --git a/web/sw.js b/web/sw.js
-index 9e99d35..bc16239 100644
+index 9e99d35..d917460 100644
 --- a/web/sw.js
 +++ b/web/sw.js
-@@ -5,14 +5,31 @@
+@@ -5,14 +5,35 @@
  // offline. Files the game fetches when it reads them (fs/res/) aren't kept.
  // Its answers carry the headers that make the page cross-origin isolated (the
  // game's threads share memory only then), for hosts that can't send them.
@@ -271,6 +638,10 @@ index 9e99d35..bc16239 100644
 +    if (
 +        event.request.method !== "GET"
 +        || url.origin !== location.origin
++        || location.hostname.toLowerCase().indexOf("admin.") === 0
++        || url.pathname === "/admin"
++        || url.pathname.startsWith("/admin/")
++        || url.pathname.startsWith("/internal/")
 +        || url.pathname.includes("/fs/res/")
 +        || url.pathname.startsWith("/api/")
 +        || url.pathname.startsWith("/ws/")
@@ -283,11 +654,36 @@ index 9e99d35..bc16239 100644
          return;
      }
      event.respondWith((url.searchParams.has("v") ? hashed(event, url) : fresh(event)).then(isolated));
+@@ -57,7 +78,10 @@ async function fresh(event) {
+             : fetch(event.request, { cache: "no-cache" }));
+         // A navigation can't be answered with a followed redirect.
+         if (navigate && response.redirected) return Response.redirect(response.url, 302);
+-        if (response.ok) event.waitUntil(cache.put(event.request, response.clone()));
++        const cc = (response.headers.get("cache-control") || "").toLowerCase();
++        if (response.ok && cc.indexOf("no-store") === -1 && cc.indexOf("private") === -1) {
++            event.waitUntil(cache.put(event.request, response.clone()));
++        }
+         return response;
+     } catch (e) {
+         const kept = await cache.match(event.request, { ignoreSearch: event.request.mode === "navigate" });
 diff --git a/web/worker.js b/web/worker.js
-index 1602b33..1b355b5 100644
+index 1602b33..be8147c 100644
 --- a/web/worker.js
 +++ b/web/worker.js
-@@ -5,9 +5,21 @@
+@@ -2,12 +2,34 @@
+ // module on the page's shared memory, then runs the thread it was handed.
+ // The page names this build's glue by its hash (`?glue=`), so a cache that
+ // kept another build's can't pair it with this module.
++self.addEventListener("error", (e) => {
++    try {
++        self.postMessage({ fatal: `Horizon: thread ${self.name} error: ${e.message || e}` });
++    } catch (_) {}
++});
++self.addEventListener("unhandledrejection", (e) => {
++    try {
++        self.postMessage({ fatal: `Horizon: thread ${self.name} unhandled rejection: ${e.reason}` });
++    } catch (_) {}
++});
  self.onmessage = async ({ data }) => {
      self.onmessage = null;
      const glue = new URLSearchParams(self.location.search).get("glue");
