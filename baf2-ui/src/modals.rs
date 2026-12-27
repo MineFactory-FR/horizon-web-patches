@@ -1042,6 +1042,41 @@ fn sort_bench_recipes(
     });
 }
 
+fn is_repair_recipe(rec: &BenchRecipe) -> bool {
+    rec.id.starts_with("repair_")
+}
+
+fn bench_recipe_display_name(fr: bool, is_repair: bool, loc_item_name: &str) -> String {
+    if is_repair {
+        format!(
+            "{} {loc_item_name}",
+            crate::i18n::tr(fr, "Réparer", "Repair")
+        )
+    } else {
+        loc_item_name.to_owned()
+    }
+}
+
+fn matches_bench_search(rec: &BenchRecipe, loc_name_lower: &str, q_low: &str) -> bool {
+    if q_low.is_empty() {
+        return true;
+    }
+    if rec.label.to_lowercase().contains(q_low)
+        || loc_name_lower.contains(q_low)
+        || rec.output_item.to_lowercase().contains(q_low)
+    {
+        return true;
+    }
+    if is_repair_recipe(rec) {
+        return "repair".contains(q_low)
+            || "réparer".contains(q_low)
+            || "reparer".contains(q_low)
+            || "réparation".contains(q_low)
+            || "reparation".contains(q_low);
+    }
+    false
+}
+
 fn render_bench_modal(
     host: &dyn ClientHost,
     draw: &mut dyn DrawContext,
@@ -1101,18 +1136,71 @@ fn render_bench_modal(
     );
 
     // Filter strictly to THIS bench's recipes unlocked at current tier + live search query
+    let is_tool_bench = bench_id == "baf2:tool_bench";
+    if !is_tool_bench {
+        st.bench_repair_tab = false;
+    }
     let eff_tier = st.hud.effective_tier;
     let q_low = st.search_query.to_lowercase();
     let all_recs = recipes_for_bench(&bench_id);
+    let unlocked_repair_count = if is_tool_bench {
+        all_recs
+            .iter()
+            .filter(|r| r.min_tier <= eff_tier && is_repair_recipe(r))
+            .count()
+    } else {
+        0
+    };
+    let unlocked_craft_count = if is_tool_bench {
+        all_recs
+            .iter()
+            .filter(|r| r.min_tier <= eff_tier && !is_repair_recipe(r))
+            .count()
+    } else {
+        0
+    };
+
+    // Tool Bench dedicated stone sub-tabs: `Outils` / `Tools` vs `Réparation` / `Repair`
+    let grid_top_y = if is_tool_bench {
+        let half_tab = ((left_w - 4.0) * 0.5).floor();
+        let tools_lbl = format!("{} ({unlocked_craft_count})", crate::i18n::tr(fr, "Outils", "Tools"));
+        let repair_lbl = format!(
+            "{} ({unlocked_repair_count})",
+            crate::i18n::tr(fr, "Réparation", "Repair")
+        );
+        draw_bx_button(
+            draw,
+            buttons,
+            mouse,
+            [x + 10.0, y + 48.0, half_tab, 15.0],
+            &tools_lbl,
+            if !st.bench_repair_tab { BxButtonStyle::PrimaryBlue } else { BxButtonStyle::Secondary },
+            false,
+            Some(ButtonAction::SetBenchRepairTab(false)),
+        );
+        draw_bx_button(
+            draw,
+            buttons,
+            mouse,
+            [x + 10.0 + half_tab + 4.0, y + 48.0, left_w - half_tab - 4.0, 15.0],
+            &repair_lbl,
+            if st.bench_repair_tab { BxButtonStyle::PrimaryGreen } else { BxButtonStyle::Secondary },
+            false,
+            Some(ButtonAction::SetBenchRepairTab(true)),
+        );
+        y + 67.0
+    } else {
+        y + 49.0
+    };
+
     let mut filtered: Vec<_> = all_recs
         .into_iter()
         .filter(|r| {
+            if is_tool_bench && is_repair_recipe(r) != st.bench_repair_tab {
+                return false;
+            }
             let loc_name = crate::i18n::item_label(host, fr, r.output_item).to_lowercase();
-            r.min_tier <= eff_tier
-                && (q_low.is_empty()
-                    || r.label.to_lowercase().contains(&q_low)
-                    || loc_name.contains(&q_low)
-                    || r.output_item.to_lowercase().contains(&q_low))
+            r.min_tier <= eff_tier && matches_bench_search(r, &loc_name, &q_low)
         })
         .collect();
     sort_bench_recipes(
@@ -1127,7 +1215,7 @@ fn render_bench_modal(
     }
 
     // Left 6-Column Native `#8B8B8B` Scrollable Slot Grid
-    let grid_rect = [x + 10.0, y + 49.0, left_w, (h - 59.0).max(60.0)];
+    let grid_rect = [x + 10.0, grid_top_y, left_w, (y + h - 10.0 - grid_top_y).max(60.0)];
     draw_mc_panel_inset(draw, grid_rect, Some(0xFFA0A0A0), None);
     st.modal_clip_rect = Some(grid_rect);
 
@@ -1180,10 +1268,15 @@ fn render_bench_modal(
         }
 
         draw_item_id(host, draw, rec.output_item, [tile[0] + 4.5, tile[1] + 4.5], 16.0);
+        let repair_rec = is_repair_recipe(rec);
+        if repair_rec {
+            draw.fill([tile[0] + 1.0, tile[1] + 1.0, 8.0, 8.0], BX_CYAN);
+            draw_scaled_text(draw, "+", [tile[0] + 2.5, tile[1] + 1.0], 0.68, BX_STROKE_DARK, true, false);
+        }
         if rec.output_count > 1 {
             draw_scaled_text(draw, &format!("{}", rec.output_count), [tile[0] + 15.0, tile[1] + 16.0], 0.66, BX_TEXT_WHITE, true, true);
         }
-        if need_quest {
+        if need_quest && !repair_rec {
             draw.fill([tile[0] + 16.0, tile[1] + 1.0, 8.0, 8.0], BX_AMBER);
             draw_scaled_text(draw, "!", [tile[0] + 18.5, tile[1] + 1.5], 0.68, BX_STROKE_DARK, true, false);
         }
@@ -1195,14 +1288,26 @@ fn render_bench_modal(
         }
         if hov {
             let loc = crate::i18n::item_label(host, fr, rec.output_item);
-            tooltip = Some(vec![
-                Text::literal(format!("{loc} (×{})", rec.output_count)),
-                Text::literal(if can_craft {
-                    crate::i18n::tr(fr, "Prêt à fabriquer", "Ready to craft")
-                } else {
-                    crate::i18n::tr(fr, "Ingrédients manquants", "Missing ingredients")
-                }),
-            ]);
+            let disp_title = bench_recipe_display_name(fr, repair_rec, &loc);
+            tooltip = Some(if repair_rec {
+                vec![
+                    Text::literal(disp_title),
+                    Text::literal(crate::i18n::tr(
+                        fr,
+                        "Répare 1 exemplaire endommagé (100 %)",
+                        "Repairs 1 damaged item (100%)",
+                    )),
+                ]
+            } else {
+                vec![
+                    Text::literal(format!("{disp_title} (×{})", rec.output_count)),
+                    Text::literal(if can_craft {
+                        crate::i18n::tr(fr, "Prêt à fabriquer", "Ready to craft")
+                    } else {
+                        crate::i18n::tr(fr, "Ingrédients manquants", "Missing ingredients")
+                    }),
+                ]
+            });
         }
     }
     let _ = draw.pop_clip();
@@ -1214,18 +1319,29 @@ fn render_bench_modal(
     draw_mc_panel_inset(draw, dp, Some(MC_BG_INSET), None);
 
     if let Some(rec) = filtered.iter().find(|r| Some(r.id) == st.bench_selected) {
+        let repair_rec = is_repair_recipe(rec);
         let loc_out = crate::i18n::item_label(host, fr, rec.output_item);
+        let disp_out = bench_recipe_display_name(fr, repair_rec, &loc_out);
         draw_mc_slot(draw, [dp[0] + 8.0, dp[1] + 8.0, 24.0, 24.0], None);
         draw_item_id(host, draw, rec.output_item, [dp[0] + 12.0, dp[1] + 12.0], 16.0);
-        draw_scaled_text(draw, &truncate_str(&loc_out, 18), [dp[0] + 36.0, dp[1] + 10.0], 0.88, MC_TEXT_DARK, false, false);
-        let qty_str = format!(
-            "{} {} · {} {}",
-            crate::i18n::tr(fr, "Donne", "Makes"),
-            rec.output_count,
-            crate::i18n::tr(fr, "Palier", "Tier"),
-            tier_short_code(rec.min_tier)
-        );
-        draw_scaled_text(draw, &qty_str, [dp[0] + 36.0, dp[1] + 22.0], 0.72, MC_AMBER_DARK, false, false);
+        draw_scaled_text(draw, &truncate_str(&disp_out, 20), [dp[0] + 36.0, dp[1] + 10.0], 0.86, MC_TEXT_DARK, false, false);
+        let qty_str = if repair_rec {
+            format!(
+                "{} · {} {}",
+                crate::i18n::tr(fr, "Réparation 100 %", "Full Repair"),
+                crate::i18n::tr(fr, "Palier", "Tier"),
+                tier_short_code(rec.min_tier)
+            )
+        } else {
+            format!(
+                "{} {} · {} {}",
+                crate::i18n::tr(fr, "Donne", "Makes"),
+                rec.output_count,
+                crate::i18n::tr(fr, "Palier", "Tier"),
+                tier_short_code(rec.min_tier)
+            )
+        };
+        draw_scaled_text(draw, &qty_str, [dp[0] + 36.0, dp[1] + 22.0], 0.72, if repair_rec { MC_CYAN_DARK } else { MC_AMBER_DARK }, false, false);
 
         draw_mc_divider(draw, dp[0] + 8.0, dp[1] + 36.0, dp[2] - 16.0);
         draw_scaled_text(draw, crate::i18n::tr(fr, "Ingrédients", "Ingredients"), [dp[0] + 8.0, dp[1] + 41.0], 0.76, MC_TEXT_SUB, false, false);
@@ -1259,88 +1375,158 @@ fn render_bench_modal(
         let can_craft = can_execute_bench_craft(&bench_id, max_craftable, open_pos);
         let bpos = open_pos.unwrap_or([0, 0, 0]);
 
-        // Surgical Quantity Selector (`- / [n] / + / MAX`) on existing `#C6C6C6` stone pane (`D-BETA-08`)
-        let qy = dp[1] + dp[3] - 48.0;
-        if max_craftable == 0 {
+        if repair_rec {
             draw_scaled_text(
                 draw,
-                crate::i18n::tr(fr, "Ingrédients manquants", "Missing ingredients"),
-                [dp[0] + 10.0, qy + 4.0],
-                0.72,
-                MC_RED_DARK,
+                crate::i18n::tr(
+                    fr,
+                    "Répare 1 outil endommagé dans votre sac.",
+                    "Repairs 1 damaged item in your bag.",
+                ),
+                [dp[0] + 8.0, dp[1] + dp[3] - 44.0],
+                0.68,
+                MC_TEXT_SUB,
                 false,
                 false,
             );
-        } else {
-            st.bench_times = st.bench_times.clamp(1, max_craftable.max(1));
-            let times = st.bench_times;
-            let qx = dp[0] + 8.0;
-            draw_bx_button(draw, buttons, mouse, [qx, qy, 18.0, 15.0], "-", BxButtonStyle::Secondary, times <= 1, Some(ButtonAction::BenchTimesDelta(-1)));
-            let val_box = [qx + 21.0, qy, 34.0, 15.0];
-            draw_mc_panel_inset(draw, val_box, Some(MC_BG_LIGHT), None);
-            let vt = format!("×{times}");
-            let vtw = scaled_text_width(draw, &vt, 0.74, false);
-            draw_scaled_text(draw, &vt, [val_box[0] + (val_box[2] - vtw) * 0.5, qy + 4.0], 0.74, MC_TEXT_DARK, false, false);
-            draw_bx_button(draw, buttons, mouse, [qx + 58.0, qy, 18.0, 15.0], "+", BxButtonStyle::Secondary, times >= max_craftable, Some(ButtonAction::BenchTimesDelta(1)));
             draw_bx_button(
                 draw,
                 buttons,
                 mouse,
-                [qx + 80.0, qy, (dp[2] - 96.0).max(46.0), 15.0],
-                &format!("MAX {max_craftable}"),
-                BxButtonStyle::Secondary,
-                times >= max_craftable,
-                Some(ButtonAction::BenchTimesMax(max_craftable)),
+                [dp[0] + 8.0, dp[1] + dp[3] - 28.0, dp[2] - 16.0, 20.0],
+                crate::i18n::tr(fr, "Réparer (100 %)", "Repair (100%)"),
+                BxButtonStyle::PrimaryGreen,
+                !can_craft,
+                can_craft.then(|| {
+                    ButtonAction::Send(UiAction::BenchCraft {
+                        pos: bpos,
+                        bench_id,
+                        recipe_id: rec.id.to_owned(),
+                        times: 1,
+                    })
+                }),
+            );
+        } else {
+            // Surgical Quantity Selector (`- / [n] / + / MAX`) on existing `#C6C6C6` stone pane (`D-BETA-08`)
+            let qy = dp[1] + dp[3] - 48.0;
+            if max_craftable == 0 {
+                draw_scaled_text(
+                    draw,
+                    crate::i18n::tr(fr, "Ingrédients manquants", "Missing ingredients"),
+                    [dp[0] + 10.0, qy + 4.0],
+                    0.72,
+                    MC_RED_DARK,
+                    false,
+                    false,
+                );
+            } else {
+                st.bench_times = st.bench_times.clamp(1, max_craftable.max(1));
+                let times = st.bench_times;
+                let qx = dp[0] + 8.0;
+                draw_bx_button(draw, buttons, mouse, [qx, qy, 18.0, 15.0], "-", BxButtonStyle::Secondary, times <= 1, Some(ButtonAction::BenchTimesDelta(-1)));
+                let val_box = [qx + 21.0, qy, 34.0, 15.0];
+                draw_mc_panel_inset(draw, val_box, Some(MC_BG_LIGHT), None);
+                let vt = format!("×{times}");
+                let vtw = scaled_text_width(draw, &vt, 0.74, false);
+                draw_scaled_text(draw, &vt, [val_box[0] + (val_box[2] - vtw) * 0.5, qy + 4.0], 0.74, MC_TEXT_DARK, false, false);
+                draw_bx_button(draw, buttons, mouse, [qx + 58.0, qy, 18.0, 15.0], "+", BxButtonStyle::Secondary, times >= max_craftable, Some(ButtonAction::BenchTimesDelta(1)));
+                draw_bx_button(
+                    draw,
+                    buttons,
+                    mouse,
+                    [qx + 80.0, qy, (dp[2] - 96.0).max(46.0), 15.0],
+                    &format!("MAX {max_craftable}"),
+                    BxButtonStyle::Secondary,
+                    times >= max_craftable,
+                    Some(ButtonAction::BenchTimesMax(max_craftable)),
+                );
+            }
+
+            let craft_times = st.bench_times.clamp(1, max_craftable.max(1));
+            let made_cnt = craft_times * rec.output_count;
+            let craft_lbl = if max_craftable > 0 && made_cnt > 1 {
+                format!("{} ×{made_cnt}", crate::i18n::tr(fr, "Créer", "Craft"))
+            } else {
+                crate::i18n::tr(fr, "Fabriquer", "Craft").to_owned()
+            };
+            // In parentheses, how many items the inventory allows in all.
+            let all_lbl = format!(
+                "{} ({})",
+                crate::i18n::tr(fr, "Tout", "Craft All"),
+                max_craftable * rec.output_count
+            );
+            let half_btn = ((dp[2] - 20.0) * 0.5).floor();
+            draw_bx_button(
+                draw,
+                buttons,
+                mouse,
+                [dp[0] + 8.0, dp[1] + dp[3] - 28.0, half_btn - 6.0, 20.0],
+                &craft_lbl,
+                BxButtonStyle::PrimaryGreen,
+                !can_craft,
+                can_craft.then(|| {
+                    ButtonAction::Send(UiAction::BenchCraft {
+                        pos: bpos,
+                        bench_id: bench_id.clone(),
+                        recipe_id: rec.id.to_owned(),
+                        times: craft_times,
+                    })
+                }),
+            );
+            draw_bx_button(
+                draw,
+                buttons,
+                mouse,
+                [dp[0] + 6.0 + half_btn, dp[1] + dp[3] - 28.0, (dp[2] - 14.0 - half_btn).max(48.0), 20.0],
+                &all_lbl,
+                BxButtonStyle::PrimaryBlue,
+                !can_craft,
+                can_craft.then(|| {
+                    ButtonAction::Send(UiAction::BenchCraft {
+                        pos: bpos,
+                        bench_id,
+                        recipe_id: rec.id.to_owned(),
+                        times: max_craftable.max(1),
+                    })
+                }),
             );
         }
-
-        let craft_times = st.bench_times.clamp(1, max_craftable.max(1));
-        let made_cnt = craft_times * rec.output_count;
-        let craft_lbl = if max_craftable > 0 && made_cnt > 1 {
-            format!("{} ×{made_cnt}", crate::i18n::tr(fr, "Créer", "Craft"))
-        } else {
-            crate::i18n::tr(fr, "Fabriquer", "Craft").to_owned()
-        };
-        // In parentheses, how many items the inventory allows in all.
-        let all_lbl = format!(
-            "{} ({})",
-            crate::i18n::tr(fr, "Tout", "Craft All"),
-            max_craftable * rec.output_count
-        );
-        let half_btn = ((dp[2] - 20.0) * 0.5).floor();
-        draw_bx_button(
+    } else if is_tool_bench && st.bench_repair_tab && q_low.is_empty() {
+        draw_scaled_text(
             draw,
-            buttons,
-            mouse,
-            [dp[0] + 8.0, dp[1] + dp[3] - 28.0, half_btn - 6.0, 20.0],
-            &craft_lbl,
-            BxButtonStyle::PrimaryGreen,
-            !can_craft,
-            can_craft.then(|| {
-                ButtonAction::Send(UiAction::BenchCraft {
-                    pos: bpos,
-                    bench_id: bench_id.clone(),
-                    recipe_id: rec.id.to_owned(),
-                    times: craft_times,
-                })
-            }),
+            crate::i18n::tr(fr, "Réparation d'outils", "Tool Repair"),
+            [dp[0] + 10.0, dp[1] + 16.0],
+            0.84,
+            MC_TEXT_DARK,
+            false,
+            false,
         );
-        draw_bx_button(
+        draw_scaled_text(
             draw,
-            buttons,
-            mouse,
-            [dp[0] + 6.0 + half_btn, dp[1] + dp[3] - 28.0, (dp[2] - 14.0 - half_btn).max(48.0), 20.0],
-            &all_lbl,
-            BxButtonStyle::PrimaryBlue,
-            !can_craft,
-            can_craft.then(|| {
-                ButtonAction::Send(UiAction::BenchCraft {
-                    pos: bpos,
-                    bench_id,
-                    recipe_id: rec.id.to_owned(),
-                    times: max_craftable.max(1),
-                })
-            }),
+            crate::i18n::tr(fr, "Débloquée au Palier 2", "Unlocks at Tier 2"),
+            [dp[0] + 10.0, dp[1] + 34.0],
+            0.74,
+            MC_CYAN_DARK,
+            false,
+            false,
+        );
+        draw_scaled_text(
+            draw,
+            crate::i18n::tr(fr, "(Marteau en Fer + lingot)", "(Iron Hammer + 1 ingot)"),
+            [dp[0] + 10.0, dp[1] + 46.0],
+            0.70,
+            MC_TEXT_SUB,
+            false,
+            false,
+        );
+        draw_scaled_text(
+            draw,
+            crate::i18n::tr(fr, "Palier 4 : Borne de Recharge", "Tier 4: Charging Pad repair"),
+            [dp[0] + 10.0, dp[1] + 64.0],
+            0.70,
+            MC_TEXT_SUB,
+            false,
+            false,
         );
     } else {
         draw_scaled_text(
@@ -2805,6 +2991,32 @@ mod tests {
         assert_eq!(
             max_craftable_batches(&[("minecraft:iron_ingot", 1)], &inv),
             MAX_CRAFT_TIMES
+        );
+    }
+
+    #[test]
+    fn tool_bench_repair_recipes_separate_cleanly_and_match_bilingual_search() {
+        let recs = recipes_for_bench("baf2:tool_bench");
+        let repair_recs: Vec<_> = recs.iter().copied().filter(|r| is_repair_recipe(r)).collect();
+        let craft_recs: Vec<_> = recs.iter().copied().filter(|r| !is_repair_recipe(r)).collect();
+        assert_eq!(repair_recs.len(), 15);
+        assert_eq!(craft_recs.len(), 26);
+
+        let hammer_repair = repair_recs
+            .iter()
+            .find(|r| r.id == "repair_iron_hammer")
+            .expect("repair_iron_hammer");
+        assert!(matches_bench_search(hammer_repair, "iron hammer", "repair"));
+        assert!(matches_bench_search(hammer_repair, "iron hammer", "répar"));
+        assert!(matches_bench_search(hammer_repair, "iron hammer", "repar"));
+        assert!(matches_bench_search(hammer_repair, "iron hammer", "hammer"));
+        assert_eq!(
+            bench_recipe_display_name(false, true, "Iron Hammer"),
+            "Repair Iron Hammer"
+        );
+        assert_eq!(
+            bench_recipe_display_name(true, true, "Marteau en Fer"),
+            "Réparer Marteau en Fer"
         );
     }
 }

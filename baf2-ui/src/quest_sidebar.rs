@@ -245,9 +245,18 @@ pub fn sidebar_rect(sw: f32, sh: f32) -> [f32; 4] {
     } else {
         (0.0, 0.0)
     };
+    let avail_h = (sh - my * 2.0).max(120.0);
     let w = sidebar_width(sw - mx * 2.0);
-    let h = (sh - my * 2.0).max(120.0).floor();
     let x = (sw - mx - w).floor();
+    // On narrow/portrait viewports where the right sidebar overlaps the centered vanilla hotbar
+    // (`sw/2 + 91px` + 2px margin) and there is sufficient vertical height (`>= 300` GUI px),
+    // stop above the hearts/hunger/hotbar strip (`44` GUI px) so no hotbar slot is ever masked.
+    let hotbar_clearance = if x < sw * 0.5 + 93.0 && avail_h >= 300.0 {
+        44.0
+    } else {
+        0.0
+    };
+    let h = (avail_h - hotbar_clearance).max(120.0).floor();
     [x, my, w, h]
 }
 
@@ -2660,6 +2669,20 @@ mod tests {
         assert_eq!(r1080[2], 224.0);
         assert_eq!(r1080[3], 360.0);
         assert_eq!(r1080[0], 416.0);
+    }
+
+    #[test]
+    fn sidebar_clears_hotbar_on_narrow_portrait_viewports() {
+        // 947x1346 portrait viewport (guiScale=3 => sw=316, sh=449; guiScale=2 => sw=473.5, sh=673)
+        for (sw, sh) in [(316.0_f32, 449.0_f32), (473.5_f32, 673.0_f32)] {
+            let r = sidebar_rect(sw, sh);
+            assert!(r[0] < sw * 0.5 + 93.0, "expected hotbar horizontal overlap for {sw}x{sh}");
+            assert!(
+                r[1] + r[3] <= sh - 44.0 + 0.5,
+                "sidebar bottom {} must stay above hotbar on {sw}x{sh}",
+                r[1] + r[3]
+            );
+        }
     }
 
     #[test]

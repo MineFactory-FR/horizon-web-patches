@@ -348,6 +348,7 @@ pub enum ButtonAction {
     BenchTimesDelta(i32),
     BenchTimesMax(u32),
     ToggleBenchReadyFirst,
+    SetBenchRepairTab(bool),
     FocusSearch,
     ClearSearch,
     TerminalCategory(u8),
@@ -457,6 +458,7 @@ pub struct ClientUiState {
     pub bench_selected: Option<&'static str>,
     pub bench_times: u32,
     pub bench_ready_first: bool,
+    pub bench_repair_tab: bool,
     pub search_query: String,
     pub search_focused: bool,
     pub modal_scroll: f32,
@@ -572,6 +574,7 @@ impl Default for ClientUiState {
             bench_selected: None,
             bench_times: 1,
             bench_ready_first: true,
+            bench_repair_tab: false,
             search_query: String::new(),
             search_focused: false,
             modal_scroll: 0.0,
@@ -716,6 +719,7 @@ impl IPayloadHandler for ClientSyncHandler {
                 horizon_os::set_mod_text_input_active(false);
                 st.bench_selected = None;
                 st.bench_times = 1;
+                st.bench_repair_tab = false;
                 st.terminal_selected = 0;
                 st.flash_rect = None;
                 st.focused_button_idx = None;
@@ -3135,6 +3139,7 @@ fn apply_button_action(st: &mut ClientUiState, action: ButtonAction) {
             st.active_bench_id = bid;
             st.bench_selected = None;
             st.bench_times = 1;
+            st.bench_repair_tab = false;
             st.modal_scroll = 0.0;
         }
         ButtonAction::SelectBenchRecipe(id) => {
@@ -3153,6 +3158,12 @@ fn apply_button_action(st: &mut ClientUiState, action: ButtonAction) {
         }
         ButtonAction::ToggleBenchReadyFirst => {
             st.bench_ready_first = !st.bench_ready_first;
+            st.bench_selected = None;
+            st.bench_times = 1;
+            st.modal_scroll = 0.0;
+        }
+        ButtonAction::SetBenchRepairTab(repair) => {
+            st.bench_repair_tab = repair;
             st.bench_selected = None;
             st.bench_times = 1;
             st.modal_scroll = 0.0;
