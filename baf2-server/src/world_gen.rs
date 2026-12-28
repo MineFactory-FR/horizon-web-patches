@@ -12,7 +12,8 @@
 use crate::island_store::SlotCoord;
 use horizon_baf2_proto::{ISLAND_BUILD_MIN_Y, MAX_CORE_TIER, island_radius_for_tier};
 use mod_api::{
-    BlockUpdateFlags, ChunkRequestTicket, ChunkTicketState, LevelRef, ServerHost, TicketController,
+    BlockUpdateFlags, ChunkRequestTicket, ChunkTicketState, LevelRef, ServerHost,
+    TicketController,
 };
 
 pub const FRESH_ISLAND_INDEX: u8 = 0;
@@ -45,7 +46,9 @@ fn place(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], state_str: &
         log::warn!("baf2 world_gen: unknown block state '{state_str}'");
         return false;
     };
-    let flags = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE;
+    let flags = BlockUpdateFlags::CLIENTS
+        | BlockUpdateFlags::KNOWN_SHAPE
+        | BlockUpdateFlags::SKIP_BLOCK_ENTITY_SIDE_EFFECTS;
     match level.set_block(host, pos, state, flags) {
         Ok(_) => true,
         Err(err) => {
@@ -71,174 +74,315 @@ fn place_if_air(host: &mut dyn ServerHost, level: LevelRef, pos: [i32; 3], state
     place(host, level, pos, state_str)
 }
 
-fn is_core_monument_material(block_id: &str) -> bool {
-    matches!(
-        block_id,
-        "minecraft:air"
-            | "minecraft:cave_air"
-            | "minecraft:void_air"
-            | "minecraft:smooth_stone"
-            | "minecraft:polished_andesite"
-            | "minecraft:quartz_block"
-            | "minecraft:copper_block"
-            | "minecraft:iron_block"
-            | "minecraft:gold_block"
-            | "minecraft:sea_lantern"
-            | "minecraft:lantern"
-            | "minecraft:diorite_wall"
-            | "minecraft:polished_deepslate"
-            | "minecraft:amethyst_block"
-            | "minecraft:beacon"
-            | "minecraft:cyan_stained_glass"
-            | "minecraft:lime_stained_glass"
-            | "minecraft:white_stained_glass"
-            | "baf2:uranium_glass"
-            | "baf2:glow_lamp"
-            | "baf2:homestead_core"
-    )
+/// Lossless record of a player block safely shifted out of the Core `3x3` monument envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelocatedBlock {
+    pub block_id: String,
+    pub src: [i32; 3],
+    pub dst: [i32; 3],
 }
 
-fn place_monument_block(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    pos: [i32; 3],
-    state_str: &str,
-) {
-    let safe = level
-        .block(&*host, pos)
-        .is_none_or(|k| is_core_monument_material(&k.id(&*host)));
-    if safe {
-        place(host, level, pos, state_str);
+fn is_air_block_id(block_id: &str) -> bool {
+    matches!(block_id, "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air")
+}
+
+mod relocation;
+pub(crate) use relocation::plan_growth;
+
+/// Visual Era theme for the dedicated `baf2:core_*` monument blocks across Tiers 1..15.
+pub fn core_monument_era(tier: u32) -> &'static str {
+    match tier.clamp(1, MAX_CORE_TIER) {
+        1..=5 => "industry",
+        6..=10 => "starwright",
+        11..=14 => "atomic",
+        _ => "nova",
     }
 }
 
-/// Evolves the physical size, posture, glowing crown, and native blockstate texture
-/// (`baf2:homestead_core[tier=t1..t15]`) of an island's Homestead Core at `origin` without ever
-/// overwriting player-built machines or blocking the 4 clickable cardinal sides of the Core!
-pub fn evolve_homestead_core_at(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    origin: [i32; 3],
-    tier: u32,
-) {
-    let t = tier.clamp(1, MAX_CORE_TIER);
-    let [ox, oy, oz] = origin;
-    let core_state = format!("baf2:homestead_core[tier=t{t}]");
-    place(host, level, [ox, oy + 1, oz], &core_state);
+// Static Graine de lumière geometry compiled with the pack. No display entity, custom mesh
+// update or block search is required while an island is idle.
+include!("core_shapes.rs");
 
-    // Map 15 tiers cleanly into 6 escalating architectural monument classes
-    let arch_stage = match t {
-        1 => 1,
-        2 => 2,
-        3 => 3,
+const CORNERS: [(i32, i32, &str); 4] = [(-1, -1, "nw"), (1, -1, "ne"), (1, 1, "se"), (-1, 1, "sw")];
+
+/// Highest relative block offset (`dy`) occupied by the Homestead Core monument at `tier`.
+/// Used to float the 3D Core telemetry hologram cleanly above the Spire crown without clipping.
+pub fn core_monument_top_dy(tier: u32) -> i32 {
+    TOP[tier.clamp(1, MAX_CORE_TIER) as usize - 1]
+}
+
+fn finish_core(
+    t: u32,
+    silhouette: u32,
+    mut out: Vec<([i32; 3], String)>,
+) -> Vec<([i32; 3], String)> {
+    let era = core_monument_era(silhouette);
+    if silhouette >= 2 {
+        for (x, z, corner) in CORNERS {
+            out.push((
+                [x, 1, z],
+                format!("baf2:core_pylon[era={era},part=base,corner={corner}]"),
+            ));
+        }
+    }
+    for &([x, y, z], part) in RIBS[silhouette as usize - 1] {
+        out.push((
+            [x.into(), y.into(), z.into()],
+            format!("baf2:core_spire[era={era},part=g{part}]"),
+        ));
+    }
+    out.push(([0, 1, 0], format!("baf2:homestead_core[tier=t{t}]")));
+    out
+}
+
+fn core_floor(t: u32) -> Vec<([i32; 3], String)> {
+    let era = core_monument_era(t);
+    let mut out = Vec::with_capacity(59);
+    for (x, z, part) in [
+        (0, 0, "center"),
+        (0, -1, "edge_n"),
+        (1, 0, "edge_e"),
+        (0, 1, "edge_s"),
+        (-1, 0, "edge_w"),
+        (-1, -1, "corner_nw"),
+        (1, -1, "corner_ne"),
+        (1, 1, "corner_se"),
+        (-1, 1, "corner_sw"),
+    ] {
+        out.push((
+            [x, 0, z],
+            format!("baf2:core_plinth[era={era},part={part}]"),
+        ));
+    }
+    out
+}
+
+/// Deterministic relative `[dx, dy, dz] -> blockstate` layout of the entire Homestead Core
+/// Graine de lumière monument for `tier ∈ 1..=15`. Strictly uses dedicated non-craftable
+/// `baf2:core_*` blocks within `[-1..=1, 0..=6, -1..=1]`, keeping all 4 cardinal conveyor sides open.
+pub fn core_monument_layout(tier: u32) -> Vec<([i32; 3], String)> {
+    let t = tier.clamp(1, MAX_CORE_TIER);
+    finish_core(t, t, core_floor(t))
+}
+
+type Coords = [i32; 3];
+type CoreCells = std::collections::BTreeMap<Coords, String>;
+
+/// Recognize a legacy vanilla monument only as a complete, tier-specific set. The previous
+/// material whitelist also matched common player building stock (gold, quartz, beacons).
+fn legacy_pattern(tier: u32) -> CoreCells {
+    let t = match tier {
+        1..=3 => tier,
         4..=5 => 4,
         6..=10 => 5,
         _ => 6,
     };
-
-    // 1. Evolving 3x3 inlaid floor plinth at `y = oy`
-    let (plinth_edge, plinth_corner) = match arch_stage {
-        1 => ("minecraft:smooth_stone", "minecraft:polished_andesite"),
-        2 => ("minecraft:polished_andesite", "minecraft:copper_block"),
-        3 => ("minecraft:quartz_block", "minecraft:iron_block"),
-        4 => ("minecraft:polished_deepslate", "baf2:voltite_block"),
-        5 => ("minecraft:polished_deepslate", "minecraft:gold_block"),
-        _ => ("minecraft:quartz_block", "baf2:glow_lamp"),
+    let (middle, edge, corner) = match t {
+        1 => (
+            "minecraft:polished_andesite",
+            "minecraft:smooth_stone",
+            "minecraft:polished_andesite",
+        ),
+        2 => (
+            "minecraft:polished_andesite",
+            "minecraft:polished_andesite",
+            "minecraft:copper_block",
+        ),
+        3 => (
+            "minecraft:quartz_block",
+            "minecraft:quartz_block",
+            "minecraft:iron_block",
+        ),
+        4 => (
+            "minecraft:quartz_block",
+            "minecraft:polished_deepslate",
+            "baf2:voltite_block",
+        ),
+        5 => (
+            "minecraft:sea_lantern",
+            "minecraft:polished_deepslate",
+            "minecraft:gold_block",
+        ),
+        _ => (
+            "minecraft:sea_lantern",
+            "minecraft:quartz_block",
+            "baf2:glow_lamp",
+        ),
     };
-    for dx in -1i32..=1 {
-        for dz in -1i32..=1 {
-            if dx == 0 && dz == 0 {
-                let under = if arch_stage >= 5 {
-                    "minecraft:sea_lantern"
-                } else if arch_stage >= 3 {
-                    "minecraft:quartz_block"
-                } else {
-                    "minecraft:polished_andesite"
-                };
-                place_monument_block(host, level, [ox, oy, oz], under);
-            } else if dx.abs() == 1 && dz.abs() == 1 {
-                place_monument_block(host, level, [ox + dx, oy, oz + dz], plinth_corner);
-            } else {
-                place_monument_block(host, level, [ox + dx, oy, oz + dz], plinth_edge);
-            }
+    let glass = if tier == 15 {
+        "minecraft:white_stained_glass"
+    } else {
+        "baf2:uranium_glass"
+    };
+    let (legs, shaft): (&[&str], &[&str]) = match t {
+        1 => (&[], &[]),
+        2 => (&["minecraft:diorite_wall"], &["minecraft:lantern"]),
+        3 => (
+            &["minecraft:diorite_wall", "minecraft:lantern"],
+            &["minecraft:quartz_block", "minecraft:sea_lantern"],
+        ),
+        4 => (
+            &[
+                "minecraft:diorite_wall",
+                "minecraft:diorite_wall",
+                "baf2:voltite_block",
+            ],
+            &[
+                "minecraft:cyan_stained_glass",
+                "minecraft:sea_lantern",
+                "baf2:voltite_block",
+            ],
+        ),
+        5 => (
+            &[
+                "minecraft:diorite_wall",
+                "minecraft:gold_block",
+                "minecraft:sea_lantern",
+                "minecraft:polished_deepslate",
+            ],
+            &[
+                "minecraft:white_stained_glass",
+                "minecraft:gold_block",
+                "minecraft:sea_lantern",
+                "minecraft:beacon",
+            ],
+        ),
+        _ => (
+            &[
+                "minecraft:quartz_block",
+                glass,
+                "minecraft:gold_block",
+                "baf2:glow_lamp",
+            ],
+            &[
+                glass,
+                "baf2:glow_lamp",
+                "minecraft:gold_block",
+                "minecraft:beacon",
+                "minecraft:sea_lantern",
+            ],
+        ),
+    };
+    let mut out = CoreCells::new();
+    out.insert([0, 0, 0], middle.into());
+    for (x, z, _) in CORNERS {
+        out.insert([x, 0, z], corner.into());
+        for (i, id) in legs.iter().enumerate() {
+            out.insert([x, i as i32 + 1, z], (*id).into());
         }
     }
+    for (x, z) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+        out.insert([x, 0, z], edge.into());
+        if t == 6 {
+            out.insert([x, 4, z], "minecraft:gold_block".into());
+        }
+    }
+    for (i, id) in shaft.iter().enumerate() {
+        out.insert([0, i as i32 + 2, 0], (*id).into());
+    }
+    out
+}
 
-    // 2. Evolving 3D posture & overhead spire (all 4 cardinal faces at y = oy+1 stay 100% open & clickable!)
-    for dy in 2..=6 {
+/// A generated legacy beacon includes only an empty `components` compound and `Levels: 0`.
+/// Treat additional data, configured powers, or a missing block entity as player-owned.
+fn default_beacon(tag: &mod_api::Compound) -> bool {
+    let mut tag = tag.clone();
+    for key in ["id", "x", "y", "z"] {
+        tag.remove(&key.into());
+    }
+    if let Some(value) = tag.remove(&"components".into())
+        && !matches!(value, mod_api::Tag::Compound(c) if c.is_empty())
+    {
+        return false;
+    }
+    if let Some(value) = tag.remove(&"Levels".into())
+        && !matches!(value, mod_api::Tag::Int(0))
+    {
+        return false;
+    }
+    tag.is_empty()
+}
+
+fn matched_legacy_cells(cells: &CoreCells, previous: Option<u32>) -> CoreCells {
+    if let Some(prev @ 1..=MAX_CORE_TIER) = previous
+        && cells
+            .get(&[0, 1, 0])
+            .is_some_and(|id| id == "baf2:homestead_core")
+        && cells
+            .get(&[0, 0, 0])
+            .is_some_and(|id| id != "baf2:core_plinth")
+    {
+        let pattern = legacy_pattern(prev);
+        if pattern.iter().all(|(p, id)| cells.get(p) == Some(id)) {
+            return pattern;
+        }
+    }
+    CoreCells::new()
+}
+
+fn plan_core(cells: &CoreCells, previous: Option<u32>, tier: u32) -> Option<(u32, CoreCells)> {
+    let t = tier.clamp(1, MAX_CORE_TIER);
+    let old = matched_legacy_cells(cells, previous);
+    let can_place = |p: &Coords| {
+        cells.get(p).is_some_and(|id| {
+            is_air_block_id(id)
+                || horizon_baf2_proto::is_core_monument_block(id)
+                || old.contains_key(p)
+        })
+    };
+    if !can_place(&[0, 1, 0]) {
+        return None;
+    }
+    // Fit the tallest complete shape. After hardened relocation, `actual == t` unless a player
+    // block could not be safely relocated (boxed-in island or unreadable BlockEntity), in which
+    // case this fallback guarantees zero overwrites and zero player item loss.
+    let actual = (1..=t).rev().find(|&v| {
+        (v < 2 || CORNERS.iter().all(|&(x, z, _)| can_place(&[x, 1, z])))
+            && RIBS[v as usize - 1]
+                .iter()
+                .all(|&([x, y, z], _)| can_place(&[x.into(), y.into(), z.into()]))
+    })?;
+    let mut plan: CoreCells = finish_core(t, actual, core_floor(t))
+        .into_iter()
+        .filter(|(p, _)| can_place(p))
+        .collect();
+    for (&p, id) in cells {
+        if horizon_baf2_proto::is_core_monument_block(id) || old.contains_key(&p) {
+            plan.entry(p).or_insert_with(|| "minecraft:air".to_owned());
+        }
+    }
+    Some((actual, plan))
+}
+
+fn snapshot_core_cells(
+    host: &dyn ServerHost,
+    level: LevelRef,
+    origin: Coords,
+) -> Option<CoreCells> {
+    let mut cells = CoreCells::new();
+    for dy in 0..=6 {
         for dx in -1i32..=1 {
             for dz in -1i32..=1 {
-                place_monument_block(host, level, [ox + dx, oy + dy, oz + dz], "minecraft:air");
+                if dy == 1 && dx.abs() + dz.abs() == 1 {
+                    continue;
+                }
+                let at = [dx, dy, dz];
+                let p = [origin[0] + dx, origin[1] + dy, origin[2] + dz];
+                let mut id = level.block(host, p)?.id(host);
+                if id == "minecraft:beacon" {
+                    let vanilla = host
+                        .block_entity(level, p)
+                        .and_then(|b| b.data(host))
+                        .is_some_and(|tag| default_beacon(&tag));
+                    if !vanilla {
+                        id = "reserved".into();
+                    }
+                }
+                cells.insert(at, id);
             }
         }
     }
-
-    match arch_stage {
-        1 => {
-            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                place_monument_block(host, level, [ox + dx, oy + 1, oz + dz], "minecraft:air");
-            }
-        }
-        2 => {
-            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                place_monument_block(host, level, [ox + dx, oy + 1, oz + dz], "minecraft:diorite_wall");
-            }
-            place_monument_block(host, level, [ox, oy + 2, oz], "minecraft:lantern");
-        }
-        3 => {
-            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                place_monument_block(host, level, [ox + dx, oy + 1, oz + dz], "minecraft:diorite_wall");
-                place_monument_block(host, level, [ox + dx, oy + 2, oz + dz], "minecraft:lantern");
-            }
-            place_monument_block(host, level, [ox, oy + 2, oz], "minecraft:quartz_block");
-            place_monument_block(host, level, [ox, oy + 3, oz], "minecraft:sea_lantern");
-        }
-        4 => {
-            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                place_monument_block(host, level, [ox + dx, oy + 1, oz + dz], "minecraft:diorite_wall");
-                place_monument_block(host, level, [ox + dx, oy + 2, oz + dz], "minecraft:diorite_wall");
-                place_monument_block(host, level, [ox + dx, oy + 3, oz + dz], "baf2:voltite_block");
-            }
-            place_monument_block(host, level, [ox, oy + 2, oz], "minecraft:cyan_stained_glass");
-            place_monument_block(host, level, [ox, oy + 3, oz], "minecraft:sea_lantern");
-            place_monument_block(host, level, [ox, oy + 4, oz], "baf2:voltite_block");
-        }
-        5 => {
-            // Starwright S1-S5 Golden Spire
-            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                place_monument_block(host, level, [ox + dx, oy + 1, oz + dz], "minecraft:diorite_wall");
-                place_monument_block(host, level, [ox + dx, oy + 2, oz + dz], "minecraft:gold_block");
-                place_monument_block(host, level, [ox + dx, oy + 3, oz + dz], "minecraft:sea_lantern");
-                place_monument_block(host, level, [ox + dx, oy + 4, oz + dz], "minecraft:polished_deepslate");
-            }
-            place_monument_block(host, level, [ox, oy + 2, oz], "minecraft:white_stained_glass");
-            place_monument_block(host, level, [ox, oy + 3, oz], "minecraft:gold_block");
-            place_monument_block(host, level, [ox, oy + 4, oz], "minecraft:sea_lantern");
-            place_monument_block(host, level, [ox, oy + 5, oz], "minecraft:beacon");
-        }
-        _ => {
-            // Atomic A1-A5 Grand Nova Monument
-            let glass = if t >= 15 {
-                "minecraft:white_stained_glass"
-            } else {
-                "baf2:uranium_glass"
-            };
-            for (dx, dz) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                place_monument_block(host, level, [ox + dx, oy + 1, oz + dz], "minecraft:quartz_block");
-                place_monument_block(host, level, [ox + dx, oy + 2, oz + dz], glass);
-                place_monument_block(host, level, [ox + dx, oy + 3, oz + dz], "minecraft:gold_block");
-                place_monument_block(host, level, [ox + dx, oy + 4, oz + dz], "baf2:glow_lamp");
-            }
-            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                place_monument_block(host, level, [ox + dx, oy + 4, oz + dz], "minecraft:gold_block");
-            }
-            place_monument_block(host, level, [ox, oy + 2, oz], glass);
-            place_monument_block(host, level, [ox, oy + 3, oz], "baf2:glow_lamp");
-            place_monument_block(host, level, [ox, oy + 4, oz], "minecraft:gold_block");
-            place_monument_block(host, level, [ox, oy + 5, oz], "minecraft:beacon");
-            place_monument_block(host, level, [ox, oy + 6, oz], "minecraft:sea_lantern");
-        }
-    }
+    Some(cells)
 }
 
 /// Octagonal chamfer threshold for a given island radius `r`.
@@ -459,7 +603,7 @@ pub fn step_expansion_job(
                 }
             }
         }
-        // Also ensure anchor chunk is ready for `evolve_homestead_core_at`!
+        // Also ensure anchor chunk is ready for `plan_growth`!
         let anchor_cp = [ox.div_euclid(16), oz.div_euclid(16)];
         if !wanted_chunks.contains(&anchor_cp) {
             wanted_chunks.push(anchor_cp);
@@ -534,7 +678,6 @@ pub fn step_expansion_job(
         let _ = t.release(host);
     }
 
-    evolve_homestead_core_at(host, level, [ox, oy, oz], job.target_tier);
     let diam = horizon_baf2_proto::island_diameter_for_tier(job.target_tier);
     log::info!(
         "baf2_engine: Island {} on slot ({},{}) physically expanded to Tier {} ({diam}x{diam}, radius={to_r})!",
@@ -673,10 +816,19 @@ pub fn provision_island_at_origin(host: &mut dyn ServerHost, level: LevelRef, or
     }
 
     // --- AUTHENTIC 0% STARTER ELEMENTS (ZERO PRE-BUILT FACTORY MACHINES!) ---
-    place(host, level, [ox, oy + 1, oz], "baf2:homestead_core");
-    place(host, level, [ox - 2, oy + 1, oz - 2], "minecraft:crafting_table");
-    place(host, level, [ox - 1, oy + 1, oz - 2], "minecraft:chest");
-    place(host, level, [ox + 2, oy + 1, oz - 2], "baf2:drop_pad");
+    for ([dx, dy, dz], state) in core_monument_layout(1) {
+        if !place(host, level, [ox + dx, oy + dy, oz + dz], &state) {
+            return false;
+        }
+    }
+    place(host, level, [ox - 4, oy + 1, oz - 5], "minecraft:crafting_table");
+    place(
+        host,
+        level,
+        [ox - 3, oy + 1, oz - 5],
+        "minecraft:chest[facing=south,type=single,waterlogged=false]",
+    );
+    place(host, level, [ox + 7, oy + 1, oz], "baf2:drop_pad");
 
     // --- STARTER INFINITE DEPOSITS (right inside reach for Phase 1!) ---
     place(host, level, [ox - 5, oy, oz + 2], "baf2:stone_deposit");
@@ -781,7 +933,11 @@ pub fn provision_all_sandbox_at(
     }
 
     // === 1. CENTRAL COMMAND HUB (Tier 15 Atomic 5: Nova Core Monument!) ===
-    evolve_homestead_core_at(host, level, [ox, oy, oz], 15);
+    for ([dx, dy, dz], state) in core_monument_layout(15) {
+        if !place(host, level, [ox + dx, oy + dy, oz + dz], &state) {
+            return false;
+        }
+    }
     place(host, level, [ox - 4, oy + 1, oz - 3], "minecraft:crafting_table");
     place(host, level, [ox - 3, oy + 1, oz - 3], "minecraft:chest");
     place(host, level, [ox - 2, oy + 1, oz - 3], "minecraft:furnace[facing=south]");
@@ -1067,5 +1223,136 @@ mod tests {
 
         rt.island_progress.get_mut("isl").unwrap().expanded_tier = 7;
         assert!(crate::owed_expansion(&rt).is_none(), "the ground is there");
+    }
+
+    #[test]
+    fn distinct_shapes_without_center_or_era() {
+        let mut seen = std::collections::HashSet::new();
+        for t in 1..=15 {
+            let v = core_monument_layout(t);
+            let mut points = std::collections::HashSet::new();
+            let mut shape = Vec::new();
+            for (p, s) in &v {
+                let [x, y, z] = *p;
+                assert!(points.insert(p));
+                assert!(x.abs() <= 1 && z.abs() <= 1 && (0..=6).contains(&y));
+                assert!(!(x.abs() + z.abs() == 1 && y == 1));
+                assert!(horizon_baf2_proto::is_core_monument_block(
+                    s.split('[').next().unwrap()
+                ));
+                if y > 0 && *p != [0, 1, 0] {
+                    shape.push((*p, s.split("part=").last().unwrap().to_string()));
+                }
+            }
+            assert_eq!(
+                v.iter().map(|(p, _)| p[1]).max().unwrap(),
+                core_monument_top_dy(t)
+            );
+            assert!(seen.insert(shape), "duplicate silhouette at tier {t}");
+            assert!(v.len() <= 59);
+        }
+    }
+
+    fn base_cells() -> CoreCells {
+        let mut cells = CoreCells::new();
+        for y in 0..=6 {
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    cells.insert([x, y, z], "minecraft:air".to_owned());
+                }
+            }
+        }
+        cells.insert([0, 1, 0], "baf2:homestead_core".to_owned());
+        cells
+    }
+
+    #[test]
+    fn fallback_plan_core_never_overwrites_unrelocated_player_blocks() {
+        for id in [
+            "minecraft:gold_block",
+            "minecraft:chest",
+            "baf2:conveyor_belt",
+            "baf2:smelter",
+            "baf2:voltite_block",
+            "minecraft:beacon",
+        ] {
+            for y in 0..=6 {
+                for x in -1..=1 {
+                    for z in -1..=1 {
+                        let mut cells = base_cells();
+                        let p = [x, y, z];
+                        cells.insert(p, id.to_owned());
+                        let result = plan_core(&cells, Some(15), 15);
+                        if p == [0, 1, 0] {
+                            assert!(result.is_none());
+                            continue;
+                        }
+                        let (shape, edits) = result.unwrap();
+                        assert!(shape <= 15);
+                        assert!(!edits.contains_key(&p));
+                        assert_eq!(edits[&[0, 1, 0]], "baf2:homestead_core[tier=t15]");
+                    }
+                }
+            }
+        }
+        let mut cells = base_cells();
+        cells.insert([0, 0, 0], "minecraft:polished_andesite".into());
+        cells.insert([1, 5, 0], "minecraft:gold_block".into());
+        let (_, plan) = plan_core(&cells, Some(1), 1).unwrap();
+        assert!(!plan.contains_key(&[1, 5, 0]));
+        assert!(!plan.contains_key(&[0, 0, 0]));
+    }
+
+    #[test]
+    fn legacy_upgrade_needs_the_entire_previous_pattern_and_never_uses_spare_materials() {
+        for t in 1..=15 {
+            let mut cells = base_cells();
+            let expected = legacy_pattern(t);
+            cells.extend(expected.clone());
+            cells.insert([1, 5, 0], "minecraft:gold_block".into());
+            let (actual, plan) = plan_core(&cells, Some(t), 1).unwrap();
+            assert_eq!(actual, 1);
+            assert!(expected.keys().all(|p| plan.contains_key(p)));
+            assert!(!plan.contains_key(&[1, 5, 0]));
+            cells.insert([1, 0, 1], "minecraft:chest".into());
+            let (_, plan) = plan_core(&cells, Some(t), 1).unwrap();
+            assert!(expected.keys().all(|p| !plan.contains_key(p)));
+        }
+    }
+
+    #[test]
+    fn core_pulse_is_short_monotonic_and_keeps_a_bounded_budget() {
+        for t in 1..=15 {
+            let samples: Vec<_> = (0..60)
+                .filter_map(|s| crate::core_light_step(t, s))
+                .collect();
+            assert_eq!(samples.len(), 9);
+            assert!(samples.windows(2).all(|w| w[0].0 < w[1].0));
+            assert_eq!(samples.iter().filter(|s| s.2).count(), 1);
+            assert!(samples.last().unwrap().2);
+            assert!(
+                samples
+                    .iter()
+                    .all(|s| s.0 <= core_monument_top_dy(t) as f64 + 1.0)
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_beacons_allow_empty_components_only() {
+        let mut data = mod_api::Compound::new();
+        data.insert("Levels".into(), mod_api::Tag::Int(0));
+        data.insert(
+            "components".into(),
+            mod_api::Tag::Compound(mod_api::Compound::new()),
+        );
+        assert!(default_beacon(&data));
+        data.insert("primary_effect".into(), mod_api::Tag::Int(3));
+        assert!(!default_beacon(&data));
+        data.remove(&"primary_effect".into());
+        let mut named = mod_api::Compound::new();
+        named.insert("custom".into(), mod_api::Tag::Int(1));
+        data.insert("components".into(), mod_api::Tag::Compound(named));
+        assert!(!default_beacon(&data));
     }
 }

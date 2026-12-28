@@ -292,10 +292,13 @@ impl Baf2Engine {
             if self.admin_lab.is_invited_guest(uuid) {
                 return None;
             }
-            let zone = self
+            let mut zone = self
                 .staff
                 .current_lab_zone(uuid)
                 .unwrap_or(horizon_baf2_proto::AdminLabZone::Hub);
+            if zone == horizon_baf2_proto::AdminLabZone::Hub && admin_lab_qa::is_in_qa_zone(pos) {
+                zone = horizon_baf2_proto::AdminLabZone::QaShowroom;
+            }
             let safe_pos = player_location::sanitize_admin_lab_pos(pos, zone);
             return Some(world_db::PlayerLastLocation {
                 player_uuid: uuid_dashed,

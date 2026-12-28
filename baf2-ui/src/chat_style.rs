@@ -50,11 +50,12 @@ pub(crate) fn restyle(host: &dyn ClientHost, event: &mut ClientChatReceivedEvent
         return;
     }
     let wrap = ((options.width * 280.0 + 40.0).floor() / options.scale.max(0.01)).floor() as i32;
+    let fr = crate::i18n::client_is_french(host);
     let styled = match read_card(event.message) {
         // A gap between lines would cut a box in slices.
         Some(_) if options.line_spacing > 0.0 => None,
         Some(card) => card.draw(&ruler, wrap),
-        None => tagged_line(event.message, &ruler).or_else(|| bare_line(event.message)),
+        None => tagged_line(event.message, &ruler, fr).or_else(|| bare_line(event.message, fr)),
     };
     if let Some(styled) = styled {
         *event.message = styled;
@@ -352,7 +353,7 @@ fn split_tag(text: &str) -> Option<(&str, &str)> {
 }
 
 /// `[Trade] …` with its label on a coloured tag. What follows keeps the colours it came with.
-fn tagged_line(message: &Text, ruler: &dyn Ruler) -> Option<Text> {
+fn tagged_line(message: &Text, ruler: &dyn Ruler, fr: bool) -> Option<Text> {
     if !is_plain(&message.style) {
         return None;
     }
@@ -388,12 +389,12 @@ fn tagged_line(message: &Text, ruler: &dyn Ruler) -> Option<Text> {
     pen.go(4);
     pen.write(words, width);
     pen.go(end + 4);
-    let line = highlighted(rest).into_iter().fold(pen.finish(), Text::append);
+    let line = highlighted(rest, fr).into_iter().fold(pen.finish(), Text::append);
     Some(after.iter().cloned().fold(line, Text::append))
 }
 
 /// A line without a tag that names a command, or a `=== heading ===`.
-fn bare_line(message: &Text) -> Option<Text> {
+fn bare_line(message: &Text, fr: bool) -> Option<Text> {
     let TextContent::Literal(text) = &message.content else {
         return None;
     };
@@ -405,7 +406,7 @@ fn bare_line(message: &Text) -> Option<Text> {
         heading.style.bold = Some(true);
         return Some(heading);
     }
-    let pieces = highlighted(text);
+    let pieces = highlighted(text, fr);
     (pieces.len() > 1).then(|| pieces.into_iter().fold(Text::literal(""), Text::append))
 }
 
@@ -454,17 +455,18 @@ fn key_at(text: &str) -> Option<usize> {
 }
 
 /// A sentence with its commands clickable and its keys coloured.
-fn highlighted(text: &str) -> Vec<Text> {
+fn highlighted(text: &str, fr: bool) -> Vec<Text> {
     let mut pieces = Vec::new();
     let mut plain = String::new();
     let mut at = 0;
+    let hover_tip = if fr { "Cliquer pour l'écrire" } else { "Click to insert" };
     while let Some(c) = text[at..].chars().next() {
         let starts_word = text[..at].chars().next_back().is_none_or(|p| matches!(p, ' ' | '(' | '`' | '·' | '|'));
         let found = if !starts_word {
             None
         } else if let Some((typed, len)) = command_at(&text[at..]) {
             let mut command = colored(&text[at..at + len], CHAT_ACTION);
-            command.style.hover = Some(TextHover::Text(Box::new(colored("Cliquer pour l'écrire", CHAT_TEXT_SOFT))));
+            command.style.hover = Some(TextHover::Text(Box::new(colored(hover_tip, CHAT_TEXT_SOFT))));
             command.style.click = Some(TextClick::SuggestCommand(typed));
             Some((command, len))
         } else {
@@ -661,7 +663,7 @@ mod tests {
 
     #[test]
     fn a_tag_goes_under_its_label_only() {
-        let line = tagged_line(&Text::literal("[Trade] Tapez /trade_accept ou /trade_cancel (60s)"), &SixPixels).unwrap();
+        let line = tagged_line(&Text::literal("[Trade] Tapez /trade_accept ou /trade_cancel (60s)"), &SixPixels, true).unwrap();
         let text = line.plain();
         let start = text.find("Tapez").unwrap();
         let (_, boxed, letters) = trace(&text[..start]);
@@ -676,18 +678,18 @@ mod tests {
     fn a_tag_keeps_the_colours_after_it_and_only_bare_brackets_make_one() {
         let said = colored("coucou", 0x55DFFF);
         let whisper = Text::literal("").append(Text::literal("[MP de Joss] ")).append(said.clone());
-        let line = tagged_line(&whisper, &SixPixels).unwrap();
+        let line = tagged_line(&whisper, &SixPixels, true).unwrap();
         assert_eq!(line.children.last(), Some(&said));
 
         let own = colored("[Trade] peint par quelqu'un", 0xFF0000);
-        assert!(tagged_line(&own, &SixPixels).is_none());
+        assert!(tagged_line(&own, &SixPixels, true).is_none());
         for text in ["bonjour", "[N", "[]", "[N]ouveau", "a [Trade] b"] {
-            assert!(tagged_line(&Text::literal(text), &SixPixels).is_none(), "{text}");
+            assert!(tagged_line(&Text::literal(text), &SixPixels, true).is_none(), "{text}");
         }
     }
 
     fn commands(text: &str) -> Vec<String> {
-        highlighted(text)
+        highlighted(text, true)
             .into_iter()
             .filter_map(|piece| match piece.style.click {
                 Some(TextClick::SuggestCommand(command)) => Some(command),
@@ -708,15 +710,21 @@ mod tests {
         assert_eq!(commands("Demandes activées (/visit accept requis)."), ["/visit accept"]);
         assert_eq!(commands("(/home · /hub · /wilds)"), ["/home", "/hub", "/wilds"]);
         assert_eq!(commands("5/min, et/ou, https://play.minefactory.fr/wiki, /"), Vec::<String>::new());
+        let en = highlighted("Type /home now", false);
+        let cmd = en.iter().find(|t| t.plain() == "/home").unwrap();
+        match &cmd.style.hover {
+            Some(TextHover::Text(h)) => assert_eq!(h.plain(), "Click to insert"),
+            other => panic!("expected EN hover tooltip, got {other:?}"),
+        }
     }
 
     #[test]
     fn styling_a_sentence_never_changes_its_words() {
         for text in ["touche [L] pour ouvrir", "", "é/à [ [N] /", "Tapez /tpaccept Zoé_9 ou /tpdeny Zoé_9 (60s)."] {
-            assert_eq!(highlighted(text).iter().map(Text::plain).collect::<String>(), text);
+            assert_eq!(highlighted(text, true).iter().map(Text::plain).collect::<String>(), text);
         }
-        assert!(bare_line(&Text::literal("Vous dormez.")).is_none());
-        assert_eq!(bare_line(&Text::literal("=== Aide — Page 1/3 ===")).unwrap().plain(), "Aide — Page 1/3");
+        assert!(bare_line(&Text::literal("Vous dormez."), true).is_none());
+        assert_eq!(bare_line(&Text::literal("=== Aide — Page 1/3 ==="), true).unwrap().plain(), "Aide — Page 1/3");
     }
 
     #[test]
@@ -754,7 +762,7 @@ mod tests {
                 used.push_str(&read_card(&card(kind, lines)).unwrap().draw(&SixPixels, 320).unwrap().plain());
             }
         }
-        used.push_str(&tagged_line(&Text::literal("[Trade] ok"), &SixPixels).unwrap().plain());
+        used.push_str(&tagged_line(&Text::literal("[Trade] ok"), &SixPixels, true).unwrap().plain());
         used.extend(step_chars(1023).chain(step_chars(-1023)));
         for c in used.chars().filter(|c| ('\u{E000}'..'\u{F900}').contains(c)) {
             let px = known.get(&c).unwrap_or_else(|| panic!("U+{:X} is not in the font", c as u32));

@@ -133,16 +133,17 @@ pub fn block_cap_kind(block_id: &str) -> Option<IslandBlockCapKind> {
     if !crate::is_tracked_machine(block_id) {
         return None;
     }
-    if matches!(
-        block_id,
-        "baf2:homestead_core"
-            | "baf2:drop_pad"
-            | "baf2:iron_trophy"
-            | "baf2:gold_trophy"
-            | "baf2:diamond_trophy"
-            | "baf2:moonstone_trophy"
-            | "baf2:nova_trophy"
-    ) {
+    if horizon_baf2_proto::is_core_monument_block(block_id)
+        || matches!(
+            block_id,
+            "baf2:drop_pad"
+                | "baf2:iron_trophy"
+                | "baf2:gold_trophy"
+                | "baf2:diamond_trophy"
+                | "baf2:moonstone_trophy"
+                | "baf2:nova_trophy"
+        )
+    {
         return None;
     }
     if crate::recipes::is_belt_block(block_id) {
@@ -157,13 +158,11 @@ pub fn block_cap_kind(block_id: &str) -> Option<IslandBlockCapKind> {
 /// Returns `true` for public Hub blocks that may open a read-only UI ONLY inside `DIM_HUB` (`P0-13`).
 pub fn is_hub_public_ui_block(dim_id: &str, block_id: &str) -> bool {
     dim_id == horizon_baf2_proto::DIM_HUB
-        && matches!(
-            block_id,
-            "baf2:drop_pad"
-                | "baf2:homestead_core"
-                | "baf2:wireless_terminal"
-                | "minecraft:crafting_table"
-        )
+        && (horizon_baf2_proto::is_core_monument_block(block_id)
+            || matches!(
+                block_id,
+                "baf2:drop_pad" | "baf2:wireless_terminal" | "minecraft:crafting_table"
+            ))
 }
 
 #[cfg(test)]

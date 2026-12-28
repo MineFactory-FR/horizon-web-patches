@@ -1146,6 +1146,7 @@ impl StaffRuntime {
         {
             let _ = self.exit_staff_mode(host, db, player, false);
         }
+        let now = crate::world_db::unix_now();
         if let Ok(mut g) = self.inner.lock() {
             g.chat_mod.clear_player(uuid);
             g.sessions.remove(&uuid);
@@ -1156,6 +1157,14 @@ impl StaffRuntime {
             g.admin_preset_ids.remove(&uuid);
             g.admin_vault_flags.remove(&uuid);
             g.admin_vault_summaries.remove(&uuid);
+            g.founder_entitled.remove(&uuid);
+            g.founder_badge_visible.remove(&uuid);
+            g.roles.remove(&uuid);
+            g.muted_until
+                .retain(|_, until| until.is_none_or(|ts| ts > now));
+            if g.flushed_guest_inventories.len() > 256 {
+                g.flushed_guest_inventories.clear();
+            }
             g.player_entity_to_uuid.retain(|_, &mut u| u != uuid);
         }
     }
@@ -1723,6 +1732,9 @@ impl StaffRuntime {
 }
 
 pub fn clear_player_inventory(host: &mut dyn ServerHost, player: PlayerRef) {
+    // P0-15: Close any open container/inventory & return cursor `carried` stack into slots first
+    // so Creative/Staff items held on the mouse cursor can never survive inventory clearing!
+    host.close_menu(player.uuid());
     for slot in 0u32..41 {
         let _ = player.set_inventory_slot(host, slot, None);
     }

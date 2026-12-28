@@ -568,7 +568,6 @@ pub fn is_directional_baf2_block(block_id: &str) -> bool {
                 | "baf2:collider"
                 | "baf2:laser"
                 | "baf2:wireless_terminal"
-                | "baf2:star_forge"
                 | "baf2:water_pump"
                 | "baf2:reactor_port"
                 | "baf2:reactor_blueprint"
@@ -866,7 +865,7 @@ pub fn sky_tap_roll(seed: u64, tier: u32) -> &'static str {
 }
 
 /// Core tier from which the machines take the atomic recipes (Atomic 1).
-pub const ATOMIC_TIER: u32 = 11;
+pub const ATOMIC_TIER: u32 = horizon_baf2_proto::ATOMIC_PROCESSING_TIER;
 
 /// Power a machine spends in one half-second step (10 ticks) on an operation of `base_ticks`
 /// that costs `power_per_op` in all.
@@ -1029,16 +1028,8 @@ pub fn processor_recipe(
             let plant = horizon_baf2_proto::SYNTHESIZER_PLANTS.iter().copied().find(|&p| p == wanted)?;
             Some((plant, 1, 120, 120))
         }
-        "baf2:coolant_mixer" => {
-            // opMs = 12000ms = 240 ticks, powerPerOp = 720 (60 W/s), 1 Biomass + 144 Water -> 144 Cryo
-            if !water_connected {
-                return None;
-            }
-            match input_item {
-                "baf2:biomass" => Some(("baf2:cryo_cell", 1, 240, 720)),
-                _ => None,
-            }
-        }
+        // A mixer emits fluid in run_coolant_mixer, never an item stack.
+        "baf2:coolant_mixer" => None,
         "baf2:recycler" => {
             // opMs = 6000ms = 120 ticks, powerPerOp = 48 (8 W/s)
             if let Some((out, cnt)) = recycler_seed_output(input_item) {
@@ -1220,10 +1211,10 @@ pub(crate) fn quest_fr(id: &str) -> Option<(&'static str, &'static str)> {
         "t2_copper_line" => ("Une ligne de Cuivre", "Le Palier 2 vous offre un Gisement de Cuivre : montez une chaîne dédiée pour un flux continu."),
         "t2_power_up" => ("Mise sous tension", "Posez un Générateur et donnez-lui du Charbon : Tréfileuses, Presses et Recycleurs tournent grâce au courant qu'il produit."),
         "t2_wire_plates" => ("Fils et Plaques", "Posez une Tréfileuse et une Presse pour le Fil de Cuivre et les Plaques de Fer du Palier 3, puis fabriquez un Moteur Électrique à l'Établi à Pièces."),
-        "t2_ruins" => ("Les coffres du Wild", "Le Palier 3 demande aussi des Bobines Relais : recyclez les Pièces de Machine trouvées dans les coffres du Wild. Un coffre s'ouvre une fois ses gardiens à terre."),
+        "t2_ruins" => ("Les coffres du Wild", "Obtenez une bobine relais ou atteignez le palier 3. Le recycleur extrait les bobines des pièces de machine trouvées dans les coffres du Wild."),
         "t2_route_belts" => ("Aiguiller vos convoyeurs", "Un Répartiteur divise un convoyeur vers deux destinations : Charbon vers le Générateur, lingots de Fer vers la Presse."),
         "t2_core_t3" => ("Améliorer le Cœur au Palier 3", "Palier 3 : île agrandie, Gisement d'Or, Acier, Foreuses Électriques, Assembleur Automatique et Cartes Logiques."),
-        "t3_gold_logic" => ("Chaîne d'Or et Cartes Logiques", "Les Cartes Logiques nécessitent des Plaques d'Or : construisez une ligne d'or et pressez ses lingots."),
+        "t3_gold_logic" => ("Chaîne d'Or et Cartes Logiques", "Obtenez une carte logique ou atteignez le palier 4. Pressez des lingots d’or pour fabriquer les plaques de la carte."),
         "t3_power_upgrades" => ("Surcadencement électrique", "Un Coupleur Électrique fait tourner une machine à combustible sur le courant, deux fois plus vite, mais elle ne transmet plus de Charbon : équipez la Fonderie de votre ligne de fer, puis son Broyeur."),
         "t3_steel" => ("Production d'Acier", "Posez un Four à Alliage à côté de la Fonderie de votre ligne de fer et tirez un premier Lingot d'Acier de la Poudre de Fer : le Palier 4 en demande beaucoup."),
         "t3_electric_drill" => ("Une Foreuse Électrique", "Posez une Foreuse Électrique, deux fois plus rapide grâce au courant, et un Panneau Solaire, qui en produit gratuitement."),
@@ -1234,12 +1225,12 @@ pub(crate) fn quest_fr(id: &str) -> Option<(&'static str, &'static str)> {
         "t4_volt_engine" => ("Le Moteur Voltite", "Faites brûler une Cellule Voltite dans un Moteur Voltite, bien plus puissant qu'un Générateur, et posez un Accumulateur de Charge pour garder plus de courant."),
         "t4_sky_tap" => ("Un Extracteur Céleste", "Posé au-dessus du vide, au bord de votre île, un Extracteur Céleste remonte Voltite brute, Or brut et Diamants."),
         "t4_deep_line" => ("La chaîne profonde", "Posez une Foreuse Profonde, un Concasseur Avancé et un Convoyeur Rapide : le fer sort bien plus vite, et le Palier 5 réclame beaucoup d'Acier."),
-        "t4_moonstone" => ("Pierre de Lune", "Le Palier 5 demande de la Pierre de Lune et des Diamants. La Lentille à Minerai montre le minerai autour de vous dans le Wild : cherchez le diamant dans les Monts Fendus, un Briseur de Filon en main. La Pierre de Lune est la récompense de cette quête."),
+        "t4_moonstone" => ("Pierre de Lune", "Obtenez une lentille à minerai ou une pierre de lune, ou atteignez le palier 5. La lentille repère les diamants des Monts Fendus."),
         "t4_core_t5" => ("Améliorer le Cœur au Palier 5", "Palier 5 : île agrandie, Cuve Cristalline, Alliage Stellaire, comètes et Foreuse Stellaire."),
         "t5_starbore" => ("La Foreuse Stellaire", "La Foreuse Stellaire récolte d'un coup tous les affleurements du même type autour de celui que vous frappez, en triple : forgez-la en Alliage Stellaire."),
         "t5_star_alloy" => ("Alliage Stellaire", "Chaque stade Stellaire demande de l'Alliage Stellaire : automatisez sa production dans un Assembleur."),
         "t5_crystal_vat" => ("La Cuve Cristalline", "Une Cuve Cristalline fait pousser Pierre de Lune et Diamants chez vous, sans avoir à redescendre miner."),
-        "t5_comet" => ("Intercepter une Comète", "Chaque stade Stellaire demande des Cœurs de Comète, faits des Éclats de Comète du Champ d'Impact, au bord du Wild : seule une Foreuse Stellaire récolte le minerai de comète."),
+        "t5_comet" => ("Intercepter une Comète", "Obtenez un cœur de comète ou atteignez le palier 6. La foreuse stellaire récolte les éclats de comète du Champ d’Impact."),
         "t5_reach_s1" => ("Atteindre le Stade Stellaire 1", "Stade Stellaire 1 : île agrandie, Tunnel de Convoyeur et premier anneau sur la flèche du Cœur."),
         "s1_vat_diamonds" => ("Diamants en cuve", "Le Stade 2 demande des Diamants : alimentez une seconde Cuve Cristalline en Charbon pendant que la première cultive la Pierre de Lune."),
         "s1_three_presses" => ("Trois Presses en parallèle", "La Charge du Stade 2 exige 60 Plaques de Fer/min : répartissez un convoyeur sur 3 Presses avec une ligne de fils à côté."),
@@ -1254,19 +1245,19 @@ pub(crate) fn quest_fr(id: &str) -> Option<(&'static str, &'static str)> {
         "s4_power_budget" => ("Un seul budget énergétique", "Trois lignes et une Charge partagent le même réseau : dimensionnez le stockage pour tenir la Charge jusqu'à sa moitié."),
         "s4_reach_s5" => ("Atteindre le Stade Stellaire 5", "Stade 5, Cœur Stellaire : dernier anneau de la flèche, Trophée de Pierre de Lune et activation de la Forge Stellaire."),
         "s5_star_forge" => ("La Forge Stellaire", "Le Cœur Stellaire allume la Forge Stellaire : remplissez sa première commande à la Trémie de Forge. Chaque commande est plus grosse que la précédente, et rapporte."),
-        "s5_isotope_comet" => ("La Comète Isotopique", "Récoltez de l'Uranium brut dans le Champ d'Impact avec une Foreuse Stellaire, sur un filon d'Uranium ou un Cœur de Comète Isotopique : cette quête donne ensuite une Graine de Gisement (Uranium)."),
-        "s5_uranium_line" => ("Une chaîne d'Uranium", "Plantez votre Graine d'Uranium, forez le gisement et broyez l'Uranium brut en Poudre d'Uranium pour Atomique 1."),
+        "s5_isotope_comet" => ("La Comète Isotopique", "Obtenez de l’uranium brut ou une graine de gisement d’uranium. Briser un cœur de comète isotopique compte aussi. Utilisez la foreuse stellaire au Champ d’Impact."),
+        "s5_uranium_line" => ("Une chaîne d'Uranium", "Obtenez de la poudre d’uranium ou atteignez le palier 11. Plantez la graine, forez le gisement et broyez l’uranium brut."),
         "s5_reach_a1" => ("Atteindre Atomique 1", "Atomique 1 (Isotope) : Établi Atomique, Batteries, deux Gisements d'Uranium et île agrandie."),
-        "a1_pellet_line" => ("La chaîne de Pastilles", "Centrifugez la Poudre d'Uranium en Pastilles d'Uranium : combustible du réacteur et prérequis d'Atomique 2."),
+        "a1_pellet_line" => ("La chaîne de Pastilles", "Obtenez une pastille d’uranium ou atteignez le palier 12. Centrifugez la poudre d’uranium avec de l’eau pour alimenter le réacteur."),
         "a1_reach_a2" => ("Atteindre Atomique 2", "Atomique 2 (Fission) : Réacteur nucléaire, Jetpack, Fermes à Mobs, nouveau Gisement d'Uranium et île agrandie."),
         "a2_energy_store" => ("Stockage haute capacité", "Construisez une Batterie pour garder le courant de votre futur réacteur : 8 Cellules de Batterie en cube, 2 par côté."),
         "a2_build_reactor" => ("Construire un Réacteur", "Assemblez un réacteur bloc par bloc : une fois sa coque fermée, avec un port et du combustible à l'intérieur, il est prêt à transformer Pastilles d'Uranium et eau en électricité massive."),
-        "a2_reactor_online" => ("Réacteur en ligne", "Mettez du combustible et de l'eau dans votre réacteur, démarrez-le, puis prenez sa première Pastille Usée."),
+        "a2_reactor_online" => ("Réacteur en ligne", "Récupérez une pastille usée, évacuez-la par convoyeur ou atteignez le palier 13. Le réacteur a besoin d’eau et de combustible."),
         "a2_reach_a3" => ("Atteindre Atomique 3", "Atomique 3 (Critique) : Overdrive, Convoyeurs Express, Silo Dense, Coupleur Avancé, Gisement d'Uranium et île agrandie."),
         "a3_bigger_reactor" => ("Un plus grand Réacteur", "Agrandissez votre réacteur pour dépasser 12 000 ⚡/s, suffisant pour la Charge d'Atomique 4."),
         "a3_cryo_coolant" => ("Cryo-Réfrigérant", "Mélangez Eau et Biomasse en Cryo-Réfrigérant et faites tourner votre réacteur avec : il en boit 5× moins, et ses Canaux de Refroidissement refroidissent 2× mieux."),
         "a3_reach_a4" => ("Atteindre Atomique 4", "Atomique 4 (Collisionneur) : Collisionneur et Lasers, Terminal Sans Fil, Gisement d'Uranium et île agrandie."),
-        "a4_collider" => ("Le Collisionneur", "Tirez au Laser dans un Collisionneur pour obtenir de la Matière Nova, que demande le Palier Atomique 5."),
+        "a4_collider" => ("Le Collisionneur", "Obtenez de la matière Nova ou atteignez le palier 15. Dirigez les lasers vers le collisionneur pour la produire."),
         "a4_more_lasers" => ("Plus de Lasers", "Chaque Laser supplémentaire accélère la synthèse de Matière Nova : avec les 4, une unité sort chaque minute."),
         "a4_reach_a5" => ("Atteindre Atomique 5", "Atomique 5 (Cœur Nova) : équipement Nova, Coupleur Nova, Graine d'Uranium et sommet de la Flèche Atomique."),
         "a5_nova_gear" => ("Équipement Nova", "Forgez l'équipement Nova ultime et testez-le : votre première commande de Matière à la Trémie de Forge coûte 1 Matière Nova et en rapporte 2."),
@@ -1293,7 +1284,7 @@ pub(crate) fn quest_fr(id: &str) -> Option<(&'static str, &'static str)> {
         "sq_dense_storage" => ("Stockage dense", "Un Silo Dense garde jusqu'à 131 072 unités d'un même objet : 32 Silos de Stockage en un seul bloc."),
         "sq_wireless_storage" => ("Stockage sans fil", "Un Terminal Sans Fil montre tout ce que contiennent les Silos de votre île : prenez-y quelque chose."),
         "sq_call_comet" => ("Appeler une Comète", "Une Balise de Comète fait tomber une Comète Isotopique gardée près de vous dans le Wild à la demande."),
-        "sq_full_plate" => ("Armure complète", "Réunissez les cinq pièces Voltplate : Casque, Plastron, Jambières, Bottes et Gantelets. Les pièces Nova comptent aussi."),
+        "sq_full_plate" => ("Armure complète", "Réunissez casque, plastron, jambières, bottes et gantelets Voltplate ou Nova. Les gantelets restent dans le sac. Les quatre autres pièces se portent."),
         "sq_one_tool" => ("L'outil unique", "Un seul outil polyvalent pour la pierre, le bois et la terre : gardez-le toujours en main."),
         "sq_nova_speed" => ("Vitesse Nova", "Un Coupleur Nova fait tourner une Fonderie ou un Four à Alliage 8× plus vite pour 128 ⚡/s : installez-en un."),
         "sq_silos_to_go" => ("Silos de poche", "Un Terminal de Poche puise dans les Silos de votre île où que vous soyez : prenez-y quelque chose."),
@@ -1403,6 +1394,41 @@ mod tests {
         let seeds = |tier| processor_recipe("baf2:crusher", "minecraft:wheat_seeds", None, false, tier).map(|r| r.0);
         assert_eq!(seeds(1), Some("baf2:fertiliser"));
         assert_eq!(seeds(ATOMIC_TIER), Some("baf2:biomass"));
+    }
+
+    #[test]
+    fn recipe_drawer_matches_the_processor_at_all_fifteen_tiers() {
+        use horizon_baf2_proto::{machine_accordion_sections, machine_row_min_tier, visible_row};
+        for id in [
+            "crusher",
+            "shatter_mill",
+            "smelter",
+            "wire_mill",
+            "press",
+            "alloy_kiln",
+            "crystal_vat",
+            "centrifuge",
+            "recycler",
+        ] {
+            let machine = format!("baf2:{id}");
+            for row in machine_accordion_sections(&machine).iter().flat_map(|s| s.rows) {
+                if row.in_item == "baf2:machine_parts" {
+                    continue;
+                } // Random draw.
+                for tier in 1..=15 {
+                    let shown = visible_row(row, tier);
+                    let visible = tier >= machine_row_min_tier(&shown);
+                    for input in std::iter::once(row.in_item).chain(row.in_alt) {
+                        let actual = processor_recipe(&machine, input, None, true, tier);
+                        assert_eq!(visible, actual.is_some(), "{id} {input} T{tier}");
+                        if let Some((item, count, _, _)) = actual {
+                            assert_eq!((shown.out_item, shown.out_count), (item, count), "{id} {input} T{tier}");
+                            assert_eq!(shown.in_count, processor_input_cost(&machine, input));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

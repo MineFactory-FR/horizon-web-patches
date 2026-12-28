@@ -267,12 +267,25 @@ pub(super) fn render_lab_tab(
         buttons,
         mouse,
         clip,
-        [ix, cy, iw, 16.0],
-        "Régénérer Showroom QA (Catalogue complet blocs BAF2)",
+        [ix, cy, half, 16.0],
+        "Régénérer Complexe QA",
         BxButtonStyle::PrimaryGreen,
         false,
         Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::LabShowroomAction(
             "rebuild".into(),
+        )))),
+    );
+    draw_clipped_button(
+        draw,
+        buttons,
+        mouse,
+        clip,
+        [ix + half + 6.0, cy, half, 16.0],
+        "Recharger 4 lignes (Nef)",
+        BxButtonStyle::PrimaryGold,
+        false,
+        Some(ButtonAction::Send(UiAction::Admin(AdminUiAction::LabShowroomAction(
+            "refill".into(),
         )))),
     );
     cy += 21.0;

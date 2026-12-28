@@ -354,13 +354,20 @@ mod tests {
         assert_eq!(recipes_for_bench("minecraft:crafting_table").len(), 23);
         assert_eq!(recipes_for_bench("baf2:machine_bench").len(), 55);
         assert_eq!(recipes_for_bench("baf2:parts_bench").len(), 15);
-        assert_eq!(recipes_for_bench("baf2:tool_bench").len(), 41);
+        assert_eq!(recipes_for_bench("baf2:tool_bench").len(), 39);
+        let bench = recipes_for_bench("baf2:tool_bench");
+        for name in ["voltplate_gauntlets", "nova_gauntlets"] {
+            assert!(bench.iter().chain(recipes_for_bench("baf2:atomic_bench").iter()).any(|r| r.id == name));
+            assert!(!bench.iter().any(|r| r.id == format!("repair_{name}")));
+        }
+        assert!(coupled_slot_refuses("baf2:coolant_mixer", 0, "baf2:cryo_cell"));
+        assert!(!coupled_slot_refuses("baf2:coolant_mixer", 0, "baf2:biomass"));
         assert_eq!(
             recipes_for_bench("baf2:tool_bench")
                 .iter()
                 .filter(|r| r.id.starts_with("repair_"))
                 .count(),
-            15
+            13
         );
         assert_eq!(recipes_for_bench("baf2:atomic_bench").len(), 17);
         assert_eq!(ASSEMBLER_TARGETS.len(), 30);
@@ -452,7 +459,7 @@ mod tests {
         assert_eq!(machine_accordion_sections("baf2:crusher")[0].rows.len(), 11);
         assert_eq!(machine_accordion_sections("baf2:recycler").len(), 2);
         assert_eq!(machine_accordion_sections("baf2:recycler")[0].rows.len(), 19);
-        assert_eq!(machine_accordion_sections("baf2:recycler")[1].rows.len(), 6);
+        assert_eq!(machine_accordion_sections("baf2:recycler")[1].rows.len(), 7);
         // Exact 15-tier island & Battery math (2*r + 1 -> 23x23 at T1 up to 161x161 at Nova 5 >= 153!)
         assert_eq!(island_diameter_for_tier(1), 23);
         assert_eq!(island_diameter_for_tier(5), 85);

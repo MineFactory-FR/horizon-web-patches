@@ -658,15 +658,15 @@ index c2b40a2..5cec736 100644
  </body>
  </html>
 diff --git a/web/sw.js b/web/sw.js
-index 9e99d35..d917460 100644
+index 9e99d35..5364334 100644
 --- a/web/sw.js
 +++ b/web/sw.js
-@@ -5,14 +5,35 @@
+@@ -5,14 +5,41 @@
  // offline. Files the game fetches when it reads them (fs/res/) aren't kept.
  // Its answers carry the headers that make the page cross-origin isolated (the
  // game's threads share memory only then), for hosts that can't send them.
 -const CACHE = "horizon";
-+const CACHE = "minefactory-v8";
++const CACHE = "minefactory-v17";
  
  self.addEventListener("install", () => self.skipWaiting());
 -self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
@@ -692,15 +692,21 @@ index 9e99d35..d917460 100644
 +        || url.pathname.startsWith("/api/")
 +        || url.pathname.startsWith("/ws/")
 +        || url.pathname === "/sw.js"
++        || url.pathname === "/link"
++        || url.pathname.startsWith("/link/")
++        || url.pathname === "/tv"
++        || url.pathname.startsWith("/tv/")
++        || url.pathname === "/engine/build.json"
 +        || (event.request.mode === "navigate"
 +            && (url.searchParams.has("invite")
 +                || url.searchParams.has("auth_error")
-+                || url.searchParams.has("auth_done")))
++                || url.searchParams.has("auth_done")
++                || url.searchParams.has("merge_token")))
 +    ) {
          return;
      }
      event.respondWith((url.searchParams.has("v") ? hashed(event, url) : fresh(event)).then(isolated));
-@@ -57,7 +78,10 @@ async function fresh(event) {
+@@ -57,7 +84,10 @@ async function fresh(event) {
              : fetch(event.request, { cache: "no-cache" }));
          // A navigation can't be answered with a followed redirect.
          if (navigate && response.redirected) return Response.redirect(response.url, 302);

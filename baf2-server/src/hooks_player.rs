@@ -212,11 +212,16 @@ impl Baf2Engine {
                 && effective_role.is_staff();
 
             if loc.dim_id == horizon_baf2_proto::DIM_ADMIN_LAB {
-                let zone = loc
+                let mut zone = loc
                     .lab_zone
                     .as_deref()
                     .and_then(horizon_baf2_proto::AdminLabZone::parse_str)
                     .unwrap_or(horizon_baf2_proto::AdminLabZone::Hub);
+                if zone == horizon_baf2_proto::AdminLabZone::Hub
+                    && admin_lab_qa::is_in_qa_zone(loc.pos)
+                {
+                    zone = horizon_baf2_proto::AdminLabZone::QaShowroom;
+                }
                 if age_secs <= player_location::STAFF_SESSION_RESUME_MAX_AGE_SECS
                     && player_location::can_role_enter_lab_zone(effective_role, zone)
                 {
@@ -710,8 +715,32 @@ impl Baf2Engine {
                         resume_staff,
                         false,
                     );
+                    let mut deferred = false;
+                    if safe.fell_back
+                        && !resume_staff
+                        && !self.staff.is_quarantined_staff(event.player)
+                        && level.block(&*host, raw_target.map(|n| n.floor() as i32)).is_none()
+                    {
+                        let mut rt = self.runtime.lock().unwrap();
+                        let queued_tick = rt.tick;
+                        if rt.slots.is_slot_strictly_active(home_slot) {
+                            rt.pending_location_restores.insert(
+                                event.player,
+                                player_location::PendingPlayerRestore::ActiveHome {
+                                    island_id: home_island_id.clone(),
+                                    slot: home_slot,
+                                    target: raw_target,
+                                    rot,
+                                    queued_tick,
+                                },
+                            );
+                            deferred = true;
+                        }
+                    }
                     if !has_unclaimed_recovery && offline_catchup_toast.is_none() {
-                        toast_msg = if safe.fell_back {
+                        toast_msg = if deferred {
+                            format!("{home_island_name} — reprise de votre position…")
+                        } else if safe.fell_back {
                             "Position précédente inaccessible — retour au point d'apparition de l'île."
                                 .to_owned()
                         } else if resume_staff {
@@ -1059,6 +1088,14 @@ impl Baf2Engine {
         let Some(player_uuid) = event.player else {
             return Flow::Continue;
         };
+        // P0-14: Never save Creative / Admin Lab items into survival death-restore!
+        let in_admin_lab = host
+            .player(player_uuid)
+            .is_some_and(|p| player_dim_id(&*host, p) == horizon_baf2_proto::DIM_ADMIN_LAB);
+        if self.staff.is_quarantined_staff(player_uuid) || in_admin_lab {
+            event.drops.clear();
+            return Flow::Cancel;
+        }
         let saved: Vec<ItemStack> = event
             .drops
             .drain(..)
@@ -1155,6 +1192,8 @@ impl Baf2Engine {
     pub(crate) fn hook_server_stopping(&self, host: &mut dyn ServerHost, _: &mut ServerStoppingEvent) {
         // Persist every online player's exact last safe location BEFORE graceful shutdown tears down slots!
         self.flush_all_online_player_locations(&*host, false);
+        // Purge transient Admin Lab belt displays before Horizon writes region files on shutdown.
+        self.admin_lab.purge_displays_on_shutdown(host);
         // ADR-0012 durability guard: synchronously ACID-commit every loaded active island on clean shutdown!
         let committed = self.flush_all_active_islands(host);
         if let Some(hist) = shared_history() {
@@ -1426,27 +1465,66 @@ impl Baf2Engine {
         Flow::Continue
     }
 
-    pub(crate) fn hook_player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
-        // Capture exact live position/dimension right before logout when an in-place promotion
-        // or username rename reconnect is in flight (`PromotedInPlace` seamless resume).
+    /// Runs BEFORE Horizon removes the network player and saves `<uuid>.dat`, while
+    /// `host.player(event.player)` is STILL `Some` (`P0-13` + `P0-15`).
+    pub(crate) fn hook_player_leaving(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerLeavingEvent<'_>) {
+        // 1. Capture exact live position/dimension right before logout when an in-place promotion
+        //    or username rename reconnect is in flight (`PromotedInPlace` seamless resume).
         if self.staff.is_promo_reconnect_pending(event.player) {
             self.staff.capture_promo_position(&*host, event.player);
         }
-        // Persist exact last safe location + active profile inventory BEFORE `clear_player_on_logout`
-        // exits `/staff` or `Admin Lab`!
-        let logout_location = host.player(event.player).and_then(|player| {
-            let rt = self.runtime.lock().ok()?;
+        // 2. Close open menus & return any mouse-cursor `carried` stack back to inventory BEFORE
+        //    checkpointing profile inventory or exiting `/staff` mode (`P0-15`).
+        host.close_menu(event.player);
+        // 3. Persist exact last safe location + active profile inventory BEFORE exiting `/staff` / Lab!
+        let Some(player) = host.player(event.player) else {
+            return;
+        };
+        let logout_location = self.runtime.lock().ok().and_then(|rt| {
             let _ = self.checkpoint_player_profile_inventory(&*host, &rt, player);
             self.capture_player_last_location(&*host, &rt, player)
         });
         if let Some(loc) = logout_location
             && let Some(db) = shared_world_db()
+            && db.save_player_last_location(&loc).is_err()
         {
-            let _ = db.save_player_last_location(&loc);
+            log::warn!("baf2_engine: last position checkpoint failed on leave");
         }
-        // 0. Cleanly exit quarantined /staff mode, evict any Lab guests hosted by this Admin & clear staff/chat state
-        if let Some(uname) = host.player(event.player).and_then(|p| p.name(&*host)) {
+        // 4. Clear founder badge display entry while username is still live
+        if let Some(uname) = player.name(&*host) {
             chat_text::set_founder_badge_for_name(&uname, false);
+        }
+        // 5. Evict any Admin Lab guests hosted by this Admin & cleanly restore survival inventory
+        //    from `staff_saved_state` BEFORE Horizon writes `<uuid>.dat`!
+        if let Some(db) = shared_world_db() {
+            self.admin_lab
+                .evict_guests_of_admin(host, db, &self.staff, event.player);
+            if self.staff.is_in_staff_mode(event.player) {
+                let _ = self.staff.exit_staff_mode(host, db, player, false);
+            }
+        }
+    }
+
+    pub(crate) fn hook_player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
+        // Fallback for synthetic tests that invoke `player_logged_out` without `player_leaving`:
+        // no-op in live sessions because `host.player(event.player)` is already `None` here.
+        if let Some(player) = host.player(event.player) {
+            if self.staff.is_promo_reconnect_pending(event.player) {
+                self.staff.capture_promo_position(&*host, event.player);
+            }
+            host.close_menu(event.player);
+            let logout_location = self.runtime.lock().ok().and_then(|rt| {
+                let _ = self.checkpoint_player_profile_inventory(&*host, &rt, player);
+                self.capture_player_last_location(&*host, &rt, player)
+            });
+            if let Some(loc) = logout_location
+                && let Some(db) = shared_world_db()
+            {
+                let _ = db.save_player_last_location(&loc);
+            }
+            if let Some(uname) = player.name(&*host) {
+                chat_text::set_founder_badge_for_name(&uname, false);
+            }
         }
         if let Some(db) = shared_world_db() {
             self.admin_lab
@@ -1494,6 +1572,11 @@ impl Baf2Engine {
             rt.nova_sight.remove(&event.player);
             rt.last_pvp_zone.remove(&event.player);
             rt.player_dims.remove(&event.player);
+            // A disconnect does not necessarily send a menu-close event. Never replay
+            // a block window or use its position in a new session.
+            rt.open_modals.remove(&event.player);
+            rt.open_machine_pos.remove(&event.player);
+            rt.wilds_open_chests.remove(&event.player);
             rt.player_home_island.remove(&event.player);
             rt.pending_location_restores.remove(&event.player);
             rt.last_location_checkpoints.remove(&event.player);
@@ -1517,6 +1600,38 @@ impl Baf2Engine {
             rt.ore_scans.remove(&event.player);
             rt.hover_pos.remove(&event.player);
             rt.hover_entity.remove(&event.player);
+            // P1-9: Prune ALL remaining per-player RAM caches on logout so 24/7 uptime never leaks memory.
+            rt.player_island.remove(&event.player);
+            rt.toast.remove(&event.player);
+            rt.sky_charges.remove(&event.player);
+            rt.jetpack_counted.remove(&event.player);
+            rt.homing_return.remove(&event.player);
+            rt.beacon_held_until.remove(&event.player);
+            rt.last_click_tick.remove(&event.player);
+            rt.last_sound_tick.retain(|(u, _), _| *u != event.player);
+            rt.quest_new_due.remove(&event.player);
+            rt.quest_sounds_muted.remove(&event.player);
+            rt.quest_banners.remove(&event.player);
+            rt.quest_banner_seen.remove(&event.player);
+            rt.last_hud_sent.remove(&event.player);
+            rt.reactor_tutorial_anchor.remove(&event.player);
+            rt.drop_pad_stand.remove(&event.player);
+            rt.patch_note_hinted.remove(&event.player);
+            rt.wilds_entry_cooldown_until.remove(&event.player);
+            rt.pending_death_restore.remove(&event.player);
+            rt.wilds_entry_target.remove(&event.player);
+            rt.player_barrier_cur.remove(&event.player);
+            rt.player_barrier_last_hit_tick.remove(&event.player);
+            rt.arc_island_deposit_hits.remove(&event.player);
+            rt.recovery_count_cache.remove(&event.player);
+            rt.quest_guide_cache.remove(&event.player);
+            rt.wilds_ore_cache.remove(&event.player);
+            rt.staff_hud_cache.remove(&event.player);
+            rt.player_last_quest_hash.remove(&event.player);
+            for contributors in rt.wilds_boss_contributors.values_mut() {
+                contributors.remove(&event.player);
+            }
+            rt.wilds_boss_contributors.retain(|_, m| !m.is_empty());
             rt.player_entity_ids.retain(|_, &mut u| u != event.player);
             if let Some(w) = rt.wilds.as_mut() {
                 w.clear_player(host, event.player);

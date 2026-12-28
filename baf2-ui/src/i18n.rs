@@ -171,9 +171,59 @@ pub fn waila_layout_hud_corridor(
 /// Whole sentences emitted in English by the server, mapped cleanly into French while preserving
 /// every numeric figure in order.
 const SENTENCES: &[(&str, &str)] = &[
+    ("Legacy block. No crafting recipe.", "Ancien bloc sans fabrication."),
+    ("Nine units of Voltite Dust.", "Neuf unités de poudre de voltite."),
+    ("Build a raised walkway.", "Créez une passerelle en hauteur."),
+    (
+        "Display this trophy on your island.",
+        "Exposez ce trophée sur votre île.",
+    ),
+    ("Mine with a Vein Breaker.", "Utilisez un briseur de filon."),
+    ("Use an iron pickaxe or better.", "Pioche en fer ou supérieure."),
+    ("Mine with a Starbore Drill.", "Utilisez la foreuse stellaire."),
+    (
+        "Place a drill on top for Raw Voltite.",
+        "Posez une foreuse dessus pour extraire de la voltite brute.",
+    ),
+    (
+        "Place a drill on top for Raw Uranium.",
+        "Posez une foreuse dessus pour extraire de l’uranium brut.",
+    ),
+    (
+        "Place a drill on top for Raw Gold.",
+        "Posez une foreuse dessus pour extraire de l’or brut.",
+    ),
+    (
+        "Place a drill on top for Raw Copper.",
+        "Posez une foreuse dessus pour extraire du cuivre brut.",
+    ),
+    (
+        "Place a drill on top for Raw Iron.",
+        "Posez une foreuse dessus pour extraire du fer brut.",
+    ),
+    (
+        "Place a drill on top for Cobblestone.",
+        "Posez une foreuse dessus pour extraire des pierres.",
+    ),
+    (
+        "Place a drill on top for Coal.",
+        "Posez une foreuse dessus pour extraire du charbon.",
+    ),
     (
         "The heart of your island. Bring it what it needs to grow your island.",
         "Cœur de votre île · Livrez pour l'agrandir.",
+    ),
+    (
+        "Inlaid energy plinth of the Homestead Core. Right-click to open the Core.",
+        "Socle énergétique du Cœur · Clic droit pour ouvrir.",
+    ),
+    (
+        "Containment pylon of the Homestead Core. Right-click to open the Core.",
+        "Pylône du Cœur · Clic droit pour ouvrir.",
+    ),
+    (
+        "Energy spire of the Homestead Core. Right-click to open the Core.",
+        "Flèche du Cœur · Clic droit pour ouvrir.",
     ),
     (
         "Crafts automated drills, belts, processors and endgame machines.",
@@ -299,6 +349,11 @@ pub fn said(line: &str, fr: bool) -> String {
         ("Place on an Ore Deposit", "Posez sur un gisement"),
         ("Reactor overheating", "Surchauffe du réacteur"),
         ("Paused", "En pause"),
+        ("Cryo buffer full", "Réserve du réacteur pleine"),
+        ("Cryo tank full", "Cuve de cryo pleine"),
+        ("Connect a Cryo outlet", "Reliez la sortie cryo"),
+        ("Needs Biomass. Cryo flows through pipes.", "Biomasse requise, cryo par tuyau"),
+        ("Can't process this item", "Objet incompatible"),
         ("No Island Power", "Manque de courant"),
         ("Needs adjacent water", "Eau requise contre une face"),
         ("Needs Water pipe", "Raccordez un tuyau d’eau"),

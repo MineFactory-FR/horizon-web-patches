@@ -408,6 +408,36 @@ impl IslandHistoryDb {
             .unwrap_or(0)
             .max(0) as u64
     }
+
+    /// Purges all historical snapshot points and now-unreferenced blobs for deleted islands
+    /// (called on GDPR Art. 17 player erasure so deleted solo islands never linger in history).
+    pub fn delete_islands_history(&self, island_ids: &[String]) -> Result<usize, String> {
+        if island_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|_| "history db mutex poisoned".to_owned())?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("begin delete_islands_history: {e}"))?;
+        let mut removed = 0usize;
+        for isl_id in island_ids {
+            removed += tx
+                .execute(
+                    "DELETE FROM island_snapshot_points WHERE island_id = ?1",
+                    params![isl_id],
+                )
+                .map_err(|e| format!("delete island_snapshot_points: {e}"))?;
+        }
+        tx.execute(
+            "DELETE FROM snapshot_blobs
+             WHERE sha256 NOT IN (SELECT DISTINCT sha256 FROM island_snapshot_points)",
+            [],
+        )
+        .map_err(|e| format!("gc orphan snapshot_blobs: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit delete_islands_history: {e}"))?;
+        Ok(removed)
+    }
 }
 
 /// Self-contained FIPS 180-4 SHA-256 (zero extra Cargo dependency) for content-addressed blob deduplication.

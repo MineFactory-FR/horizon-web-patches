@@ -1,18 +1,8 @@
 //! In-World 3D Machine Data Holograms (`HologramManager`) — Minefactory.
 //!
-//! Displays crisp floating 3D `minecraft:item_display` icons + Swiss Graphite
-//! `minecraft:text_display` telemetry readouts above key factory blocks:
-//! - **Storage Silo**: Stored item 3D icon + `"Iron Ingot · 128"` (or `"Silo Vide"`)
-//! - **Generators / Solar / Volt Engine / Reactor Core**: Fuel/energy icon + `"+32 E/s"` / `"+320 MW · 420C"`
-//! - **Drills (`burner_drill`, `electric_drill`, `deep_drill`, `sky_tap`)**: Mined ore icon + status
-//! - **Assembler**: Target component 3D icon + component label
-//! - **Sorting Gate**: Filtered item 3D icon + `"Filtre: ..."`
-//! - **Homestead Core**: Phase/Sandbox readout (`"CORE T1"` / `"SANDBOX ALL · P6"`)
-//!
-//! Zero packet spam & zero leaks:
-//! - Strictly diff-cached (`last_item`, `last_text`) so static machines emit 0 packets!
-//! - Proximity-culled (`<= 34` blocks from nearest player) and immediately discarded when
-//!   a block is broken or players teleport to another island.
+//! Nearby machines share icons and short numerical readouts between all locales.
+//! Individual names, troubleshooting and controls are shown in the player's HUD.
+//! An icon alone never creates a TextDisplay. The hub uses a separate manager.
 
 use crate::island_store::SlotCoord;
 use crate::world_db::LeaderboardRow;
@@ -86,13 +76,17 @@ impl HologramManager {
                     .text_eid
                     .is_some_and(|eid| host.entity(eid).is_some());
 
-                // Sync 3D Item Icon
-                if spec.item_id != live.last_item || (spec.item_id.is_some() && !item_alive) {
+                let height_changed = spec.y_offset != live.y_offset;
+                let text_moved = height_changed || spec.item_id.is_some() != live.last_item.is_some();
+                if spec.item_id != live.last_item || (spec.item_id.is_some() && (!item_alive || height_changed)) {
                     if let Some(ref iid) = spec.item_id {
                         if let Some(eid) = live.item_eid
                             && let Some(ent) = host.entity(eid)
                             && let Some(disp) = host.display(ent)
                         {
+                            if height_changed {
+                                ent.teleport_to(host, item_pos, None);
+                            }
                             if let Some(st) = make_stack(&*host, iid) {
                                 let _ = disp.set_item(host, Some(st));
                             }
@@ -106,12 +100,14 @@ impl HologramManager {
                     live.last_item = spec.item_id.clone();
                 }
 
-                // Sync Text Telemetry Badge
-                if spec.text != live.last_text || !text_alive || spec.y_offset != live.y_offset {
+                if spec.text.is_empty() {
+                    discard(host, live.text_eid.take());
+                    live.last_text.clear();
+                } else if spec.text != live.last_text || !text_alive || text_moved {
                     if let Some(eid) = live.text_eid
                         && let Some(ent) = host.entity(eid)
                     {
-                        if spec.y_offset != live.y_offset {
+                        if text_moved {
                             ent.teleport_to(host, text_pos, None);
                         }
                         if let Some(disp) = host.display(ent) {
@@ -122,8 +118,8 @@ impl HologramManager {
                         live.text_eid = spawn_text_display(host, &spec.text, text_pos);
                     }
                     live.last_text = spec.text;
-                    live.y_offset = spec.y_offset;
                 }
+                live.y_offset = spec.y_offset;
             } else {
                 let item_eid = spec
                     .item_id
@@ -177,7 +173,7 @@ impl HologramManager {
     }
 }
 
-fn is_near_any_player(pos: [i32; 3], players: &[[f64; 3]]) -> bool {
+pub(crate) fn is_near_any_player(pos: [i32; 3], players: &[[f64; 3]]) -> bool {
     let bx = pos[0] as f64 + 0.5;
     let bz = pos[2] as f64 + 0.5;
     players.iter().any(|p| {
@@ -218,6 +214,9 @@ fn spawn_icon_display(host: &mut dyn ServerHost, item_id: &str, pos: [f64; 3]) -
 }
 
 fn spawn_text_display(host: &mut dyn ServerHost, label: &str, pos: [f64; 3]) -> Option<u32> {
+    if label.is_empty() {
+        return None;
+    }
     spawn_text_display_in(host, DIM_ISLANDS, label, pos, 0.52, 150, 0.30)
 }
 

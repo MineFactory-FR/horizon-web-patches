@@ -508,10 +508,10 @@ index 351d628..a81f73c 100644
                  let id = format!("{ns}:{}", file.name);
 diff --git a/crates/horizon-client/src/game/interface/auth_screen.rs b/crates/horizon-client/src/game/interface/auth_screen.rs
 new file mode 100644
-index 0000000..3d6ddaa
+index 0000000..b3e895f
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/auth_screen.rs
-@@ -0,0 +1,2111 @@
+@@ -0,0 +1,2370 @@
 +//! 100% Native Horizon Authentication & Account Screen (`AuthScreen`).
 +//!
 +//! Shared seamlessly between `StartupMenu` (`App::Loading`, during background resource load)
@@ -600,6 +600,12 @@ index 0000000..3d6ddaa
 +    #[allow(dead_code)]
 +    #[serde(default)]
 +    pub auto_open: bool,
++    #[serde(default)]
++    pub in_app_browser: bool,
++    #[serde(default)]
++    pub in_app_name: String,
++    #[serde(default)]
++    pub external_browser_href: String,
 +}
 +
 +#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
@@ -654,6 +660,7 @@ index 0000000..3d6ddaa
 +enum ActiveField {
 +    Identifier,
 +    Password,
++    ForgotEmail,
 +    RegUsername,
 +    RegEmail,
 +    RegPassword,
@@ -672,6 +679,7 @@ index 0000000..3d6ddaa
 +enum HitId {
 +    TabSignIn,
 +    TabRegister,
++    OpenExternalBrowser,
 +    OAuthGoogle,
 +    OAuthDiscord,
 +    OAuthGithub,
@@ -681,6 +689,9 @@ index 0000000..3d6ddaa
 +    PasskeyRegister,
 +    Field(ActiveField),
 +    TogglePassword,
++    OpenForgotPassword,
++    SubmitForgotPassword,
++    BackToSignIn,
 +    SubmitSignIn,
 +    SubmitRegister,
 +    SubmitInvite,
@@ -705,6 +716,7 @@ index 0000000..3d6ddaa
 +    #[allow(dead_code)]
 +    last_tv_cast_json: String,
 +    pub tab: AuthTab,
++    pub forgot_mode: bool,
 +    pub in_world: bool,
 +    opened_while_signed_in: bool,
 +    pub show_password: bool,
@@ -715,6 +727,7 @@ index 0000000..3d6ddaa
 +    active_field: Option<ActiveField>,
 +    identifier: EditBox,
 +    password: EditBox,
++    forgot_email: EditBox,
 +    reg_username: EditBox,
 +    reg_email: EditBox,
 +    reg_password: EditBox,
@@ -740,6 +753,11 @@ index 0000000..3d6ddaa
 +        password.focused = false;
 +        password.masked = true;
 +        password.message = "Password".into();
++
++        let mut forgot_email = EditBox::new(0.0, 0.0, 220.0, 20.0);
++        forgot_email.max_length = 96;
++        forgot_email.focused = false;
++        forgot_email.message = "Email".into();
 +
 +        let mut reg_username = EditBox::new(0.0, 0.0, 220.0, 20.0);
 +        reg_username.max_length = 16;
@@ -780,6 +798,7 @@ index 0000000..3d6ddaa
 +            tv_cast: JsTvCastState::default(),
 +            last_tv_cast_json: String::new(),
 +            tab: AuthTab::SignIn,
++            forgot_mode: false,
 +            in_world: false,
 +            opened_while_signed_in: false,
 +            show_password: false,
@@ -789,6 +808,7 @@ index 0000000..3d6ddaa
 +            active_field: Some(ActiveField::Identifier),
 +            identifier,
 +            password,
++            forgot_email,
 +            reg_username,
 +            reg_email,
 +            reg_password,
@@ -821,6 +841,7 @@ index 0000000..3d6ddaa
 +        self.poll(false);
 +        self.in_world = in_world;
 +        self.opened_while_signed_in = self.state.signed_in;
++        self.forgot_mode = false;
 +        self.local_error = None;
 +        self.scroll = Scroll::default();
 +        self.dragging_field = None;
@@ -976,6 +997,7 @@ index 0000000..3d6ddaa
 +        self.active_field = target;
 +        self.identifier.focused = target == Some(ActiveField::Identifier);
 +        self.password.focused = target == Some(ActiveField::Password);
++        self.forgot_email.focused = target == Some(ActiveField::ForgotEmail);
 +        self.reg_username.focused = target == Some(ActiveField::RegUsername);
 +        self.reg_email.focused = target == Some(ActiveField::RegEmail);
 +        self.reg_password.focused = target == Some(ActiveField::RegPassword);
@@ -991,6 +1013,7 @@ index 0000000..3d6ddaa
 +        match self.active_field? {
 +            ActiveField::Identifier => Some(&mut self.identifier),
 +            ActiveField::Password => Some(&mut self.password),
++            ActiveField::ForgotEmail => Some(&mut self.forgot_email),
 +            ActiveField::RegUsername => Some(&mut self.reg_username),
 +            ActiveField::RegEmail => Some(&mut self.reg_email),
 +            ActiveField::RegPassword => Some(&mut self.reg_password),
@@ -1004,6 +1027,7 @@ index 0000000..3d6ddaa
 +        match id {
 +            ActiveField::Identifier => &mut self.identifier,
 +            ActiveField::Password => &mut self.password,
++            ActiveField::ForgotEmail => &mut self.forgot_email,
 +            ActiveField::RegUsername => &mut self.reg_username,
 +            ActiveField::RegEmail => &mut self.reg_email,
 +            ActiveField::RegPassword => &mut self.reg_password,
@@ -1022,6 +1046,8 @@ index 0000000..3d6ddaa
 +            } else {
 +                &[ActiveField::AccountUsername, ActiveField::TvCastCode]
 +            }
++        } else if self.forgot_mode {
++            &[ActiveField::ForgotEmail]
 +        } else {
 +            match self.tab {
 +                AuthTab::SignIn => {
@@ -1081,6 +1107,23 @@ index 0000000..3d6ddaa
 +                return self.submit_rename();
 +            }
 +            return AuthEvent::None;
++        }
++        if self.forgot_mode {
++            let email = self.forgot_email.value.trim().to_owned();
++            if email.is_empty() || !email.contains('@') || !email.contains('.') {
++                self.local_error = Some(if fr {
++                    "Saisissez une adresse e-mail valide.".into()
++                } else {
++                    "Enter a valid email address.".into()
++                });
++                return AuthEvent::Click;
++            }
++            self.local_error = None;
++            #[cfg(target_arch = "wasm32")]
++            horizon_os::web::auth_request_password_reset(&email);
++            #[cfg(not(target_arch = "wasm32"))]
++            let _ = email;
++            return AuthEvent::Click;
 +        }
 +        match self.tab {
 +            AuthTab::SignIn => {
@@ -1216,6 +1259,8 @@ index 0000000..3d6ddaa
 +            if fr { "Code d'invitation" } else { "Invite Required" }
 +        } else if self.state.signed_in {
 +            if fr { "Compte" } else { "Account" }
++        } else if self.forgot_mode {
++            if fr { "Mot de passe oublié" } else { "Reset Password" }
 +        } else {
 +            match self.tab {
 +                AuthTab::SignIn => {
@@ -1613,7 +1658,116 @@ index 0000000..3d6ddaa
 +                Some("auth-signout"),
 +            );
 +            y += 28.0;
++        } else if self.forgot_mode {
++            let sub = if fr {
++                "Saisissez l'adresse e-mail liée à votre compte pour recevoir un lien de réinitialisation (valable 30 min) :"
++            } else {
++                "Enter the email linked to your account to receive a password reset link (valid 30 min):"
++            };
++            y = draw_wrapped_centered(
++                batch,
++                atlas,
++                sub,
++                cx,
++                y,
++                col_w + 40.0,
++                rgba(190, 198, 212, 255),
++            );
++            y += 8.0;
++
++            let e_lbl = if fr { "Adresse e-mail" } else { "Email Address" };
++            batch.text(atlas, e_lbl, col_x, y, rgba(180, 180, 180, 255), true);
++            y += 11.0;
++            self.draw_field(
++                batch,
++                atlas,
++                ActiveField::ForgotEmail,
++                [col_x, y, col_w, 20.0],
++                cursor,
++                in_body,
++                false,
++            );
++            y += 28.0;
++
++            let send_lbl = if self.state.busy {
++                if fr { "Envoi..." } else { "Sending..." }
++            } else if fr {
++                "Envoyer le lien"
++            } else {
++                "Send Reset Link"
++            };
++            self.draw_btn(
++                batch,
++                atlas,
++                HitId::SubmitForgotPassword,
++                [col_x, y, col_w, 20.0],
++                send_lbl,
++                !self.state.busy,
++                cursor,
++                in_body,
++                Some("auth-forgot-submit"),
++            );
++            y += 25.0;
++
++            let back_lbl = if fr {
++                "Retour à la connexion"
++            } else {
++                "Back to Sign In"
++            };
++            self.draw_btn(
++                batch,
++                atlas,
++                HitId::BackToSignIn,
++                [col_x, y, col_w, 20.0],
++                back_lbl,
++                true,
++                cursor,
++                in_body,
++                Some("auth-forgot-back"),
++            );
++            y += 26.0;
 +        } else {
++            // In-App WebView advisory & 1-click breakout (`P1-17`: TikTok, Instagram, Discord mobile)
++            if self.state.in_app_browser {
++                let app_label = if self.state.in_app_name.is_empty() {
++                    if fr { "navigateur intégré" } else { "in-app browser" }
++                } else {
++                    self.state.in_app_name.as_str()
++                };
++                let notice_txt = if fr {
++                    format!("Google & Passkey sont bloqués dans {app_label}. Ouvrez dans Safari / Chrome :")
++                } else {
++                    format!("Google & Passkey are blocked inside {app_label}. Open in Safari / Chrome:")
++                };
++                y = draw_wrapped_centered(
++                    batch,
++                    atlas,
++                    &notice_txt,
++                    cx,
++                    y,
++                    col_w + 44.0,
++                    rgba(255, 214, 102, 255),
++                );
++                y += 4.0;
++                let ext_lbl = if fr {
++                    "Ouvrir dans le navigateur"
++                } else {
++                    "Open in Browser"
++                };
++                self.draw_btn(
++                    batch,
++                    atlas,
++                    HitId::OpenExternalBrowser,
++                    [col_x, y, col_w, 20.0],
++                    ext_lbl,
++                    true,
++                    cursor,
++                    in_body,
++                    Some("auth-open-external-browser"),
++                );
++                y += 26.0;
++            }
++
 +            // Guest: Sign In / Create Account tabs
 +            let tab_w = ((col_w - 4.0) / 2.0).floor();
 +            let t1 = [col_x, y, tab_w, 20.0];
@@ -1794,6 +1948,24 @@ index 0000000..3d6ddaa
 +                            cursor,
 +                            in_body,
 +                            Some("auth-submit-signin"),
++                        );
++                        y += 24.0;
++
++                        let forgot_lbl = if fr {
++                            "Mot de passe oublié ?"
++                        } else {
++                            "Forgot password?"
++                        };
++                        self.draw_btn(
++                            batch,
++                            atlas,
++                            HitId::OpenForgotPassword,
++                            [col_x, y, col_w, 20.0],
++                            forgot_lbl,
++                            !self.state.busy,
++                            cursor,
++                            in_body,
++                            Some("auth-forgot-open"),
 +                        );
 +                        y += 26.0;
 +                    }
@@ -2105,7 +2277,22 @@ index 0000000..3d6ddaa
 +    ) {
 +        let hovered = in_body && ui::hovered(cursor, rect[0], rect[1], rect[2], rect[3]);
 +        widgets::text_cursor(hovered, true);
++        let fr = is_french();
++        let placeholder = match id {
++            ActiveField::Identifier => if fr { "Pseudo ou e-mail" } else { "Username or Email" },
++            ActiveField::Password | ActiveField::RegPassword => {
++                if fr { "Mot de passe" } else { "Password" }
++            }
++            ActiveField::ForgotEmail => if fr { "vous@exemple.fr" } else { "you@example.com" },
++            ActiveField::RegUsername | ActiveField::AccountUsername => {
++                if fr { "Pseudo" } else { "Username" }
++            }
++            ActiveField::RegEmail => if fr { "E-mail" } else { "Email" },
++            ActiveField::InviteCode => if fr { "Code d'invitation" } else { "Invite Code" },
++            ActiveField::TvCastCode => "ABC-123",
++        };
 +        let edit = self.field_mut(id);
++        edit.message = placeholder.into();
 +        [edit.x, edit.y, edit.width, edit.height] = rect;
 +        edit.masked = masked;
 +        edit.draw(batch, atlas, None);
@@ -2265,6 +2452,7 @@ index 0000000..3d6ddaa
 +            }
 +            HitId::TabSignIn => {
 +                self.tab = AuthTab::SignIn;
++                self.forgot_mode = false;
 +                self.local_error = None;
 +                self.focus_field(Some(ActiveField::Identifier));
 +                #[cfg(target_arch = "wasm32")]
@@ -2273,8 +2461,40 @@ index 0000000..3d6ddaa
 +            }
 +            HitId::TabRegister => {
 +                self.tab = AuthTab::Register;
++                self.forgot_mode = false;
 +                self.local_error = None;
 +                self.focus_field(Some(ActiveField::RegUsername));
++                #[cfg(target_arch = "wasm32")]
++                horizon_os::web::auth_clear_feedback();
++                AuthEvent::Click
++            }
++            HitId::OpenExternalBrowser => {
++                let target = if self.state.external_browser_href.trim().is_empty() {
++                    "https://play.minefactory.fr/"
++                } else {
++                    self.state.external_browser_href.as_str()
++                };
++                #[cfg(target_arch = "wasm32")]
++                horizon_os::web::open_url(target);
++                #[cfg(not(target_arch = "wasm32"))]
++                let _ = target;
++                AuthEvent::Click
++            }
++            HitId::OpenForgotPassword => {
++                self.forgot_mode = true;
++                self.local_error = None;
++                if self.forgot_email.value.trim().is_empty() && self.identifier.value.contains('@') {
++                    self.forgot_email.set_value(self.identifier.value.trim());
++                }
++                self.focus_field(Some(ActiveField::ForgotEmail));
++                #[cfg(target_arch = "wasm32")]
++                horizon_os::web::auth_clear_feedback();
++                AuthEvent::Click
++            }
++            HitId::BackToSignIn => {
++                self.forgot_mode = false;
++                self.local_error = None;
++                self.focus_field(Some(ActiveField::Identifier));
 +                #[cfg(target_arch = "wasm32")]
 +                horizon_os::web::auth_clear_feedback();
 +                AuthEvent::Click
@@ -2346,9 +2566,10 @@ index 0000000..3d6ddaa
 +                }
 +                AuthEvent::Click
 +            }
-+            HitId::SubmitSignIn | HitId::SubmitRegister | HitId::SubmitInvite => {
-+                self.submit_active()
-+            }
++            HitId::SubmitSignIn
++            | HitId::SubmitRegister
++            | HitId::SubmitInvite
++            | HitId::SubmitForgotPassword => self.submit_active(),
 +            HitId::SaveUsername => self.submit_rename(),
 +            HitId::StartTvCast => self.submit_tv_cast(),
 +            HitId::StopTvCast => {
@@ -2408,6 +2629,12 @@ index 0000000..3d6ddaa
 +        if key == KeyCode::Escape {
 +            if self.device_auth.active {
 +                self.cancel_device_auth();
++                self.focus_field(Some(ActiveField::Identifier));
++                return AuthEvent::Click;
++            }
++            if self.forgot_mode {
++                self.forgot_mode = false;
++                self.local_error = None;
 +                self.focus_field(Some(ActiveField::Identifier));
 +                return AuthEvent::Click;
 +            }
@@ -2621,6 +2848,38 @@ index 0000000..3d6ddaa
 +        );
 +        assert!(screen.local_error.is_none());
 +        assert_eq!(screen.tv_cast_code.value, "ABC-234");
++    }
++
++    #[test]
++    fn native_forgot_password_validation_and_escape_return_to_signin() {
++        let mut screen = AuthScreen::default();
++        screen.forgot_mode = true;
++        screen.focus_field(Some(ActiveField::ForgotEmail));
++        screen.insert_text("not-an-email");
++        let mut clip = DummyClipboard;
++        assert_eq!(
++            screen.key(KeyCode::Enter, None, false, false, None, &mut clip),
++            AuthEvent::Click
++        );
++        assert!(screen.local_error.is_some());
++
++        screen.forgot_email.set_value("player@minefactory.fr");
++        assert_eq!(
++            screen.key(KeyCode::Enter, None, false, false, None, &mut clip),
++            AuthEvent::Click
++        );
++        assert!(screen.local_error.is_none());
++
++        // Escape exits forgot_mode back to Sign In instead of closing whole AuthScreen
++        assert_eq!(
++            screen.key(KeyCode::Escape, None, false, false, None, &mut clip),
++            AuthEvent::Click
++        );
++        assert!(!screen.forgot_mode);
++        assert_eq!(
++            screen.key(KeyCode::Escape, None, false, false, None, &mut clip),
++            AuthEvent::Close
++        );
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/chat.rs b/crates/horizon-client/src/game/interface/chat.rs
@@ -3557,10 +3816,10 @@ index cccc586..e6f15ec 100644
      pub(super) frame_partial_ticks: Option<(f32, f32)>,
  }
 diff --git a/crates/horizon-client/src/game/interface/extras/reconnect.rs b/crates/horizon-client/src/game/interface/extras/reconnect.rs
-index 88d9c5b..73ab52e 100644
+index 88d9c5b..b9729c3 100644
 --- a/crates/horizon-client/src/game/interface/extras/reconnect.rs
 +++ b/crates/horizon-client/src/game/interface/extras/reconnect.rs
-@@ -22,33 +22,89 @@ impl Game<'_> {
+@@ -22,33 +22,90 @@ impl Game<'_> {
          self.extras
              .reconnect
              .joined(horizon_os::time::Instant::now());
@@ -3576,6 +3835,7 @@ index 88d9c5b..73ab52e 100644
          self.extras.reconnect.reset();
 +        #[cfg(target_arch = "wasm32")]
 +        {
++            horizon_os::web::play_queue_cancel();
 +            horizon_os::web::reconnect_notify_connected();
 +            self.extras.web_reconnect_json.clear();
 +            multiplayer::set_web_reconnect_snapshot(multiplayer::WebReconnectSnapshot::default());
@@ -3654,7 +3914,7 @@ index 88d9c5b..73ab52e 100644
                  retry: slot,
                  rejoin,
                  ..
-@@ -56,6 +112,30 @@ impl Game<'_> {
+@@ -56,6 +113,30 @@ impl Game<'_> {
          {
              rejoin.offered = offered;
              rejoin.auto = auto;
@@ -3685,7 +3945,7 @@ index 88d9c5b..73ab52e 100644
              if let Some(retry) = retry {
                  log::info!(
                      "Horizon: reconnecting to {} in {} s",
-@@ -65,6 +145,16 @@ impl Game<'_> {
+@@ -65,6 +146,16 @@ impl Game<'_> {
                  *slot = Some(retry);
              }
          }
@@ -3702,7 +3962,7 @@ index 88d9c5b..73ab52e 100644
      }
      /// Reconnect, and Auto Reconnect turned on or off, on the Disconnected
      /// screen.
-@@ -76,31 +166,109 @@ impl Game<'_> {
+@@ -76,31 +167,109 @@ impl Game<'_> {
              return;
          };
          let now = horizon_os::time::Instant::now();
@@ -3834,7 +4094,7 @@ index 88d9c5b..73ab52e 100644
          }
      }
      /// Auto-reconnect: connect again once the countdown is over. An
-@@ -109,6 +277,58 @@ impl Game<'_> {
+@@ -109,6 +278,58 @@ impl Game<'_> {
      /// (the launcher's session file is gone after the first read).
      pub(in crate::game) fn extras_retry(&mut self) -> horizon_client::Result<()> {
          self.extras_rejoin_clicks();
@@ -4757,7 +5017,7 @@ index 0000000..3f9d842
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/options.rs b/crates/horizon-client/src/game/interface/options.rs
-index 0cc98f6..e795b39 100644
+index 0cc98f6..c94aff9 100644
 --- a/crates/horizon-client/src/game/interface/options.rs
 +++ b/crates/horizon-client/src/game/interface/options.rs
 @@ -619,6 +619,9 @@ impl Game<'_> {
@@ -4879,11 +5139,35 @@ index 0cc98f6..e795b39 100644
              && self.settings.fullscreen != now
          {
              self.settings.fullscreen = now;
-@@ -794,6 +870,13 @@ impl Game<'_> {
+@@ -794,6 +870,37 @@ impl Game<'_> {
      }
      /// F11 (key.fullscreen): Window.toggleFullScreen, remembered in options.txt.
      pub(super) fn toggle_fullscreen(&mut self) {
 +        self.toggle_fullscreen_with_source(false);
++    }
++    /// `Cmd/Ctrl + '+'/'-'`: steps GUI scale cyclically across the distinct effective scales
++    /// supported by the current window (wrapping `max -> 1` and `1 -> max`), saves `options.txt`,
++    /// refreshes any open Options layout, and re-applies the UI scale immediately.
++    pub(super) fn step_gui_scale_wrapping(&mut self, delta: i32) {
++        if delta == 0 {
++            return;
++        }
++        let framebuffer = self.renderer.as_ref().map_or([1280, 720], |r| {
++            [r.config.width as i32, r.config.height as i32]
++        });
++        let next = wrap_gui_scale_step(
++            self.settings.gui_scale,
++            framebuffer,
++            self.settings.force_unicode,
++            delta,
++        );
++        if next == self.settings.gui_scale {
++            return;
++        }
++        self.settings.gui_scale = next;
++        self.settings.save(&Self::options_path());
++        self.ui.options.layout_changed();
++        self.apply_settings();
 +    }
 +    /// Gamepad `Route::Fullscreen` toggle (shows calm hint if browser blocks gamepad user-activation).
 +    pub(super) fn toggle_fullscreen_from_gamepad(&mut self) {
@@ -4893,7 +5177,7 @@ index 0cc98f6..e795b39 100644
          // Splitscreen: another player's F11 toggles the window it plays in, kept out of its
          // options (a profile that saved it would turn the next window fullscreen on joining).
          if self.options.split_guest {
-@@ -802,34 +885,56 @@ impl Game<'_> {
+@@ -802,34 +909,56 @@ impl Game<'_> {
                  return;
              }
              if let Some(w) = &self.window {
@@ -4957,7 +5241,7 @@ index 0cc98f6..e795b39 100644
              focused: self.focused,
              // Window.isExclusiveFullscreen.
              exclusive_fullscreen: self
-@@ -843,6 +948,9 @@ impl Game<'_> {
+@@ -843,6 +972,9 @@ impl Game<'_> {
              has_overlay: false,
          };
          let limit = framerate_limit(self.settings.max_fps as i32, context);
@@ -4967,6 +5251,343 @@ index 0cc98f6..e795b39 100644
          let limit = self
              .settings
              .horizon
+@@ -937,6 +1069,123 @@ fn detected_controller_style(
+     })
+ }
+ 
++/// Computes the next GUI scale after stepping by `delta` (`+1` grow, `-1` shrink) with
++/// infinite wrap-around across every distinct effective scale supported by `framebuffer`
++/// (resolving `Auto = 0` to its effective scale first so every keypress produces an immediate
++/// visual change and wraps seamlessly between `1` and `max`).
++pub(super) fn wrap_gui_scale_step(
++    current_setting: u32,
++    framebuffer: [i32; 2],
++    force_unicode: bool,
++    delta: i32,
++) -> u32 {
++    let max = horizon_client::window::calculate_scale(framebuffer, 0, force_unicode).max(1);
++    let mut scales: Vec<u32> = Vec::with_capacity(max as usize);
++    for candidate in 1..=max {
++        let eff = horizon_client::window::calculate_scale(framebuffer, candidate, force_unicode)
++            .max(1) as u32;
++        if scales.last().copied() != Some(eff) {
++            scales.push(eff);
++        }
++    }
++    if scales.is_empty() {
++        return 1;
++    }
++    let current_eff = horizon_client::window::calculate_scale(
++        framebuffer,
++        i32::try_from(current_setting).unwrap_or(i32::MAX),
++        force_unicode,
++    )
++    .max(1) as u32;
++    let pos = scales
++        .iter()
++        .position(|&s| s == current_eff)
++        .unwrap_or(scales.len() - 1);
++    let next_pos = (pos as isize + delta as isize).rem_euclid(scales.len() as isize) as usize;
++    scales[next_pos]
++}
++
++/// Recognises `Cmd/Ctrl + '+'/'-'` (including `=` / `_` and Numpad `+/-`) as a GUI scale step
++/// (`+1` to grow, `-1` to shrink) across AZERTY (Mac & PC), QWERTY, QWERTZ and non-Latin layouts,
++/// while rejecting `AltGr` (`Ctrl+Alt`) combos so international characters (`}`, `|`) stay free.
++pub(super) fn gui_scale_shortcut_delta_parts(
++    logical_key: &winit::keyboard::Key,
++    physical_key: winit::keyboard::PhysicalKey,
++    text: Option<&str>,
++    modifiers: winit::keyboard::ModifiersState,
++    physical_keys: &std::collections::HashSet<KeyCode>,
++) -> Option<i32> {
++    let primary = modifiers.super_key()
++        || modifiers.control_key()
++        || physical_keys.contains(&KeyCode::SuperLeft)
++        || physical_keys.contains(&KeyCode::SuperRight)
++        || physical_keys.contains(&KeyCode::ControlLeft)
++        || physical_keys.contains(&KeyCode::ControlRight);
++    let alt = modifiers.alt_key()
++        || physical_keys.contains(&KeyCode::AltLeft)
++        || physical_keys.contains(&KeyCode::AltRight);
++    if !primary || alt {
++        return None;
++    }
++    let shift = modifiers.shift_key()
++        || physical_keys.contains(&KeyCode::ShiftLeft)
++        || physical_keys.contains(&KeyCode::ShiftRight);
++    match physical_key {
++        winit::keyboard::PhysicalKey::Code(KeyCode::NumpadAdd) => return Some(1),
++        winit::keyboard::PhysicalKey::Code(KeyCode::NumpadSubtract) => return Some(-1),
++        _ => {}
++    }
++    let underscore_ok = shift
++        || matches!(
++            physical_key,
++            winit::keyboard::PhysicalKey::Code(KeyCode::Minus | KeyCode::Equal)
++        );
++    let match_str = |s: &str| match s {
++        "+" | "=" => Some(1),
++        "-" => Some(-1),
++        "_" if underscore_ok => Some(-1),
++        _ => None,
++    };
++    if let winit::keyboard::Key::Character(ch) = logical_key
++        && let Some(delta) = match_str(ch.as_str())
++    {
++        return Some(delta);
++    }
++    if let Some(t) = text
++        && let Some(delta) = match_str(t)
++    {
++        return Some(delta);
++    }
++    let printable_ascii_logical = matches!(
++        logical_key,
++        winit::keyboard::Key::Character(ch)
++            if !ch.is_empty() && ch.is_ascii() && ch.chars().all(|c| !c.is_control())
++    );
++    if !printable_ascii_logical {
++        match physical_key {
++            winit::keyboard::PhysicalKey::Code(KeyCode::Equal) => return Some(1),
++            winit::keyboard::PhysicalKey::Code(KeyCode::Minus) => return Some(-1),
++            _ => {}
++        }
++    }
++    None
++}
++
++/// Wrapper around [`gui_scale_shortcut_delta_parts`] for live `winit` key events.
++pub(super) fn gui_scale_shortcut_delta(
++    event: &winit::event::KeyEvent,
++    modifiers: winit::keyboard::ModifiersState,
++    physical_keys: &std::collections::HashSet<KeyCode>,
++) -> Option<i32> {
++    gui_scale_shortcut_delta_parts(
++        &event.logical_key,
++        event.physical_key,
++        event.text.as_deref(),
++        modifiers,
++        physical_keys,
++    )
++}
++
+ /// Out of fullscreen, a window that splitscreen opened to fill a monitor (no border, the
+ /// monitor's size) is a window again: its border back and, still covering the monitor, the game's
+ /// first size (854 x 480) in the middle of it, to be moved and sized.
+@@ -1137,3 +1386,212 @@ mod controller_context_tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod gui_scale_shortcut_tests {
++    use super::{gui_scale_shortcut_delta_parts, wrap_gui_scale_step};
++    use std::collections::HashSet;
++    use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
++
++    #[test]
++    fn wrap_gui_scale_step_cycles_infinitely_in_both_directions() {
++        // 1920x1080 -> effective scales [1, 2, 3, 4], Auto (0) resolves to 4.
++        let fb = [1920, 1080];
++        // Forward (+) from Auto (4): wraps straight to 1, then 2, 3, 4, 1...
++        let mut s = 0;
++        for expected in [1, 2, 3, 4, 1, 2] {
++            s = wrap_gui_scale_step(s, fb, false, 1);
++            assert_eq!(s, expected);
++        }
++        // Backward (-) from Auto (4): drops straight to 3, then 2, 1, 4, 3...
++        let mut s = 0;
++        for expected in [3, 2, 1, 4, 3, 2] {
++            s = wrap_gui_scale_step(s, fb, false, -1);
++            assert_eq!(s, expected);
++        }
++        // Out-of-range saved value wraps cleanly from max.
++        assert_eq!(wrap_gui_scale_step(u32::MAX, fb, false, 1), 1);
++        assert_eq!(wrap_gui_scale_step(99, fb, false, -1), 3);
++        // 1280x720 -> effective scales [1, 2, 3].
++        assert_eq!(wrap_gui_scale_step(3, [1280, 720], false, 1), 1);
++        assert_eq!(wrap_gui_scale_step(1, [1280, 720], false, -1), 3);
++    }
++
++    #[test]
++    fn wrap_gui_scale_step_skips_duplicate_unicode_scales_and_handles_tiny_windows() {
++        // With force_unicode on 1920x1080, effective scales are [2, 4] (no invisible odd steps).
++        let fb = [1920, 1080];
++        assert_eq!(wrap_gui_scale_step(0, fb, true, 1), 2);
++        assert_eq!(wrap_gui_scale_step(2, fb, true, 1), 4);
++        assert_eq!(wrap_gui_scale_step(4, fb, true, 1), 2);
++        assert_eq!(wrap_gui_scale_step(0, fb, true, -1), 2);
++        assert_eq!(wrap_gui_scale_step(2, fb, true, -1), 4);
++        // Tiny window (max = 1) never panics or underflows.
++        assert_eq!(wrap_gui_scale_step(1, [320, 240], false, 1), 1);
++        assert_eq!(wrap_gui_scale_step(1, [320, 240], false, -1), 1);
++        assert_eq!(wrap_gui_scale_step(0, [0, 0], false, 1), 1);
++    }
++
++    #[test]
++    fn gui_scale_shortcut_supports_azerty_qwerty_numpad_and_rejects_altgr() {
++        let empty = HashSet::new();
++        let cmd = ModifiersState::SUPER;
++        let ctrl = ModifiersState::CONTROL;
++        let cmd_shift = ModifiersState::SUPER | ModifiersState::SHIFT;
++        let altgr = ModifiersState::CONTROL | ModifiersState::ALT;
++
++        // US QWERTY: Cmd/Ctrl + = / + / - / _
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("=".into()),
++                PhysicalKey::Code(KeyCode::Equal),
++                Some("="),
++                ctrl,
++                &empty,
++            ),
++            Some(1)
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("+".into()),
++                PhysicalKey::Code(KeyCode::Equal),
++                Some("+"),
++                cmd_shift,
++                &empty,
++            ),
++            Some(1)
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("-".into()),
++                PhysicalKey::Code(KeyCode::Minus),
++                Some("-"),
++                cmd,
++                &empty,
++            ),
++            Some(-1)
++        );
++
++        // Apple French AZERTY: '=' / '+' is physical Slash, '-' / '_' is physical Equal, ')' is physical Minus.
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("=".into()),
++                PhysicalKey::Code(KeyCode::Slash),
++                Some("="),
++                cmd,
++                &empty,
++            ),
++            Some(1)
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("-".into()),
++                PhysicalKey::Code(KeyCode::Equal),
++                Some("-"),
++                cmd,
++                &empty,
++            ),
++            Some(-1)
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("_".into()),
++                PhysicalKey::Code(KeyCode::Equal),
++                Some("_"),
++                cmd_shift,
++                &empty,
++            ),
++            Some(-1)
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character(")".into()),
++                PhysicalKey::Code(KeyCode::Minus),
++                Some(")"),
++                cmd,
++                &empty,
++            ),
++            None
++        );
++
++        // PC French AZERTY: '-' is physical Digit6; unshifted '_' on Digit8 must NOT hijack Ctrl+8.
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("-".into()),
++                PhysicalKey::Code(KeyCode::Digit6),
++                Some("-"),
++                ctrl,
++                &empty,
++            ),
++            Some(-1)
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("_".into()),
++                PhysicalKey::Code(KeyCode::Digit8),
++                Some("_"),
++                ctrl,
++                &empty,
++            ),
++            None
++        );
++
++        // Numpad +/-
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("+".into()),
++                PhysicalKey::Code(KeyCode::NumpadAdd),
++                Some("+"),
++                ctrl,
++                &empty,
++            ),
++            Some(1)
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("-".into()),
++                PhysicalKey::Code(KeyCode::NumpadSubtract),
++                Some("-"),
++                cmd,
++                &empty,
++            ),
++            Some(-1)
++        );
++
++        // Bare '+' / '-' without Cmd/Ctrl and AltGr (Ctrl+Alt+= -> '}') are rejected.
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("+".into()),
++                PhysicalKey::Code(KeyCode::Equal),
++                Some("+"),
++                ModifiersState::empty(),
++                &empty,
++            ),
++            None
++        );
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("=".into()),
++                PhysicalKey::Code(KeyCode::Equal),
++                Some("}"),
++                altgr,
++                &empty,
++            ),
++            None
++        );
++
++        // Physical-key modifier fallback works even when ModifiersState is empty (synthetic input).
++        let mut held = HashSet::new();
++        held.insert(KeyCode::SuperLeft);
++        assert_eq!(
++            gui_scale_shortcut_delta_parts(
++                &Key::Character("+".into()),
++                PhysicalKey::Code(KeyCode::Equal),
++                Some("+"),
++                ModifiersState::empty(),
++                &held,
++            ),
++            Some(1)
++        );
++    }
++}
 diff --git a/crates/horizon-client/src/game/interface/pad/hardware.rs b/crates/horizon-client/src/game/interface/pad/hardware.rs
 index 9817be8..923013f 100644
 --- a/crates/horizon-client/src/game/interface/pad/hardware.rs
@@ -7726,7 +8347,7 @@ index 0000000..8942431
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/startup_menu.rs b/crates/horizon-client/src/game/interface/startup_menu.rs
-index 22a234b..2faf123 100644
+index 22a234b..c383101 100644
 --- a/crates/horizon-client/src/game/interface/startup_menu.rs
 +++ b/crates/horizon-client/src/game/interface/startup_menu.rs
 @@ -15,11 +15,14 @@ pub(super) struct StartupMenu {
@@ -8020,10 +8641,30 @@ index 22a234b..2faf123 100644
      fn menu_size(&self) -> [u32; 2] {
          self.renderer
              .as_ref()
-@@ -579,6 +754,11 @@ impl Loading {
+@@ -579,6 +754,31 @@ impl Loading {
          self.settings.save(&Game::options_path());
      }
  
++    fn step_menu_gui_scale_wrapping(&mut self, delta: i32) {
++        if delta == 0 {
++            return;
++        }
++        let size = self.menu_size();
++        let next = super::options::wrap_gui_scale_step(
++            self.settings.gui_scale,
++            [size[0] as i32, size[1] as i32],
++            self.settings.force_unicode,
++            delta,
++        );
++        if next == self.settings.gui_scale {
++            return;
++        }
++        self.settings.gui_scale = next;
++        self.menu.options.layout_changed();
++        self.apply_menu_settings();
++        self.save_menu_settings();
++    }
++
 +    fn open_menu_auth(&mut self) {
 +        self.menu.auth.open(false);
 +        self.menu.auth_open = true;
@@ -8032,7 +8673,7 @@ index 22a234b..2faf123 100644
      fn open_menu_options(&mut self, page: Page) {
          self.menu.options.open_at(false, page);
          self.menu.options.languages = horizon_client::lang::available(&[
-@@ -796,7 +976,9 @@ impl Loading {
+@@ -796,7 +996,9 @@ impl Loading {
          } else {
              menu.modifiers.control_key()
          };
@@ -8043,7 +8684,7 @@ index 22a234b..2faf123 100644
              menu.options.typing()
          } else if menu.win.is_some() || menu.pending.is_some() {
              false
-@@ -862,6 +1044,26 @@ impl Loading {
+@@ -862,6 +1064,26 @@ impl Loading {
      fn menu_action(&mut self, event_loop: &dyn EventLoopCtl, action: Action) {
          match action {
              Action::Quit => event_loop.exit(),
@@ -8070,7 +8711,7 @@ index 22a234b..2faf123 100644
              Action::Options => self.open_menu_options(Page::Main),
              Action::Accessibility => self.open_menu_options(Page::Accessibility),
              Action::Language => self.open_menu_options(Page::Language),
-@@ -891,9 +1093,11 @@ impl Loading {
+@@ -891,9 +1113,11 @@ impl Loading {
              }
              action => {
                  let name = self
@@ -8085,7 +8726,7 @@ index 22a234b..2faf123 100644
                  self.menu.queue_entry(action, name);
              }
          }
-@@ -962,6 +1166,7 @@ impl Loading {
+@@ -962,6 +1186,7 @@ impl Loading {
          if self.gui.is_none()
              || self.menu.pending.is_some()
              || self.menu.win.is_some()
@@ -8093,7 +8734,7 @@ index 22a234b..2faf123 100644
              || (self.menu.options_open
                  && (options.selected_key.is_some() || options.selected_pad_action.is_some()))
          {
-@@ -1112,6 +1317,55 @@ impl Loading {
+@@ -1112,6 +1337,55 @@ impl Loading {
          event_loop: &dyn EventLoopCtl,
          event: WindowEvent,
      ) -> Result<()> {
@@ -8149,7 +8790,7 @@ index 22a234b..2faf123 100644
          if let WindowEvent::KeyboardInput { event, .. } = &event
              && let PhysicalKey::Code(key) = event.physical_key
          {
-@@ -1161,8 +1415,31 @@ impl Loading {
+@@ -1161,8 +1435,31 @@ impl Loading {
                  event_loop.exit();
              }
              WindowEvent::Resized(size) => {
@@ -8182,7 +8823,7 @@ index 22a234b..2faf123 100644
                  }
                  self.apply_menu_settings();
              }
-@@ -1184,6 +1461,7 @@ impl Loading {
+@@ -1184,6 +1481,7 @@ impl Loading {
                  self.menu.modifiers = ModifiersState::empty();
                  self.menu.physical_keys.clear();
                  self.menu.dragging = false;
@@ -8190,7 +8831,7 @@ index 22a234b..2faf123 100644
                  if let Some(title) = &mut self.menu.title {
                      title.release();
                      title.release_field();
-@@ -1191,10 +1469,38 @@ impl Loading {
+@@ -1191,10 +1489,38 @@ impl Loading {
                  let events = self.menu.options.release();
                  self.menu_option_events(events);
              }
@@ -8230,7 +8871,7 @@ index 22a234b..2faf123 100644
                      self.menu.pending = None;
                  }
              }
-@@ -1214,9 +1520,18 @@ impl Loading {
+@@ -1214,9 +1540,18 @@ impl Loading {
              WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. }
                  if self.menu.win.is_some() => {}
              WindowEvent::CursorMoved { position, .. } => {
@@ -8251,7 +8892,7 @@ index 22a234b..2faf123 100644
                      self.menu_options_click(true, false);
                  } else if let Some(title) = &mut self.menu.title {
                      let size = self
-@@ -1228,6 +1543,26 @@ impl Loading {
+@@ -1228,6 +1563,26 @@ impl Loading {
                      title.drag_field(&self.gui.as_ref().unwrap().atlas, self.menu.cursor.0);
                  }
              }
@@ -8278,7 +8919,7 @@ index 22a234b..2faf123 100644
              WindowEvent::MouseInput { state, button, .. } if self.menu.options_open => {
                  if state == ElementState::Pressed && self.menu.options.selected_key.is_some() {
                      self.menu.options.modifiers = glfw_modifiers(self.menu.modifiers);
-@@ -1303,7 +1638,9 @@ impl Loading {
+@@ -1303,7 +1658,9 @@ impl Loading {
                  } * self.settings.mouse_wheel_sensitivity;
                  let size = self.menu_size();
                  let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
@@ -8289,7 +8930,7 @@ index 22a234b..2faf123 100644
                      let events = self.menu.options.wheel(
                          &mut self.settings,
                          (batch.width, batch.height),
-@@ -1327,9 +1664,43 @@ impl Loading {
+@@ -1327,9 +1684,53 @@ impl Loading {
              }
              WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                  if event.physical_key == PhysicalKey::Code(KeyCode::F11) {
@@ -8311,6 +8952,16 @@ index 22a234b..2faf123 100644
 +                        }
 +                        self.apply_menu_settings();
 +                        self.save_menu_settings();
++                    }
++                } else if !(self.menu.options_open && self.menu.options.selected_key.is_some())
++                    && let Some(delta) = super::options::gui_scale_shortcut_delta(
++                        &event,
++                        self.menu.modifiers,
++                        &std::collections::HashSet::new(),
++                    )
++                {
++                    if !event.repeat {
++                        self.step_menu_gui_scale_wrapping(delta);
 +                    }
 +                } else if self.menu.auth_open {
 +                    let shortcut = self.menu.shortcut(&event);
@@ -8336,7 +8987,21 @@ index 22a234b..2faf123 100644
                  } else if self.menu.options_open {
                      let shortcut = self.menu.shortcut(&event);
                      let atlas = &self.gui.as_ref().unwrap().atlas;
-@@ -1379,7 +1750,46 @@ impl Loading {
+@@ -1361,6 +1762,13 @@ impl Loading {
+ 
+     pub(super) fn draw_menu(&mut self, batch: &mut HudBatch) {
+         let logs = horizon_client::logging::recent_lines();
++        #[cfg(target_arch = "wasm32")]
++        if self.gui.is_some() {
++            let gui_scale_delta = horizon_os::web::take_gui_scale_delta();
++            if gui_scale_delta != 0 {
++                self.step_menu_gui_scale_wrapping(gui_scale_delta);
++            }
++        }
+         let Some(gui) = &self.gui else {
+             // The pack's screens do not exist yet: the boot screen holds the
+             // window, the wordmark and the console's lines while they load.
+@@ -1379,7 +1787,46 @@ impl Loading {
                  title.focused_button = None;
              }
          }
@@ -8384,7 +9049,7 @@ index 22a234b..2faf123 100644
              Game::draw_native_loading_overlay(
                  batch,
                  &gui.atlas,
-@@ -1390,6 +1800,10 @@ impl Loading {
+@@ -1390,6 +1837,10 @@ impl Loading {
              );
              let (bars, lines) = super::startup_progress::shown();
              horizon_client::level_loading::draw_mod_progress(batch, &gui.atlas, &bars, &lines);
@@ -8395,7 +9060,7 @@ index 22a234b..2faf123 100644
          } else if let Some((win, frame)) = &mut self.menu.win {
              let now = Instant::now();
              // 20 ticks a second: the startup menu runs no tick rate.
-@@ -1771,6 +2185,7 @@ mod tests {
+@@ -1771,6 +2222,7 @@ mod tests {
              ui_at: None,
              title_drawn: false,
              menu: StartupMenu::default(),
@@ -9066,7 +9731,7 @@ index 3cfd5d8..a6f37cb 100644
 +    }
  }
 diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
-index 7f18141..0794b04 100644
+index 7f18141..b714211 100644
 --- a/crates/horizon-client/src/title.rs
 +++ b/crates/horizon-client/src/title.rs
 @@ -109,26 +109,19 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
@@ -9203,7 +9868,7 @@ index 7f18141..0794b04 100644
              return_to,
              alert: None,
          });
-@@ -2666,7 +2699,39 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2666,7 +2699,35 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                  }
              }
              (Mode::Main, Some(4)) => {
@@ -9234,17 +9899,13 @@ index 7f18141..0794b04 100644
 +            (Mode::Main, Some(20)) => {
 +                #[cfg(target_arch = "wasm32")]
 +                {
-+                    if horizon_os::web::auth_signed_in() {
-+                        horizon_os::web::sign_out();
-+                        return Action::None;
-+                    }
 +                    return Action::Auth;
 +                }
 +                #[cfg(not(target_arch = "wasm32"))]
                  Action::None
              }
              (Mode::MultiplayerWarning { check }, Some(70)) => {
-@@ -2746,6 +2811,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -2746,6 +2807,9 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                      }
                      Action::None
                  }
@@ -9254,7 +9915,7 @@ index 7f18141..0794b04 100644
                  crate::multiplayer::Outcome::Realms => {
                      self.open_realms_after_disconnect();
                      Action::None
-@@ -3980,6 +4048,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
+@@ -3980,6 +4044,7 @@ Would you like to enable the Narrator or visit the Accessibility Settings?",
                      self.open_realms_after_disconnect();
                      return;
                  }
@@ -9262,7 +9923,7 @@ index 7f18141..0794b04 100644
                  _ => {}
              }
          }
-@@ -4512,7 +4581,7 @@ mod classic_tests {
+@@ -4512,7 +4577,7 @@ mod classic_tests {
      }
  
      #[test]
@@ -9271,7 +9932,7 @@ index 7f18141..0794b04 100644
          let root = Path::new("/nonexistent/horizon-test-resources");
          let mut atlas = HudAtlas::build(
              &horizon_assets::resource_source::ResourceSource::directory(root.to_path_buf()),
-@@ -4526,11 +4595,14 @@ mod classic_tests {
+@@ -4526,11 +4591,14 @@ mod classic_tests {
              w: 1024,
              h: 256,
          };
@@ -9291,7 +9952,7 @@ index 7f18141..0794b04 100644
          for (i, icon) in [
              "icon/mods",
              "friends/friends",
-@@ -4557,10 +4629,8 @@ mod classic_tests {
+@@ -4557,10 +4625,8 @@ mod classic_tests {
          let cx = (batch.width / 2.0).floor();
          assert_eq!(batch.vertices[0].pos, [cx - 128.0, 30.0]);
          assert_eq!(batch.vertices[2].pos, [cx + 128.0, 74.0]);
@@ -9478,10 +10139,10 @@ index 2e05b72..2cc5bba 100644
 +    }
 +}
 diff --git a/crates/horizon-client/src/title/preset_buttons.rs b/crates/horizon-client/src/title/preset_buttons.rs
-index 9aa59cf..e400d20 100644
+index 9aa59cf..806b072 100644
 --- a/crates/horizon-client/src/title/preset_buttons.rs
 +++ b/crates/horizon-client/src/title/preset_buttons.rs
-@@ -21,7 +21,41 @@ impl Title {
+@@ -21,7 +21,48 @@ impl Title {
          match &self.mode {
              Mode::Main => {
                  let cx = (w / 2.0).floor();
@@ -9496,7 +10157,7 @@ index 9aa59cf..e400d20 100644
 +                        "Play Minefactory"
 +                    };
 +                    let auth_label = if horizon_os::web::auth_signed_in() {
-+                        if is_fr { "Déconnexion" } else { "Sign Out" }
++                        if is_fr { "Compte" } else { "Account" }
 +                    } else if is_fr {
 +                        "Connexion"
 +                    } else {
@@ -9509,13 +10170,20 @@ index 9aa59cf..e400d20 100644
 +                    } else {
 +                        "Fullscreen"
 +                    };
++                    let options_label = lang::get_or(
++                        "menu.options",
++                        if is_fr { "Options..." } else { "Options..." },
++                    );
 +                    return vec![
 +                        b(cx - 110.0, web_play_top(h), 220.0, play_label, true, 4)
 +                            .identified("play-minefactory"),
-+                        b(cx - 110.0, web_play_top(h) + 28.0, 106.0, auth_label, true, 20)
++                        b(cx - 110.0, web_play_top(h) + 26.0, 106.0, auth_label, true, 20)
 +                            .identified("auth-action"),
-+                        b(cx + 4.0, web_play_top(h) + 28.0, 106.0, fs_label, true, 25)
++                        b(cx + 4.0, web_play_top(h) + 26.0, 106.0, fs_label, true, 25)
 +                            .identified("fullscreen-toggle"),
++                        b(cx - 110.0, web_play_top(h) + 52.0, 220.0, &options_label, true, 3)
++                            .identified("options")
++                            .does(crate::widgets::Action::Options),
 +                    ];
 +                }
 +                #[cfg(not(target_arch = "wasm32"))]
@@ -9523,7 +10191,7 @@ index 9aa59cf..e400d20 100644
                  let mut buttons = vec![
                      b(
                          cx - 100.0,
-@@ -128,6 +162,7 @@ impl Title {
+@@ -128,6 +169,7 @@ impl Title {
                      buttons.push(button);
                  }
                  buttons

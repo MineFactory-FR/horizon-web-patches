@@ -340,6 +340,8 @@ pub struct HitButton {
 
 #[derive(Clone)]
 pub enum ButtonAction {
+    CoreMovesPage(Option<usize>),
+    DismissCoreMoves([i32; 3]),
     Send(UiAction),
     ToggleAccordion,
     SelectAccordionRow(usize),
@@ -449,6 +451,7 @@ pub fn register_solar_pop<P: PackFinders + ?Sized>(packs: &mut P) -> Result<(), 
 }
 
 pub struct ClientUiState {
+    pub core_moves_page: Option<usize>,
     pub hud: HudSync,
     pub has_sync: bool,
     pub active_modal: ModalKind,
@@ -631,6 +634,7 @@ impl Default for ClientUiState {
             server_patch_notes: Vec::new(),
             server_patch_notes_epoch: String::new(),
             patch_notes_tab: 0,
+            core_moves_page: None,
             patch_notes_layout: None,
             skyfall_phase: SkyfallPhase::Idle,
             skyfall_abyss: 0.0,
@@ -667,6 +671,15 @@ impl ClientUiState {
     }
 }
 
+// A finished hand-delivery dismisses its own panel. Partial deposits, other
+// viewers, and a different panel opened in the meantime stay where they are.
+fn reveal_core(active: ModalKind, previous: &HudSync, next: &HudSync) -> bool {
+    active == ModalKind::HomesteadCore
+        && previous.open_modal == ModalKind::HomesteadCore
+        && next.open_modal == ModalKind::None
+        && next.core_tier > previous.core_tier
+}
+
 struct ClientSyncHandler {
     state: Arc<Mutex<ClientUiState>>,
 }
@@ -682,7 +695,7 @@ impl IPayloadHandler for ClientSyncHandler {
         *lock_sync(&OPEN_COUPLED) = sync
             .open_block
             .iter()
-            .filter(|open| open.electrified || open.coupler_level > 0)
+            .filter(|open| open.block_id == "baf2:coolant_mixer" || open.electrified || open.coupler_level > 0)
             .map(|open| (open.pos, open.block_id.clone()))
             .collect();
         {
@@ -697,8 +710,19 @@ impl IPayloadHandler for ClientSyncHandler {
                 st.server_patch_notes_epoch = sent_epoch;
                 st.patch_notes_layout = None;
             }
+            // Steady 2 Hz HUD syncs omit the 89-quest list when unchanged for this island (`P0-17`):
+            // carry forward the previously received list when `sync.quests` is empty.
+            if sync.quests.is_empty() && !st.hud.quests.is_empty() {
+                sync.quests = std::mem::take(&mut st.hud.quests);
+            }
+            if reveal_core(st.active_modal, &st.hud, &sync) {
+                st.open_mod_screen_now = false;
+                st.open_mod_guard_ticks = 0;
+                st.close_mod_screen = true;
+            }
             let seq_changed = sync.open_modal_seq != st.last_modal_seq && sync.open_modal != ModalKind::None;
             if seq_changed {
+                st.core_moves_page = None;
                 st.last_modal_seq = sync.open_modal_seq;
                 st.active_modal = sync.open_modal;
                 if !sync.open_bench_id.is_empty() {
@@ -943,6 +967,24 @@ pub fn truncate_str(s: &str, max_chars: usize) -> String {
 pub fn scaled_text_width(draw: &dyn DrawContext, text: &str, scale: f32, bold: bool) -> f32 {
     let base = draw.text_width(text) + if bold { text.chars().count() as f32 } else { 0.0 };
     base * scale
+}
+
+/// Fit a native label by the font metrics at the scale it will be drawn.
+pub(crate) fn fit_scaled_ellipsis(
+    draw: &dyn DrawContext,
+    text: &str,
+    max_w: f32,
+    scale: f32,
+    bold: bool,
+) -> String {
+    if scaled_text_width(draw, text, scale, bold) <= max_w {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    while !out.is_empty() && scaled_text_width(draw, &format!("{}…", out.trim_end()), scale, bold) > max_w {
+        out.pop();
+    }
+    format!("{}…", out.trim_end())
 }
 
 pub fn draw_scaled_text(
@@ -1754,7 +1796,9 @@ impl Hooks for Baf2UiMod {
                     }
                     send_now(host, &UiAction::RequestSync);
                     send_now(host, &UiAction::RequestIslandHub);
-                    send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
+                    if is_staff {
+                        send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
+                    }
                 }
             }
             keybinds::KEY_QUESTS => {
@@ -1781,7 +1825,9 @@ impl Hooks for Baf2UiMod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
                     }
                     send_now(host, &UiAction::RequestSync);
-                    send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
+                    if is_staff {
+                        send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
+                    }
                 }
             }
             keybinds::KEY_DIRECT_CRAFT if host.playing() => {
@@ -1805,7 +1851,9 @@ impl Hooks for Baf2UiMod {
                         host.mod_screen_open(BAF2_UI_MOD_ID);
                     }
                     send_now(host, &UiAction::RequestSync);
-                    send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
+                    if is_staff {
+                        send_now(host, &UiAction::Admin(AdminUiAction::RefreshAdminVault));
+                    }
                 }
             }
             keybinds::KEY_ADMIN_PANEL if is_staff => {
@@ -3359,6 +3407,11 @@ fn apply_button_action(st: &mut ClientUiState, action: ButtonAction) {
                 st.battery_take_apart_ticks = 80;
             }
         }
+        ButtonAction::CoreMovesPage(page) => st.core_moves_page = page,
+        ButtonAction::DismissCoreMoves(pos) => {
+            st.core_moves_page = None;
+            st.pending_actions.push(UiAction::CoreDismissMoves { pos });
+        }
         ButtonAction::CloseModScreen => {
             st.close_mod_screen = true;
         }
@@ -3448,6 +3501,20 @@ mod tests {
         MENU_ASSEMBLER_7, MENU_BURNER_5, MENU_DRILL_3, MENU_DRILL_BURNER_4, MENU_ELEC_4,
         MENU_GEN_1, MENU_MOB_7,
     };
+
+    #[test]
+    fn only_a_completed_local_core_delivery_reveals_the_island() {
+        let core = ModalKind::HomesteadCore;
+        let old = HudSync { core_tier: 4, open_modal: core, ..HudSync::default() };
+        let next = HudSync { core_tier: 5, open_modal: ModalKind::None, ..HudSync::default() };
+        assert!(reveal_core(core, &old, &next));
+        assert!(!reveal_core(ModalKind::Quests, &old, &next));
+        assert!(!reveal_core(core, &old, &old));
+        assert!(!reveal_core(core, &old, &HudSync { open_modal: core, ..next.clone() }));
+        assert!(!reveal_core(core, &old, &HudSync { core_tier: 4, ..next.clone() }));
+        assert!(!reveal_core(core, &old, &HudSync { core_tier: 3, ..next.clone() }));
+        assert!(!reveal_core(core, &HudSync::default(), &next));
+    }
 
     struct Repository {
         kind: PackType,

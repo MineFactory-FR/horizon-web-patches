@@ -21,13 +21,14 @@ use crate::{
     draw_bx_button, draw_bx_close_btn, draw_dashed_outline, draw_item_id, draw_mc_divider,
     draw_mc_furnace_arrow, draw_mc_furnace_flame, draw_mc_monitor, draw_mc_panel_inset,
     draw_mc_slot, draw_mc_stone_card, draw_mc_window, draw_rect_outline, draw_scaled_text,
-    draw_scrollbar, point_in, scaled_text_width, truncate_str,
+    draw_scrollbar, fit_scaled_ellipsis, point_in, scaled_text_width, truncate_str,
 };
+use crate::i18n::tr;
 use horizon_baf2_proto::{
     ASSEMBLER_TARGETS, BENCH_RECIPES, BlockSnapshot, MENU_ASSEMBLER_7, MENU_BURNER_5, MENU_DRILL_3,
     MENU_DRILL_BURNER_4, MENU_ELEC_4, MENU_GEN_1, MENU_MOB_7, SYNTHESIZER_PLANTS, UiAction,
     assembler_target_min_tier, format_compact_rate, machine_accordion_sections, machine_row_min_tier,
-    machine_rows_taking, mob_farm_spec, pretty_item_name, slot_coords_for_menu as proto_slot_coords_for_menu, tier_display_name,
+    machine_rows_taking, mob_farm_spec, slot_coords_for_menu as proto_slot_coords_for_menu, tier_display_name,
 };
 use mod_api::{ClientHost, DrawContext, Text};
 
@@ -134,12 +135,22 @@ pub fn render_horizontal_machine(
     // Header bar: block icon + shadowless `#404040` title + drawer toggle (`«`/`»`) + subtle stone `[×]`
     draw_item_id(host, draw, &snap.block_id, [x + 6.0, y + 4.0], 14.0);
     let mach_title = crate::i18n::item_label(host, fr, &snap.block_id);
-    let hdr_name = if mach_title.is_empty() { snap.display_name.as_str() } else { mach_title.as_str() };
+    let hdr_name = if mach_title.is_empty() {
+        snap.display_name.as_str()
+    } else {
+        mach_title.as_str()
+    };
+    let room = 116.0;
+    let title_scale = (room / scaled_text_width(draw, hdr_name, 1.0, false).max(1.0)).clamp(0.68, 0.90);
+    let label = fit_scaled_ellipsis(draw, hdr_name, room, title_scale, false);
+    if label != hdr_name && point_in(mouse, [x + 22.0, y + 4.0, room, 13.0]) {
+        tooltip = Some(vec![Text::literal(hdr_name.to_owned())]);
+    }
     draw_scaled_text(
         draw,
-        &truncate_str(hdr_name, 17),
+        &label,
         [x + 22.0, y + 7.5],
-        0.90,
+        title_scale,
         MC_TEXT_DARK,
         false,
         false,
@@ -202,11 +213,12 @@ pub fn render_horizontal_machine(
         if point_in(mouse, g_rect) {
             tooltip = Some(vec![
                 Text::literal(format!(
-                    "Island Power: {}/{}",
+                    "{} · {}/{}",
+                    tr(fr, "Énergie de l’île", "Island power"),
                     format_compact_rate(st.hud.island_power.round() as u32),
                     format_compact_rate(st.hud.island_power_cap.round() as u32)
                 )),
-                Text::literal("Click for Island Power Details"),
+                Text::literal(tr(fr, "Voir l’énergie de l’île", "Click for Island Power Details")),
             ]);
         }
     }
@@ -240,14 +252,24 @@ pub fn render_horizontal_machine(
         if point_in(mouse, w_rect) {
             tooltip = Some(vec![
                 Text::literal(if snap.block_id == "baf2:coolant_mixer" {
-                    format!("Water In: {}/{}", snap.water_in_stored, snap.water_in_cap)
+                    format!(
+                        "{} · {}/{}",
+                        tr(fr, "Arrivée d’eau", "Water in"),
+                        snap.water_in_stored,
+                        snap.water_in_cap
+                    )
                 } else {
                     format!(
-                        "Water: {}",
-                        if snap.water_connected { "Connected" } else { "Not piped" }
+                        "{} · {}",
+                        tr(fr, "Eau", "Water"),
+                        if snap.water_connected {
+                            tr(fr, "Raccordée", "Connected")
+                        } else {
+                            tr(fr, "Sans tuyau", "Not piped")
+                        }
                     )
                 }),
-                Text::literal("Click for Water Network Details"),
+                Text::literal(tr(fr, "Voir le réseau d’eau", "Click for Water Network Details")),
             ]);
         }
     }
@@ -271,8 +293,17 @@ pub fn render_horizontal_machine(
         });
         if point_in(mouse, c_rect) {
             tooltip = Some(vec![
-                Text::literal(format!("Cryo Out: {}/{}", snap.cryo_out_stored, snap.cryo_out_cap)),
-                Text::literal("Click for Cryo Coolant Network Details"),
+                Text::literal(format!(
+                    "{} · {}/{}",
+                    tr(fr, "Sortie cryo", "Cryo out"),
+                    snap.cryo_out_stored,
+                    snap.cryo_out_cap
+                )),
+                Text::literal(tr(
+                    fr,
+                    "Voir le circuit de refroidissement",
+                    "Click for Cryo Coolant Network Details",
+                )),
             ]);
         }
     }
@@ -304,7 +335,7 @@ pub fn render_horizontal_machine(
     let slot_ghosts = if ghost_locked || loaded_row == Some(None) {
         Vec::new()
     } else {
-        compute_machine_slot_ghosts(menu_id, &snap, st.selected_accordion_row, is_electrified)
+        compute_machine_slot_ghosts(menu_id, &snap, st.selected_accordion_row, is_electrified, st.hud.effective_tier)
     };
 
     for (slot_idx, &(sx, sy, is_out)) in coords.iter().enumerate() {
@@ -430,7 +461,10 @@ pub fn render_horizontal_machine(
         MENU_MOB_7 => {
             draw_scaled_text(draw, "Cage", [x + 32.0, y + 34.0], 0.68, MC_TEXT_SUB, false, false);
             draw_mc_furnace_arrow(draw, [x + 56.0, y + 45.0], prog);
-            let mob_lbl = snap.mob_cage_type.as_deref().unwrap_or("No Creature");
+            let mob_lbl = snap
+                .mob_cage_type
+                .as_deref()
+                .unwrap_or(tr(fr, "Aucune créature", "No Creature"));
             draw_scaled_text(
                 draw,
                 &truncate_str(mob_lbl, 16),
@@ -443,9 +477,9 @@ pub fn render_horizontal_machine(
         }
         MENU_DRILL_3 => {
             let sub = if snap.block_id == "baf2:sky_tap" {
-                "Sky Tap · Wilds".to_owned()
+                tr(fr, "Extracteur du vide", "Sky Tap · Wilds").to_owned()
             } else {
-                format!("Vein: {}", snap.deposit_yield.as_deref().unwrap_or("None"))
+                format!("{} · {}", crate::i18n::tr(fr, "Filon", "Vein"), snap.deposit_yield.as_deref().unwrap_or("—"))
             };
             draw_scaled_text(draw, &truncate_str(&sub, 14), [x + 30.0, y + 29.0], 0.72, MC_TEXT_DARK, false, false);
             draw_mc_furnace_arrow(draw, [x + 56.0, y + 45.0], prog);
@@ -463,9 +497,9 @@ pub fn render_horizontal_machine(
             }
             draw_mc_furnace_arrow(draw, [x + 70.0, y + 45.0], prog);
             let sub = if snap.block_id == "baf2:tree_cutter" {
-                "Cuts log by log".to_owned()
+                crate::i18n::tr(fr, "Bûche par bûche", "Cuts log by log").to_owned()
             } else {
-                format!("Vein: {}", snap.deposit_yield.as_deref().unwrap_or("None"))
+                format!("{} · {}", crate::i18n::tr(fr, "Filon", "Vein"), snap.deposit_yield.as_deref().unwrap_or("—"))
             };
             draw_scaled_text(draw, &truncate_str(&sub, 18), [x + 46.0, y + 69.0], 0.68, MC_TEXT_SUB, false, false);
         }
@@ -480,10 +514,12 @@ pub fn render_horizontal_machine(
             } else {
                 draw_mc_furnace_flame(draw, [x + 80.0, y + 27.0], bar_r);
             }
+            let rate = 12 * horizon_baf2_proto::coupler_multiplier(snap.coupler_level);
+            let mixer_lbl = format!("{} · {rate} Cryo/s", crate::i18n::tr(fr, "Biomasse", "Biomass"));
             let rate_lbl = match snap.block_id.as_str() {
-                "baf2:volt_engine" => "Voltite Cell · +100/s",
-                "baf2:coolant_mixer" => "Biomass · +12 Cryo/s",
-                _ => "Coal / Charcoal · +20/s",
+                "baf2:volt_engine" => crate::i18n::tr(fr, "Cellule · +100/s", "Voltite Cell · +100/s"),
+                "baf2:coolant_mixer" => mixer_lbl.as_str(),
+                _ => crate::i18n::tr(fr, "Charbon · +20/s", "Coal / Charcoal · +20/s"),
             };
             let rw = scaled_text_width(draw, rate_lbl, 0.72, false);
             draw_scaled_text(
@@ -538,8 +574,13 @@ pub fn render_horizontal_machine(
                 kind: ButtonAction::Send(UiAction::RemoveCoupler { pos: snap.pos }),
             });
             if uhov {
+                let header = if fr {
+                    format!("Coupleur {short_name} (vitesse {speed})")
+                } else {
+                    format!("{short_name} Coupler ({speed} speed)")
+                };
                 tooltip = Some(vec![
-                    Text::literal(format!("{short_name} Coupler ({speed} speed)")),
+                    Text::literal(header),
                     Text::literal(crate::i18n::tr(
                         fr,
                         "Clic : le reprendre. Déposez-en un autre pour l'échanger",
@@ -550,7 +591,7 @@ pub fn render_horizontal_machine(
         } else {
             draw_scaled_text(
                 draw,
-                "+ Coupler",
+                crate::i18n::tr(fr, "+ Coupleur", "+ Coupler"),
                 [urect[0] + 10.0, urect[1] + 4.5],
                 0.72,
                 MC_TEXT_DARK,
@@ -563,10 +604,14 @@ pub fn render_horizontal_machine(
             });
             if uhov {
                 tooltip = Some(vec![
-                    Text::literal("Upgrade Slot (Power / Advanced / Nova Coupler)"),
+                    Text::literal(tr(
+                        fr,
+                        "Coupleur classique, avancé ou Nova",
+                        "Upgrade Slot (Power / Advanced / Nova Coupler)",
+                    )),
                     Text::literal(crate::i18n::tr(
                         fr,
-                        "Déposez un Coupler ici, ou cliquez pour poser le meilleur de l'inventaire",
+                        "Déposez un Coupleur ici, ou cliquez pour poser le meilleur de l'inventaire",
                         "Drop a Coupler here, or click to fit the best one you carry",
                     )),
                 ]);
@@ -596,9 +641,13 @@ pub fn render_horizontal_machine(
     };
     let status_r = [x + 8.0, y + 83.0, 160.0, 13.0];
     draw_mc_monitor(draw, status_r, Some(pill_col));
+    let status = fit_scaled_ellipsis(draw, &pill_txt, status_r[2] - 12.0, 0.72, false);
+    if status != pill_txt && point_in(mouse, status_r) {
+        tooltip = Some(vec![Text::literal(pill_txt)]);
+    }
     draw_scaled_text(
         draw,
-        &truncate_str(&pill_txt, 29),
+        &status,
         [status_r[0] + 6.0, status_r[1] + 3.5],
         0.72,
         pill_col,
@@ -760,23 +809,33 @@ fn render_recipe_accordion(
     area: [f32; 4],
     snap: &BlockSnapshot,
 ) -> Option<Vec<Text>> {
+    let fr = crate::i18n::client_is_french(host);
     let sections = machine_accordion_sections(&snap.block_id);
     if sections.is_empty() {
-        draw_scaled_text(draw, "Machine Info", [area[0] + 2.0, area[1] + 2.0], 0.80, MC_TEXT_DARK, false, false);
+        draw_scaled_text(draw, tr(fr, "Fonctionnement", "Machine guide"), [area[0] + 2.0, area[1] + 2.0], 0.80, MC_TEXT_DARK, false, false);
         draw_mc_panel_inset(draw, [area[0], area[1] + 15.0, area[2], area[3] - 16.0], None, None);
-        draw_scaled_text(
-            draw,
-            "Automated machine",
-            [area[0] + 6.0, area[1] + 24.0],
-            0.74,
-            MC_TEXT_SUB,
-            false,
-            false,
-        );
+        let lines: &[(&str, &str)] = match snap.block_id.as_str() {
+            "baf2:coolant_mixer" => &[
+                ("Entrée", "Input"), ("Biomasse dans la case", "Biomass in slot"), ("Débit d’eau suffisant", "Sufficient water flow"),
+                ("Sortie", "Output"), ("Cryo liquide", "Liquid Cryo"), ("Vers cuve ou réacteur", "To tank or reactor"),
+                ("Aucune cellule", "No cells"), ("La sortie doit rester", "Keep the outlet"), ("libre pour produire.", "open to produce."),
+            ],
+            "baf2:generator" => &[("Combustible", "Fuel"), ("Charbon ou charbon", "Coal or charcoal"), ("de bois", "in the slot"), ("Sortie", "Output"), ("Courant de l’île", "Island power")],
+            "baf2:volt_engine" => &[("Combustible", "Fuel"), ("Cellule de voltite", "Voltite cell"), ("Une par cycle", "One per cycle"), ("Sortie", "Output"), ("Courant de l’île", "Island power")],
+            "baf2:sky_tap" => &[("Position", "Position"), ("Vide sous la base", "Void below"), ("Ciel dégagé", "Open sky above")],
+            "baf2:tree_cutter" => &[("Bois", "Timber"), ("Arbre devant la lame", "Tree ahead of blade"), ("Gardez la sortie libre", "Keep output free")],
+            _ => &[("Machine automatique", "Automated machine")],
+        };
+        for (i, &(f, en)) in lines.iter().enumerate() {
+            let y = area[1] + 24.0 + i as f32 * 12.0 + (i / 3) as f32 * 6.0;
+            if y + 9.0 > area[1] + area[3] - 3.0 { break; }
+            draw_scaled_text(draw, tr(fr, f, en), [area[0] + 6.0, y], 0.71,
+                if i % 3 == 0 { MC_GREEN_DARK } else { MC_TEXT_DARK }, false, false);
+        }
         if let Some(ref dep) = snap.deposit_yield {
             draw_scaled_text(
                 draw,
-                &truncate_str(&format!("Deposit: {dep}"), 22),
+                &truncate_str(&format!("{} · {dep}", tr(fr, "Filon", "Deposit")), 22),
                 [area[0] + 6.0, area[1] + 38.0],
                 0.72,
                 MC_TEXT_DARK,
@@ -788,15 +847,31 @@ fn render_recipe_accordion(
     }
 
     let mut tooltip: Option<Vec<Text>> = None;
-    let total_rows: usize = sections.iter().map(|s| s.rows.len()).sum();
-    let hdr_txt = if sections[0].header.contains('(') {
-        sections[0].header.to_owned()
-    } else {
-        format!("{} ({total_rows})", sections[0].header)
+    let section_title = |index: usize| {
+        let section = &sections[index];
+        let count = section.rows.len();
+        let name = match snap.block_id.as_str() {
+            "baf2:tree_cutter" => tr(fr, "Coupe et replante", "Cut and replant"),
+            "baf2:crop_harvester" => tr(fr, "Récolte arrière 3×3", "Rear harvest 3×3"),
+            "baf2:sky_tap" => tr(fr, "Ciel dégagé", "Open sky"),
+            "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill" => tr(fr, "Sous la foreuse", "Below drill"),
+            "baf2:recycler" if index == 0 => tr(fr, "Pièces recyclées", "Recycled parts"),
+            "baf2:recycler" => tr(fr, "Graines recyclées", "Recycled seeds"),
+            _ => tr(fr, "Recettes", "Recipes"),
+        };
+        let seconds = section
+            .header
+            .split_once(" · ")
+            .and_then(|(_, suffix)| suffix.split_whitespace().next()?.parse::<u32>().ok());
+        match seconds {
+            Some(t) => format!("{name} ({count}) · {t} s"),
+            None => format!("{name} ({count})"),
+        }
     };
+    let hdr_txt = fit_scaled_ellipsis(draw, &section_title(0), area[2] - 4.0, 0.74, false);
     draw_scaled_text(
         draw,
-        &truncate_str(&hdr_txt, 28),
+        &hdr_txt,
         [area[0] + 2.0, area[1] + 2.5],
         0.74,
         MC_TEXT_DARK,
@@ -822,22 +897,32 @@ fn render_recipe_accordion(
     let _ = draw.push_clip(clip_inner);
     let mut cy = list_rect[1] + 2.0 - st.accordion_scroll;
     let mut flat_idx = 0usize;
+    let mut quest_marker_visible = false;
     for (si, sec) in sections.iter().enumerate() {
         if si > 0 {
             if cy + 12.0 >= list_rect[1] && cy <= list_rect[1] + list_rect[3] {
-                draw_scaled_text(draw, sec.header, [clip_inner[0] + 3.0, cy + 2.0], 0.68, MC_BLUE_DARK, false, false);
+                draw_scaled_text(
+                    draw,
+                    &section_title(si),
+                    [clip_inner[0] + 3.0, cy + 2.0],
+                    0.68,
+                    MC_BLUE_DARK,
+                    false,
+                    false,
+                );
             }
             cy += 12.0;
         }
         for r in sec.rows {
             let row_i = flat_idx;
             flat_idx += 1;
+            let r = &horizon_baf2_proto::visible_row(r, st.hud.effective_tier);
             let unlock_tier = machine_row_min_tier(r);
             if unlock_tier > st.hud.effective_tier.max(1) {
                 if cy + row_h >= list_rect[1] && cy <= list_rect[1] + list_rect[3] {
                     let rrect = [clip_inner[0] + 1.0, cy, clip_inner[2] - 2.0, row_h - 1.5];
-                    if draw_locked_row(draw, rrect, unlock_tier, mouse, clip_inner) {
-                        tooltip = Some(locked_tooltip(unlock_tier));
+                    if draw_locked_row(draw, rrect, unlock_tier, mouse, clip_inner, fr) {
+                        tooltip = Some(locked_tooltip(unlock_tier, fr));
                     }
                 }
                 cy += row_h;
@@ -894,43 +979,73 @@ fn render_recipe_accordion(
                 draw_scaled_text(draw, "→", [arr_x, rrect[1] + 4.5], 0.72, MC_TEXT_SUB, false, false);
                 let out_x = arr_x + 9.0;
                 draw_item_id(host, draw, r.out_item, [out_x, rrect[1] + 2.0], 12.0);
-                let mut label = if r.out_count > 1 {
-                    format!("x{} {}", r.out_count, r.out_label)
+                let localized = if fr {
+                    crate::i18n::item_label(host, fr, r.out_item)
                 } else {
                     r.out_label.to_owned()
                 };
-                if !r.bonus_text.is_empty() {
-                    label = format!("{label} {}", r.bonus_text);
-                }
-                let max_ch = if need_quest { 11 } else { 14 };
-                draw_scaled_text(
-                    draw,
-                    &truncate_str(&label, max_ch),
-                    [out_x + 14.0, rrect[1] + 4.5],
-                    0.66,
-                    MC_TEXT_DARK,
-                    false,
-                    false,
-                );
+                // Reserve the odds and quest marker before fitting the localized name.
+                let y = rrect[1] + 4.5;
+                let mut right = rrect[0] + rrect[2] - 3.0;
                 if need_quest {
-                    draw_scaled_text(draw, "[!]", [rrect[0] + rrect[2] - 13.0, rrect[1] + 4.5], 0.68, MC_AMBER_DARK, false, false);
+                    quest_marker_visible = true;
+                    right -= scaled_text_width(draw, "[!]", 0.68, false);
+                    draw_scaled_text(draw, "[!]", [right, y], 0.68, MC_AMBER_DARK, false, false);
+                    right -= 2.0;
                 }
+                if !r.bonus_text.is_empty() {
+                    let odds = if fr { r.bonus_text.replace('.', ",") } else { r.bonus_text.to_owned() };
+                    right -= scaled_text_width(draw, &odds, 0.66, false);
+                    draw_scaled_text(draw, &odds, [right, y], 0.66, MC_TEXT_DARK, false, false);
+                    right -= 3.0;
+                }
+                let name = if r.out_count > 1 {
+                    format!("x{} {}", r.out_count, localized)
+                } else {
+                    localized.clone()
+                };
+                let left = out_x + 14.0;
+                let label = fit_scaled_ellipsis(draw, &name, right - left, 0.66, false);
+                draw_scaled_text(draw, &label, [left, y], 0.66, MC_TEXT_DARK, false, false);
                 if hov {
                     let mut lines = vec![Text::literal(format!(
                         "{}x {} -> {}x {}",
                         r.in_count,
-                        pretty_item_name(r.in_item),
+                        crate::i18n::item_label(host, fr, r.in_item),
                         r.out_count,
-                        r.out_label
+                        localized
                     ))];
                     if let Some(bi) = r.bonus_item {
-                        lines.push(Text::literal(format!("Bonus {}: {}", r.bonus_text, pretty_item_name(bi))));
+                        lines.push(Text::literal(format!(
+                            "Bonus {}: {}",
+                            r.bonus_text,
+                            crate::i18n::item_label(host, fr, bi)
+                        )));
                     }
                     if !r.footnote.is_empty() {
-                        lines.push(Text::literal(r.footnote));
+                        lines.push(Text::literal(match (r.footnote, fr) {
+                            ("Fertiliser before Atomic 1", true) => "Engrais avant le palier 11",
+                            ("From Atomic 1 it gives Biomass instead", true) => "Biomasse dès le palier 11",
+                            ("Only at Core tiers 1 and 2", true) => "Uniquement aux paliers 1 et 2",
+                            ("Odds from Core tier 5", true) => "Probabilité à partir du palier 5",
+                            ("From Core tier 5", true) => "À partir du palier 5",
+                            ("Each ripe wheat: Wheat and a seed", true) => "Un blé mûr donne un blé et une graine.",
+                            ("With Fertiliser, harvested crops grow back twice as fast", true) => {
+                                "L’engrais accélère la repousse des cultures par deux."
+                            }
+                            ("15/min under any drill", true) => "15/min sous toute foreuse",
+                            (note, true) if note.starts_with("Plant a sapling") => {
+                                "Plantez sur la terre à l’arrière. L’arbre pousse en une minute environ."
+                            }
+                            _ => r.footnote,
+                        }));
                     }
                     if need_quest {
-                        lines.push(Text::literal("[!] Your quest needs this"));
+                        lines.push(Text::literal(tr(
+                            fr,
+                            "[!] Requis pour votre quête",
+                            "[!] Your quest needs this",
+                        )));
                     }
                     tooltip = Some(lines);
                 }
@@ -947,22 +1062,31 @@ fn render_recipe_accordion(
         st.accordion_max_scroll,
     );
 
-    draw_scaled_text(
-        draw,
-        "[!] Your quest needs this",
-        [area[0] + 2.0, area[1] + area[3] - 9.0],
-        0.66,
-        MC_AMBER_DARK,
-        false,
-        false,
-    );
+    if quest_marker_visible {
+        draw_scaled_text(
+            draw,
+            tr(fr, "[!] Requis pour votre quête", "[!] Your quest needs this"),
+            [area[0] + 2.0, area[1] + area[3] - 9.0],
+            0.66,
+            MC_AMBER_DARK,
+            false,
+            false,
+        );
+    }
     tooltip
 }
 
 /// A recipe the player has not unlocked yet: a greyed row laid out like a real one, with a flat
 /// shadow tile where each item would be, no name and no ingredient, and a padlock on the right,
 /// so nothing of the later game shows. Not clickable. Returns whether the mouse is over it.
-fn draw_locked_row(draw: &mut dyn DrawContext, rrect: [f32; 4], unlock_tier: u32, mouse: [f32; 2], clip: [f32; 4]) -> bool {
+fn draw_locked_row(
+    draw: &mut dyn DrawContext,
+    rrect: [f32; 4],
+    unlock_tier: u32,
+    mouse: [f32; 2],
+    clip: [f32; 4],
+    fr: bool,
+) -> bool {
     const CARD: u32 = 0xFFB4B4B8;
     const SHADOW: u32 = 0xFF55555E;
     const SHADOW_DEEP: u32 = 0xFF34343C;
@@ -975,11 +1099,21 @@ fn draw_locked_row(draw: &mut dyn DrawContext, rrect: [f32; 4], unlock_tier: u32
         draw.fill([tile_x + 1.0, y + 1.0, 10.0, 10.0], SHADOW_DEEP);
     }
     draw_scaled_text(draw, "→", [x + 14.0, rrect[1] + 4.5], 0.72, GREY_TEXT, false, false);
-    // "Tier 3", "Stage 5", "Atomic 1": when it opens, never what it is.
+    // "Tier 3" / "Palier 3", "Stage 5" / "Stade 5", "Atomic 1" / "Atomique 1": when it opens, never what it is.
+    let label_owned: String;
     let label = if unlock_tier == u32::MAX {
-        "Locked"
+        tr(fr, "Verrouillé", "Locked")
     } else {
-        tier_display_name(unlock_tier).split(':').next().unwrap_or("Locked")
+        let raw = tier_display_name(unlock_tier).split(':').next().unwrap_or("Locked").trim();
+        if fr {
+            label_owned = raw
+                .replace("Tier ", "Palier ")
+                .replace("Stage ", "Stade ")
+                .replace("Atomic ", "Atomique ");
+            label_owned.as_str()
+        } else {
+            raw
+        }
     };
     draw_scaled_text(draw, label, [x + 38.0, rrect[1] + 4.5], 0.66, GREY_TEXT, false, false);
     // Padlock: shackle, body, keyhole.
@@ -992,10 +1126,13 @@ fn draw_locked_row(draw: &mut dyn DrawContext, rrect: [f32; 4], unlock_tier: u32
     point_in(mouse, rrect) && point_in(mouse, clip)
 }
 
-fn locked_tooltip(unlock_tier: u32) -> Vec<Text> {
-    let mut lines = vec![Text::literal("Locked recipe")];
+fn locked_tooltip(unlock_tier: u32, fr: bool) -> Vec<Text> {
+    let mut lines = vec![Text::literal(tr(fr, "Recette verrouillée", "Locked recipe"))];
     if unlock_tier != u32::MAX {
-        lines.push(Text::literal(format!("Unlocks at {}", tier_display_name(unlock_tier))));
+        lines.push(Text::literal(format!(
+            "{} {unlock_tier}",
+            tr(fr, "Disponible au palier", "Unlocks at tier")
+        )));
     }
     lines
 }
@@ -1009,13 +1146,18 @@ fn render_assembler_picker(
     area: [f32; 4],
     snap: &BlockSnapshot,
 ) -> Option<Vec<Text>> {
+    let fr = crate::i18n::client_is_french(host);
     let mut tooltip = None;
     let cur = snap.assembler_target.as_deref().unwrap_or(ASSEMBLER_TARGETS[0]);
     let tier = st.hud.effective_tier.max(1);
     let open_targets = ASSEMBLER_TARGETS.iter().filter(|t| assembler_target_min_tier(t) <= tier).count();
     draw_scaled_text(
         draw,
-        &format!("Can make ({open_targets}/{})", ASSEMBLER_TARGETS.len()),
+        &format!(
+            "{} ({open_targets}/{})",
+            tr(fr, "Fabrications", "Can make"),
+            ASSEMBLER_TARGETS.len()
+        ),
         [area[0] + 2.0, area[1] + 2.0],
         0.80,
         MC_TEXT_DARK,
@@ -1037,8 +1179,8 @@ fn render_assembler_picker(
         if unlock_tier > tier {
             if cy + row_h >= list_rect[1] && cy <= list_rect[1] + list_rect[3] {
                 let rrect = [clip_inner[0] + 1.0, cy, clip_inner[2] - 2.0, row_h - 1.5];
-                if draw_locked_row(draw, rrect, unlock_tier, mouse, clip_inner) {
-                    tooltip = Some(locked_tooltip(unlock_tier));
+                if draw_locked_row(draw, rrect, unlock_tier, mouse, clip_inner, fr) {
+                    tooltip = Some(locked_tooltip(unlock_tier, fr));
                 }
             }
             cy += row_h;
@@ -1056,9 +1198,11 @@ fn render_assembler_picker(
                 None,
             );
             draw_item_id(host, draw, tid, [rrect[0] + 2.0, rrect[1] + 1.5], 12.0);
+            let name = crate::i18n::item_label(host, fr, tid);
+            let label = fit_scaled_ellipsis(draw, &name, rrect[2] - 19.0, 0.68, false);
             draw_scaled_text(
                 draw,
-                &truncate_str(&pretty_item_name(tid), 18),
+                &label,
                 [rrect[0] + 16.0, rrect[1] + 4.5],
                 0.68,
                 if sel { MC_GREEN_DARK } else { MC_TEXT_DARK },
@@ -1076,8 +1220,12 @@ fn render_assembler_picker(
             }
             if hov {
                 tooltip = Some(vec![
-                    Text::literal(pretty_item_name(tid)),
-                    Text::literal("Click to teach this recipe to the Assembler"),
+                    Text::literal(name),
+                    Text::literal(tr(
+                        fr,
+                        "Apprendre cette recette à l’assembleur",
+                        "Click to teach this recipe to the Assembler",
+                    )),
                 ]);
             }
         }
@@ -1102,12 +1250,27 @@ fn render_synthesizer_grid(
     area: [f32; 4],
     snap: &BlockSnapshot,
 ) -> Option<Vec<Text>> {
+    let fr = crate::i18n::client_is_french(host);
     let mut tooltip = None;
     let cur = snap.synth_plant.as_deref().unwrap_or("baf2:dusk_moss");
-    draw_scaled_text(draw, "Plants (36)", [area[0] + 2.0, area[1] + 2.0], 0.80, MC_TEXT_DARK, false, false);
     draw_scaled_text(
         draw,
-        &truncate_str(&pretty_item_name(cur), 20),
+        &format!(
+            "{} ({})",
+            tr(fr, "Plantes", "Plants"),
+            horizon_baf2_proto::SYNTHESIZER_PLANTS.len()
+        ),
+        [area[0] + 2.0, area[1] + 2.0],
+        0.80,
+        MC_TEXT_DARK,
+        false,
+        false,
+    );
+    let plant = crate::i18n::item_label(host, fr, cur);
+    let plant = fit_scaled_ellipsis(draw, &plant, area[2] - 4.0, 0.70, false);
+    draw_scaled_text(
+        draw,
+        &plant,
         [area[0] + 2.0, area[1] + 12.0],
         0.70,
         MC_GREEN_DARK,
@@ -1148,8 +1311,12 @@ fn render_synthesizer_grid(
         });
         if hov {
             tooltip = Some(vec![
-                Text::literal(pretty_item_name(pid)),
-                Text::literal("Click to set Synthesizer target plant"),
+                Text::literal(crate::i18n::item_label(host, fr, pid)),
+                Text::literal(tr(
+                    fr,
+                    "Choisir cette plante à synthétiser",
+                    "Click to set Synthesizer target plant",
+                )),
             ]);
         }
     }
@@ -1204,7 +1371,7 @@ fn render_mob_farm_drops(
     if drops.is_empty() {
         draw_scaled_text(
             draw,
-            "Insert a filled Mob Cage",
+            tr(fr, "Insérez une cage occupée", "Insert a filled Mob Cage"),
             [area[0] + 2.0, area[1] + 38.0],
             0.70,
             MC_TEXT_SUB,
@@ -1234,14 +1401,18 @@ fn render_mob_farm_drops(
         draw_item_id(host, draw, did, [row[0] + 3.0, row[1] + 3.5], 14.0);
         draw_scaled_text(
             draw,
-            &truncate_str(&pretty_item_name(did), 12),
+            &truncate_str(&crate::i18n::item_label(host, fr, did), 12),
             [row[0] + 19.0, row[1] + 7.0],
             0.70,
             if voided { MC_TEXT_SUB } else { MC_TEXT_DARK },
             false,
             false,
         );
-        let badge = if voided { "VOID" } else { "KEEP" };
+        let badge = if voided {
+            tr(fr, "JETER", "VOID")
+        } else {
+            tr(fr, "GARDER", "KEEP")
+        };
         draw_scaled_text(
             draw,
             badge,
@@ -1260,11 +1431,11 @@ fn render_mob_farm_drops(
         });
         if hov {
             tooltip = Some(vec![
-                Text::literal(pretty_item_name(did)),
+                Text::literal(crate::i18n::item_label(host, fr, did)),
                 Text::literal(if voided {
-                    "Click to KEEP this drop"
+                    tr(fr, "Cliquez pour garder ce butin", "Click to KEEP this drop")
                 } else {
-                    "Click to VOID this drop"
+                    tr(fr, "Cliquez pour détruire ce butin", "Click to VOID this drop")
                 }),
             ]);
         }
@@ -1330,6 +1501,7 @@ fn compute_machine_slot_ghosts(
     snap: &BlockSnapshot,
     selected_row: usize,
     is_electrified: bool,
+    tier: u32,
 ) -> Vec<(usize, String, u32)> {
     let mut out: Vec<(usize, String, u32)> = Vec::new();
     match menu_id {
@@ -1387,6 +1559,7 @@ fn compute_machine_slot_ghosts(
             let rows: Vec<_> = sections.iter().flat_map(|s| s.rows.iter()).collect();
             if let Some(r) = rows.get(selected_row).or_else(|| rows.first()) {
                 out.push((0, r.in_item.to_owned(), r.in_count));
+                let r = horizon_baf2_proto::visible_row(r, tier);
                 out.push((2, r.out_item.to_owned(), r.out_count));
                 if let Some(bi) = r.bonus_item {
                     out.push((3, bi.to_owned(), 1));
@@ -1461,7 +1634,7 @@ mod tests {
             let rows: Vec<_> = machine_accordion_sections(drill).iter().flat_map(|section| section.rows.iter()).collect();
             assert!(!rows.is_empty(), "{drill} has no recipe");
             for row in rows {
-                let vein = deposit_yield_to_item_id(Some(&pretty_item_name(row.out_item)));
+                let vein = deposit_yield_to_item_id(Some(&horizon_baf2_proto::pretty_item_name(row.out_item)));
                 assert_eq!(vein, row.out_item, "{drill}");
                 let shown = row_making(drill, vein).expect(drill);
                 let mut all = machine_accordion_sections(drill).iter().flat_map(|section| section.rows.iter());

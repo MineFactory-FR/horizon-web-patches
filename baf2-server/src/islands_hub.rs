@@ -832,6 +832,9 @@ impl Baf2Engine {
                 }
             }
             rt.player_home_island.insert(uuid, fallback_row.island_id.clone());
+            let _ = db.set_meta(&format!("dat_island:{uuid_str}"), &fallback_row.island_id);
+            rt.player_last_quest_hash.remove(&uuid);
+            rt.quest_guide_cache.remove(&uuid);
             rt.quest_banner_seen.remove(&uuid);
             rt.quest_banners.remove(&uuid);
             rt.homing_return.remove(&uuid);
@@ -978,9 +981,12 @@ impl Baf2Engine {
 
         let is_active = rt.player_home_island.get(&uuid).map(String::as_str) == Some(island_id);
         if is_active {
+            let _ = db.set_meta(&format!("dat_island:{uuid_str}"), island_id);
             grant_profile_starter_kit(host, player);
             let snap = capture_player_profile_inventory(&*host, player);
             let _ = db.save_profile_inventory(&uuid_str, island_id, &snap, true);
+            rt.player_last_quest_hash.remove(&uuid);
+            rt.quest_guide_cache.remove(&uuid);
             rt.quest_banner_seen.remove(&uuid);
             rt.quest_banners.remove(&uuid);
             rt.homing_return.remove(&uuid);
@@ -1345,31 +1351,58 @@ impl Baf2Engine {
             self.push_island_hub_sync(host, level, rt, player);
             return;
         }
+        let active_island = rt.player_home_island.get(&uuid).cloned();
         let mut total_items = 0u32;
         let mut claimed_batches = 0u32;
+        let mut skipped_other_profile = 0u32;
+        let mut blocked_reason: Option<&'static str> = None;
         for b in batches {
-            let mut batch_ok = true;
-            let mut batch_items = 0u32;
-            for it in &b.items {
-                if self.staff.is_item_eco_blocked(&it.item_id) {
-                    batch_ok = false;
-                    break;
-                }
-                if give_item(host, player, &it.item_id, it.count) {
-                    batch_items = batch_items.saturating_add(it.count);
-                } else {
-                    batch_ok = false;
-                    break;
-                }
+            // P0-16: Batches tagged with a specific `target_island_id` (e.g. trade_overflow /
+            // overflow_refund) can ONLY be claimed on that exact island profile (zero cross-profile smuggling).
+            if let Some(ref req_isl) = b.target_island_id
+                && !req_isl.is_empty()
+                && active_island.as_deref() != Some(req_isl.as_str())
+            {
+                skipped_other_profile += 1;
+                continue;
             }
-            if batch_ok {
-                if db.mark_recovery_chest_claimed(b.id, &uuid_str).unwrap_or(false) {
-                    claimed_batches += 1;
-                    total_items = total_items.saturating_add(batch_items);
+            // P0-16: Pre-validate EVERY item (eco-block, valid item ID, AND sufficient inventory room)
+            // BEFORE marking claimed or delivering a single item (eliminates partial-delivery infinite dupe!).
+            let mut needed_by_item: BTreeMap<&str, u32> = BTreeMap::new();
+            let mut batch_valid = true;
+            for it in &b.items {
+                if it.count == 0 {
+                    continue;
                 }
-            } else {
-                set_toast(rt, uuid, "Livraison interrompue (vérifiez la place dans votre inventaire).");
+                if self.staff.is_item_eco_blocked(&it.item_id) {
+                    blocked_reason = Some("Un objet de ce coffre est temporairement bloqué par l'administration.");
+                    batch_valid = false;
+                    break;
+                }
+                if make_stack(&*host, &it.item_id, 1).is_none() {
+                    blocked_reason = Some("Objet invalide dans ce coffre — contactez le staff.");
+                    batch_valid = false;
+                    break;
+                }
+                let e = needed_by_item.entry(it.item_id.as_str()).or_insert(0);
+                *e = e.saturating_add(it.count);
+            }
+            if !batch_valid {
+                continue;
+            }
+            if !has_inventory_room_for_batch(&*host, player, &needed_by_item) {
+                blocked_reason = Some("Libérez de la place dans votre inventaire pour réclamer ce coffre.");
                 break;
+            }
+            // Atomic claim BEFORE delivery guarantees zero duplicate claim on any subsequent error.
+            if !db.mark_recovery_chest_claimed(b.id, &uuid_str).unwrap_or(false) {
+                continue;
+            }
+            claimed_batches += 1;
+            for it in &b.items {
+                if it.count > 0 && give_item(host, player, &it.item_id, it.count) {
+                    total_items = total_items.saturating_add(it.count);
+                }
             }
         }
         if claimed_batches > 0 {
@@ -1378,6 +1411,14 @@ impl Baf2Engine {
                 rt,
                 uuid,
                 format!("Coffre de récupération réclamé (+{total_items} items) !"),
+            );
+        } else if let Some(msg) = blocked_reason {
+            set_toast(rt, uuid, msg);
+        } else if skipped_other_profile > 0 {
+            set_toast(
+                rt,
+                uuid,
+                "Ce coffre appartient à un autre profil d'île — changez d'île pour le réclamer.",
             );
         }
         self.push_island_hub_sync(host, level, rt, player);

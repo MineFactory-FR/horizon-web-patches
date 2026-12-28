@@ -149,7 +149,7 @@ impl AdminLabZone {
             Self::Sandbox => [0.5, 65.0, 256.5],
             Self::BugClone => [0.5, 65.0, -256.5],
             Self::CombatWilds => [256.5, 65.0, 0.5],
-            Self::QaShowroom => [-256.5, 65.0, 0.5],
+            Self::QaShowroom => [-256.5, 65.0, -21.0],
             Self::EconomyBench => [-256.5, 65.0, -256.5],
         }
     }

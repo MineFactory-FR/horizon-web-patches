@@ -304,6 +304,9 @@ pub struct PlayerLastLocation {
 #[derive(Clone)]
 pub struct WorldDb {
     conn: Arc<Mutex<Connection>>,
+    /// Dedicated WAL read-only connection used by RPC/metrics/leaderboard queries so background
+    /// reads never contend with game-tick write transactions (`P1-10`).
+    ro_conn: Arc<Mutex<Connection>>,
     db_path: PathBuf,
     member_role_cache:
         Arc<std::sync::RwLock<std::collections::HashMap<(String, String), Option<MemberRole>>>>,
@@ -619,8 +622,24 @@ impl WorldDb {
         )
         .map_err(|e| format!("seed world_meta: {e}"))?;
 
+        let rw_arc = Arc::new(Mutex::new(conn));
+        let ro_conn = if !db_path.as_os_str().is_empty()
+            && db_path != Path::new(":memory:")
+            && let Ok(ro) = Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+        {
+            let _ = ro.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;");
+            Arc::new(Mutex::new(ro))
+        } else {
+            Arc::clone(&rw_arc)
+        };
+
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn: rw_arc,
+            ro_conn,
             db_path,
             member_role_cache: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         })
@@ -2507,7 +2526,7 @@ impl WorldDb {
 
     /// Top industrial islands deduplicated to at most 1 best owned island per owner (`ADR-0021`).
     pub fn leaderboard(&self, limit: usize) -> Result<Vec<LeaderboardRow>, String> {
-        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let conn = self.ro_conn.lock().map_err(|_| "world_db ro mutex poisoned".to_owned())?;
         let mut stmt = conn
             .prepare(
                 "WITH ranked AS (
@@ -3364,6 +3383,7 @@ impl WorldDb {
         };
 
         let mut deleted_islands = 0usize;
+        let mut deleted_island_ids: Vec<String> = Vec::new();
         let mut promoted_islands = 0usize;
         for isl_id in &owned_islands {
             let other_members: i64 = tx
@@ -3383,6 +3403,7 @@ impl WorldDb {
                 let _ = tx.execute("DELETE FROM player_island_inventories WHERE island_id = ?1", params![isl_id]);
                 let _ = tx.execute("DELETE FROM player_last_locations WHERE island_id = ?1", params![isl_id]);
                 deleted_islands += 1;
+                deleted_island_ids.push(isl_id.clone());
             }
         }
 
@@ -3396,7 +3417,25 @@ impl WorldDb {
         );
         let _ = tx.execute("DELETE FROM pending_death_restores WHERE player_uuid = ?1", params![player_uuid]);
         let _ = tx.execute("DELETE FROM combat_log_penalties WHERE player_uuid = ?1", params![player_uuid]);
-        let _ = tx.execute("DELETE FROM recovery_chests WHERE player_uuid = ?1", params![player_uuid]);
+        tx.execute(
+            "DELETE FROM recovery_chests WHERE target_player_uuid = ?1 OR source_guest_uuid = ?1",
+            params![player_uuid],
+        )
+        .map_err(|e| format!("erase recovery_chests: {e}"))?;
+        tx.execute(
+            "UPDATE in_game_reports
+             SET reporter_uuid = 'erased', reporter_name = 'Erased Player'
+             WHERE reporter_uuid = ?1",
+            params![player_uuid],
+        )
+        .map_err(|e| format!("anonymize in_game_reports reporter: {e}"))?;
+        tx.execute(
+            "UPDATE in_game_reports
+             SET target_uuid = NULL, target_name = 'Erased Player', chat_evidence_json = '[]'
+             WHERE target_uuid = ?1",
+            params![player_uuid],
+        )
+        .map_err(|e| format!("anonymize in_game_reports target: {e}"))?;
         let _ = tx.execute("DELETE FROM staff_saved_state WHERE player_uuid = ?1", params![player_uuid]);
         let _ = tx.execute(
             "DELETE FROM world_meta WHERE key = ?1",
@@ -3415,6 +3454,7 @@ impl WorldDb {
             "erased": true,
             "player_uuid": player_uuid,
             "deleted_islands": deleted_islands,
+            "deleted_island_ids": deleted_island_ids,
             "promoted_islands": promoted_islands,
             "prefs_deleted": prefs_deleted,
             "dat_removed": dat_removed,
@@ -3825,7 +3865,7 @@ impl WorldDb {
     }
 
     pub fn stats_summary(&self) -> Result<WorldStatsSummary, String> {
-        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let conn = self.ro_conn.lock().map_err(|_| "world_db ro mutex poisoned".to_owned())?;
         let islands: i64 = conn
             .query_row("SELECT COUNT(*) FROM islands WHERE is_sandbox = 0", [], |r| r.get(0))
             .unwrap_or(0);
@@ -5148,7 +5188,7 @@ impl WorldDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{}%", s.to_ascii_lowercase()));
-        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let conn = self.ro_conn.lock().map_err(|_| "world_db ro mutex poisoned".to_owned())?;
         let mut stmt = conn
             .prepare(
                 "SELECT i.island_id, i.name, i.owner_uuid,
@@ -5234,7 +5274,7 @@ impl WorldDb {
     }
 
     pub fn count_in_game_reports(&self) -> u64 {
-        let Ok(conn) = self.conn.lock() else {
+        let Ok(conn) = self.ro_conn.lock() else {
             return 0;
         };
         conn.query_row(
@@ -5246,12 +5286,25 @@ impl WorldDb {
         .max(0) as u64
     }
 
+    /// RGPD 12-month moderation retention purge for closed in-game `/report` entries (`P0-3`).
+    pub fn purge_expired_in_game_reports(&self, retention_days: i64) -> Result<usize, String> {
+        let cutoff = unix_now().saturating_sub(retention_days.max(30) * 86_400);
+        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        conn.execute(
+            "DELETE FROM in_game_reports
+             WHERE status IN ('resolved', 'dismissed')
+               AND COALESCE(resolved_at, created_at) < ?1",
+            params![cutoff],
+        )
+        .map_err(|e| format!("purge_expired_in_game_reports: {e}"))
+    }
+
     pub fn list_in_game_reports_filtered(
         &self,
         status_filter: Option<&str>,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>, String> {
-        let conn = self.conn.lock().map_err(|_| "world_db mutex poisoned".to_owned())?;
+        let conn = self.ro_conn.lock().map_err(|_| "world_db ro mutex poisoned".to_owned())?;
         let status_norm = status_filter
             .map(str::trim)
             .filter(|s| matches!(*s, "open" | "claimed" | "resolved" | "dismissed"));
@@ -6484,6 +6537,76 @@ mod admin_query_tests {
                 "2026-12-24-journal-centralise-bilingue-et-changelog-web"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gdpr_erase_clears_recovery_chests_anonymizes_reports_and_returns_deleted_islands() {
+        let dir = std::env::temp_dir().join(format!(
+            "baf2_gdpr_p03_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = WorldDb::open(dir.join("baf2-world.sqlite")).expect("open world db");
+        let hist = crate::island_history::IslandHistoryDb::open(dir.join("island_history.sqlite"))
+            .expect("open history db");
+
+        let (isl, _) = db.ensure_player_island("u-erased", "ErasedUser").unwrap();
+        hist.record_rolling_snapshot(&isl.island_id, b"voxel1", "{}", 42, unix_now())
+            .unwrap();
+        assert_eq!(hist.list_snapshots(&isl.island_id, 5).unwrap().len(), 1);
+
+        db.insert_recovery_item("u-erased", "u-src", "baf2:iron_plate", 5, Some(&isl.island_id))
+            .unwrap();
+        db.insert_recovery_item("u-other", "u-erased", "baf2:copper_plate", 3, None)
+            .unwrap();
+        let rep_id = db
+            .insert_in_game_report("u-erased", "ErasedUser", Some("u-other"), "Other", "spam", "[\"hi\"]")
+            .unwrap();
+        let _ = db
+            .insert_in_game_report("u-other", "Other", Some("u-erased"), "ErasedUser", "grief", "[\"bad\"]")
+            .unwrap();
+
+        let summary = db.erase_player_gdpr("u-erased", Some(&dir)).unwrap();
+        let deleted_ids: Vec<String> = summary["deleted_island_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(deleted_ids, vec![isl.island_id.clone()]);
+        assert_eq!(hist.delete_islands_history(&deleted_ids).unwrap(), 1);
+        assert!(hist.list_snapshots(&isl.island_id, 5).unwrap().is_empty());
+        assert_eq!(hist.unique_blob_count(), 0);
+
+        // Both target_player_uuid and source_guest_uuid rows in recovery_chests are erased!
+        assert!(db.list_unclaimed_recovery_chests("u-erased").unwrap().is_empty());
+        assert!(db.list_unclaimed_recovery_chests("u-other").unwrap().is_empty());
+
+        // in_game_reports anonymized for both reporter and target
+        let reports = db.list_in_game_reports_filtered(None, 10).unwrap();
+        assert_eq!(reports.len(), 2);
+        assert!(reports.iter().all(|r| {
+            r["reporter_uuid"].as_str() != Some("u-erased")
+                && r["target_uuid"].as_str() != Some("u-erased")
+        }));
+
+        // Close report and verify 365-day retention purge
+        let _ = db.update_in_game_report(rep_id, "resolved", "mod", Some("done"));
+        {
+            let conn = db.conn.lock().unwrap();
+            let old_ts = unix_now() - 400 * 86_400;
+            conn.execute(
+                "UPDATE in_game_reports SET resolved_at = ?1, created_at = ?1 WHERE id = ?2",
+                params![old_ts, rep_id],
+            )
+            .unwrap();
+        }
+        assert_eq!(db.purge_expired_in_game_reports(365).unwrap(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

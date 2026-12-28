@@ -357,10 +357,14 @@ pub fn hint_word(key: &str, fr: bool) -> &'static str {
         ("over_void", false) => "past the edge, over the void",
         ("ruin_fields", true) => "une ferme du Wild",
         ("ruin_fields", false) => "a farm of the Wild",
-        ("copper_wilds", _) => "Mer de Sel",
-        ("gold_wilds", _) => "Terres Ocres",
-        ("deep_wilds", _) => "Monts Fendus",
-        ("isotope_comet", _) => "Champ d'Impact",
+        ("copper_wilds", true) => "Mer de Sel",
+        ("copper_wilds", false) => "Salt Sea",
+        ("gold_wilds", true) => "Terres Ocres",
+        ("gold_wilds", false) => "Ochre Badlands",
+        ("deep_wilds", true) => "Monts Fendus",
+        ("deep_wilds", false) => "Shattered Peaks",
+        ("isotope_comet", true) => "Champ d'Impact",
+        ("isotope_comet", false) => "Impact Field",
         ("forge_order", true) => "les objets de la commande",
         ("forge_order", false) => "the order's items",
         ("coal_to_drill", true) => "de la foreuse à charbon à celle du fer",
@@ -573,6 +577,16 @@ pub struct TargetView {
     pub screen: Option<[f32; 2]>,
 }
 
+/// Vertical world-space clearance above `target[1]` so the HUD label floats cleanly above the
+/// 3D amber pointer pyramid (and stays clear of low foreground monuments such as the T1 Core).
+pub(crate) fn target_marker_y_offset(dist: f64) -> f64 {
+    let far = ((dist - 5.0) / 2.0).clamp(0.0, 1.0);
+    let size = (dist / 10.0).clamp(1.0, 3.2);
+    // Close by (`dist <= 5`): no 3D pointer is drawn -> float neatly above the block top.
+    // Further away: clear the bobbing pyramid cap (`top + 0.32 + 0.43 * size`) with breathing room.
+    0.95 + far * (0.45 + 0.36 * (size - 1.0))
+}
+
 /// Reads the target's place against the camera.
 pub fn target_view(host: &dyn ClientHost, target: [f64; 3], size: [f32; 2]) -> Option<TargetView> {
     let cam = host.camera()?;
@@ -580,8 +594,9 @@ pub fn target_view(host: &dyn ClientHost, target: [f64; 3], size: [f32; 2]) -> O
     let dz = target[2] - cam.position[2];
     let dist = (dx * dx + dz * dz).sqrt();
     let angle = turn_angle(f64::from(cam.yaw), dx, dz);
+    let y_off = target_marker_y_offset(dist);
     let screen = host
-        .project([target[0], target[1] + 0.85, target[2]])
+        .project([target[0], target[1] + y_off, target[2]])
         .map(|ndc| [(ndc[0] + 1.0) * 0.5 * size[0], (1.0 - ndc[1]) * 0.5 * size[1]])
         .filter(|at| at[0] >= 10.0 && at[0] <= size[0] - 10.0 && at[1] >= 14.0 && at[1] <= size[1] - 44.0);
     Some(TargetView {
@@ -1360,6 +1375,17 @@ mod tests {
             active_main_card: main,
             ..HudSync::default()
         }
+    }
+
+    #[test]
+    fn target_marker_clears_3d_pointer_and_foreground_core() {
+        let close = target_marker_y_offset(3.0);
+        let starter = target_marker_y_offset(9.8);
+        let far = target_marker_y_offset(30.0);
+        assert!((0.90..=1.0).contains(&close));
+        // At ~10m, the 3D pyramid cap reaches `block_top + 0.75` (`target[1] + 1.25`).
+        assert!(starter >= 1.38, "starter offset {starter} must clear 3D pointer pyramid");
+        assert!(far > starter, "far offset {far} must scale smoothly with pointer size");
     }
 
     #[test]

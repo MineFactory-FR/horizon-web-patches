@@ -348,6 +348,7 @@ fn handle_conn(mut stream: TcpStream, ctx: &RpcContext) {
                 "db_path": ctx.db.db_path().display().to_string(),
                 "started_at_unix": ctx.started_at_unix,
                 "online_players": ctx.online_players_count.load(Ordering::Relaxed),
+                "max_players": crate::configured_max_players(),
                 "active_islands": ctx.active_islands_count.load(Ordering::Relaxed),
                 "islands_total": stats.islands_total,
                 "members_total": stats.members_total,

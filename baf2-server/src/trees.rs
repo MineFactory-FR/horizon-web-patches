@@ -517,6 +517,36 @@ impl TreeRuntime {
         self.saplings.keys().any(|pos| slot.contains_xz(*pos))
     }
 
+    /// Growth keeps countdowns and collection targets. Other dimensions may
+    /// contain an independent tree at exactly the same coordinates.
+    pub fn relocate(&mut self, src: [i32; 3], dst: [i32; 3]) {
+        use horizon_baf2_proto::DIM_ISLANDS;
+        if let Some(tick) = self.saplings.remove(&src) {
+            self.saplings.insert(dst, tick);
+        }
+        if let Some((mut key, tick)) = self.marks.remove_entry(&(DIM_ISLANDS.to_owned(), src)) {
+            key.1 = dst;
+            self.marks.insert(key, tick);
+        }
+        let shift = |p: &mut [i32; 3]| {
+            if *p == src {
+                *p = dst;
+            }
+        };
+        for b in self.pending_breaks.iter_mut().filter(|b| b.dim == DIM_ISLANDS) {
+            shift(&mut b.pos);
+            if let Some((base, _)) = &mut b.replant {
+                shift(base);
+            }
+        }
+        for d in self.decays.iter_mut().filter(|d| d.dim == DIM_ISLANDS) {
+            shift(&mut d.pos);
+            if let Some(collector) = &mut d.collector {
+                shift(collector);
+            }
+        }
+    }
+
     /// Purges every pending break, leaf decay, sapling timer, and stump mark inside `slot` on
     /// `DIM_ISLANDS` so an unloaded island never leaks tree updates onto the next tenant (`P1-08`).
     pub fn clear_slot(&mut self, slot: crate::island_store::SlotCoord) {
@@ -966,6 +996,27 @@ mod tests {
 
     const OAK: u8 = 0;
     const GROUND_Y: i32 = 64;
+
+    #[test]
+    fn core_moves_an_island_sapling_and_its_timer_only_in_the_islands() {
+        let mut trees = TreeRuntime::default();
+        let (src, dst) = ([1, 65, 1], [1, 65, 2]);
+        trees.track_sapling(src, 100);
+        let before = trees.sapling_ticks_left(src, 107).unwrap();
+        for dim in [horizon_baf2_proto::DIM_ISLANDS, "baf2_engine:wilds_a"] {
+            trees.decays.push(LeafDecay {
+                dim: dim.into(),
+                pos: src,
+                due: 110,
+                collector: Some(src),
+            });
+        }
+        trees.relocate(src, dst);
+        assert_eq!(trees.sapling_ticks_left(src, 107), None);
+        assert_eq!(trees.sapling_ticks_left(dst, 107), Some(before));
+        assert_eq!(trees.decays[0].collector, Some(dst));
+        assert_eq!(trees.decays[1].collector, Some(src));
+    }
 
     #[test]
     fn a_trunk_is_cut_from_its_lowest_log_up() {

@@ -177,6 +177,7 @@ const R_RECYCLER_PARTS: &[MachineAccordionRow] = &[
 ];
 
 const R_RECYCLER_SEEDS: &[MachineAccordionRow] = &[
+    MachineAccordionRow { in_item: "baf2:deposit_seed_stone", in_alt: None, in_count: 1, extra_note: "", out_item: "minecraft:cobblestone", out_count: 8, out_label: "Cobblestone", bonus_text: "", bonus_item: None, footnote: "" },
     MachineAccordionRow { in_item: "baf2:deposit_seed_coal", in_alt: None, in_count: 1, extra_note: "", out_item: "minecraft:coal", out_count: 8, out_label: "Coal", bonus_text: "", bonus_item: None, footnote: "" },
     MachineAccordionRow { in_item: "baf2:deposit_seed_iron", in_alt: None, in_count: 1, extra_note: "", out_item: "minecraft:raw_iron", out_count: 8, out_label: "Raw Iron", bonus_text: "", bonus_item: None, footnote: "" },
     MachineAccordionRow { in_item: "baf2:deposit_seed_copper", in_alt: None, in_count: 1, extra_note: "", out_item: "minecraft:raw_copper", out_count: 8, out_label: "Raw Copper", bonus_text: "", bonus_item: None, footnote: "" },
@@ -280,16 +281,24 @@ fn known_intro_tier(item: &str, depth: u32) -> Option<u32> {
         .min()
 }
 
-/// Core tier from which a machine recipe row may be shown: the latest of its input, output and
-/// bonus items' [`item_intro_tier`]. Below it the UI draws a greyed, padlocked row with no item
-/// and no name, so a low-tier player cannot read what comes later in the game.
+/// Tier of the atomic processor recipes, shared with the server.
+pub const ATOMIC_PROCESSING_TIER: u32 = 11;
+
+/// The drawer describes what this machine can process, even if an ingredient is
+/// normally discovered later. A rare by-product cannot gate the primary recipe.
+/// Keep discovery hints for variable loot tables, deposits and farm previews.
 pub fn machine_row_min_tier(row: &MachineAccordionRow) -> u32 {
-    [Some(row.in_item), row.in_alt, Some(row.out_item), row.bonus_item]
-        .into_iter()
-        .flatten()
-        .map(item_intro_tier)
-        .max()
-        .unwrap_or(1)
+    match (row.in_item, row.out_item) {
+        ("minecraft:wheat", "baf2:biomass")
+        | ("baf2:biomass", "baf2:fertiliser")
+        | ("minecraft:coal", "baf2:graphite")
+        | ("baf2:uranium_glass", "baf2:glow_dust") => ATOMIC_PROCESSING_TIER,
+        ("baf2:machine_parts" | "baf2:sky_tap" | "minecraft:oak_sapling", _)
+        | ("minecraft:wheat_seeds", "minecraft:wheat")
+        | ("baf2:fertiliser", "baf2:fertiliser") => item_intro_tier(row.out_item),
+        (id, _) if id.ends_with("_deposit") => item_intro_tier(row.out_item),
+        _ => 1,
+    }
 }
 
 /// Core tier that unlocks an Assembler target ([`ASSEMBLER_TARGET_SPECS`]); unknown targets are never unlocked.
@@ -2065,16 +2074,6 @@ pub const BENCH_RECIPES: &[BenchRecipe] = &[
         min_tier: 4,
     },
     BenchRecipe {
-        id: "repair_voltplate_gauntlets",
-        bench: "baf2:tool_bench",
-        tab: "Réparation",
-        output_item: "baf2:voltplate_gauntlets",
-        output_count: 1,
-        label: "Réparer Gantelets Voltplate",
-        ingredients: &[("baf2:voltplate_gauntlets", 1), ("baf2:voltite_cell", 1)],
-        min_tier: 4,
-    },
-    BenchRecipe {
         id: "repair_voltplate_leggings",
         bench: "baf2:tool_bench",
         tab: "Réparation",
@@ -2142,16 +2141,6 @@ pub const BENCH_RECIPES: &[BenchRecipe] = &[
         output_count: 1,
         label: "Réparer Plastron Nova",
         ingredients: &[("baf2:nova_chestplate", 1), ("baf2:star_alloy", 1)],
-        min_tier: 15,
-    },
-    BenchRecipe {
-        id: "repair_nova_gauntlets",
-        bench: "baf2:tool_bench",
-        tab: "Réparation",
-        output_item: "baf2:nova_gauntlets",
-        output_count: 1,
-        label: "Réparer Gantelets Nova",
-        ingredients: &[("baf2:nova_gauntlets", 1), ("baf2:star_alloy", 1)],
         min_tier: 15,
     },
     BenchRecipe {
@@ -2309,3 +2298,26 @@ pub const SORTING_FILTER_PRESETS: &[&str] = &[
     "baf2:comet_shard",
 ];
 
+
+/// The crusher changes product at Atomic 1. Both the grid and the guide read the same row.
+pub fn visible_row(row: &MachineAccordionRow, tier: u32) -> MachineAccordionRow {
+    if tier >= ATOMIC_PROCESSING_TIER && row.in_item == "minecraft:wheat_seeds" && row.out_item == "baf2:fertiliser" {
+        MachineAccordionRow {
+            out_item: "baf2:biomass",
+            out_label: "Biomass",
+            footnote: "Fertiliser before Atomic 1",
+            ..*row
+        }
+    } else {
+        *row
+    }
+}
+
+#[test]
+fn guide_matches_seed_processing() {
+    let seeds = R_CRUSHER.iter().find(|r| r.in_item == "minecraft:wheat_seeds").unwrap();
+    assert_eq!(visible_row(seeds, 10).out_item, "baf2:fertiliser");
+    assert_eq!(visible_row(seeds, 11).out_item, "baf2:biomass");
+    let row = R_RECYCLER_SEEDS.iter().find(|r| r.in_item == "baf2:deposit_seed_stone").unwrap();
+    assert_eq!((row.out_item, row.out_count), ("minecraft:cobblestone", 8));
+}

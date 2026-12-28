@@ -68,6 +68,18 @@ pub struct ReactorPlan {
     pub plan_mode: bool,
 }
 
+impl ReactorPlan {
+    pub fn from_bounds(dims: [u32; 3]) -> Self {
+        Self { dims: dims.map(|n| n.clamp(4, 12)), ..Self::default() }
+    }
+}
+
+#[test]
+fn incomplete_shell_retains_its_detected_size() {
+    assert_eq!(ReactorPlan::from_bounds([5, 6, 5]).dims, [5, 6, 5]);
+    assert_eq!(ReactorPlan::from_bounds([1, 24, 3]).dims, [4, 12, 4]);
+}
+
 impl Default for ReactorPlan {
     fn default() -> Self {
         Self {
@@ -90,6 +102,23 @@ pub struct ReactorPlanEval {
     pub wrong_blocks: Vec<[i32; 3]>,
     pub frame_total: u32,
     pub glass_total: u32,
+}
+
+// Only edges and corners are constrained by the detector. A glazed floor is valid.
+fn shell_accepts(axes: u8, id: &str) -> bool {
+    matches!(id, "baf2:reactor_frame" | "baf2:reactor_blueprint")
+        || (axes == 1 && matches!(id, "baf2:reactor_glass" | "baf2:reactor_port"))
+}
+
+#[test]
+fn glass_and_ports_are_valid_on_every_face_but_never_on_edges() {
+    for axes in 1..=3 {
+        for id in ["baf2:reactor_port", "baf2:reactor_glass"] {
+            assert_eq!(shell_accepts(axes, id), axes == 1);
+        }
+        assert!(shell_accepts(axes, "baf2:reactor_frame"));
+        assert!(!shell_accepts(axes, "minecraft:stone"));
+    }
 }
 
 /// Evaluates a planned `W x H x D` reactor anchored so the blueprint/frame sits at `min_pos`.
@@ -141,8 +170,8 @@ pub fn eval_reactor_plan(
                     }
                     continue;
                 }
-                let is_edge = axes >= 2 || dy == 0;
-                let want_glass = !is_edge && plan.use_glass;
+                // Keep suggesting frames for empty floor cells.
+                let want_glass = axes == 1 && dy != 0 && plan.use_glass;
                 if want_glass {
                     out.glass_total += 1;
                 } else {
@@ -151,33 +180,13 @@ pub fn eval_reactor_plan(
                 if p == anchor {
                     continue;
                 }
-                if is_edge {
-                    let ok = matches!(bid.as_str(), "baf2:reactor_frame" | "baf2:reactor_blueprint");
-                    if !ok {
-                        if is_air {
-                            out.frame_missing.push(p);
-                        } else {
-                            out.wrong_blocks.push(p);
-                        }
-                    }
-                } else {
-                    let ok = matches!(
-                        bid.as_str(),
-                        "baf2:reactor_frame"
-                            | "baf2:reactor_glass"
-                            | "baf2:reactor_port"
-                            | "baf2:reactor_blueprint"
-                    );
-                    if !ok {
-                        if is_air {
-                            if want_glass {
-                                out.glass_missing.push(p);
-                            } else {
-                                out.frame_missing.push(p);
-                            }
-                        } else {
-                            out.wrong_blocks.push(p);
-                        }
+                if !shell_accepts(axes, &bid) {
+                    if !is_air {
+                        out.wrong_blocks.push(p);
+                    } else if want_glass {
+                        out.glass_missing.push(p);
+                    } else {
+                        out.frame_missing.push(p);
                     }
                 }
             }
@@ -1459,8 +1468,36 @@ pub fn apply_port_visual_state(
         .is_ok()
 }
 
+pub(crate) fn pellets_per_item(id: &str) -> u32 {
+    match id {
+        "baf2:uranium_fuel_rod" => 4,
+        "baf2:uranium_pellet" => 1,
+        _ => 0,
+    }
+}
+
+/// A rod is indivisible, even when the remaining capacity is not a multiple of four.
+pub(crate) fn fitting_fuel(room: u32, available: u32, id: &str) -> u32 {
+    available.min(room.checked_div(pellets_per_item(id)).unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reactor_only_debits_whole_units() {
+        for room in 0..=346 {
+            for available in 0..=16 {
+                for (id, value) in [("baf2:uranium_fuel_rod", 4), ("baf2:uranium_pellet", 1)] {
+                    let debit = super::fitting_fuel(room, available, id);
+                    assert_eq!(super::pellets_per_item(id), value);
+                    assert!(debit <= available && debit * value <= room);
+                    assert!(debit == available || room - debit * value < value);
+                }
+            }
+        }
+        assert_eq!(super::fitting_fuel(100, 1, "other"), 0);
+    }
+
     use super::*;
 
     #[derive(Default)]

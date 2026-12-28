@@ -729,7 +729,27 @@ pub fn try_handle_admin_rpc(
             }
         }
         match ctx.db.erase_player_gdpr(raw_uuid, Some(&ctx.world_dir)) {
-            Ok(summary) => return Some((200, summary)),
+            Ok(mut summary) => {
+                let mut history_deleted = 0usize;
+                if let Some(ref hist) = ctx.history
+                    && let Some(arr) = summary.get("deleted_island_ids").and_then(|v| v.as_array())
+                {
+                    let ids: Vec<String> = arr
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect();
+                    if let Ok(n) = hist.delete_islands_history(&ids) {
+                        history_deleted = n;
+                    }
+                }
+                if let Some(obj) = summary.as_object_mut() {
+                    obj.insert(
+                        "history_snapshots_deleted".into(),
+                        serde_json::json!(history_deleted),
+                    );
+                }
+                return Some((200, summary));
+            }
             Err(e) => return Some((500, serde_json::json!({ "error": e }))),
         }
     }
@@ -1051,6 +1071,14 @@ pub fn try_handle_admin_rpc(
 
     // 16. POST /internal/admin/reset/world (level 3/4 world wipe: disconnect all + wipe slots + wipe SQLite + .dat)
     if method == "POST" && path == "/internal/admin/reset/world" {
+        if crate::is_lifecycle_live() {
+            return Some((
+                403,
+                serde_json::json!({
+                    "error": "Full world reset is disabled while LIFECYCLE_PHASE=live (fail-closed)."
+                }),
+            ));
+        }
         let req = serde_json::from_slice::<ResetWorldRpcReq>(body).unwrap_or(ResetWorldRpcReq {
             actor: "admin-rpc".into(),
             reason: "Reset monde administratif".into(),

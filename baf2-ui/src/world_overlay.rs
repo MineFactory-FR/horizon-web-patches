@@ -12,7 +12,7 @@
 use crate::{
     BX_AMBER, BX_CYAN, BX_DANGER_RED, BX_DRAIN_ORANGE, BX_GOLD, BX_LIME, BX_SAFE_GREEN,
     BX_SLIDER_BLUE, BX_SURPLUS_GREEN, BX_TEXT_MUTED, BX_TEXT_WHITE, BX_VIOLET, draw_item_id,
-    draw_rect_outline, draw_scaled_text, fmt_commas, scaled_text_width, truncate_str,
+    draw_rect_outline, draw_scaled_text, fit_scaled_ellipsis, fmt_commas, scaled_text_width, truncate_str,
 };
 use crate::quest_guide;
 use crate::quest_hud::{self, QuestHudAnim};
@@ -390,7 +390,8 @@ pub fn render_hud_overlays(
     if let Some(ref tr) = hud.wilds_transit
         && tr.active
     {
-        render_wilds_transit_overlay(draw, tr, sw, sh);
+        let fr = crate::i18n::client_is_french(host);
+        render_wilds_transit_overlay(draw, tr, sw, sh, fr);
     }
 
     // 4d. PvP Extraction Channel Bar (3s `/home` channel in PvP ON Wilds)
@@ -998,6 +999,12 @@ fn render_waila(
         _ if waila.stalled_reason.is_some() => BX_DRAIN_ORANGE,
         _ => accent,
     };
+    let direction = || match waila.facing.as_str() {
+        "north" => tr(fr, "Nord", "North"),
+        "east" => tr(fr, "Est", "East"),
+        "west" => tr(fr, "Ouest", "West"),
+        _ => tr(fr, "Sud", "South"),
+    };
     let detail = if waila.activity == Some(Activity::Danger) {
         format!("! {} · {} °C", tr(fr, "Surchauffe", "Overheating"), waila.reactor_temp)
     } else if matches!(waila.block_id.as_str(), "baf2:storage_silo" | "baf2:dense_silo") {
@@ -1023,6 +1030,8 @@ fn render_waila(
             reactor_port_mode_short(waila.reactor_port_mode)
         };
         format!("{mode} · {}", tr(fr, "Clé = mode", "Wrench cycles"))
+    } else if waila.stalled_reason.as_deref() == Some("Belt exit blocked") {
+        format!("{} · {}", direction(), tr(fr, "Sortie bloquée", "Exit blocked"))
     } else if let Some(ref stall) = waila.stalled_reason {
         crate::i18n::said(stall, fr)
     } else if matches!(waila.block_id.as_str(), "baf2:condenser" | "baf2:water_pump") {
@@ -1033,6 +1042,11 @@ fn render_waila(
             tr(fr, "Air ambiant", "Ambient air")
         };
         format!("{source} · max {rate}/s")
+    } else if waila.block_id == "baf2:synthesizer" {
+        let plant = waila.synth_plant.as_deref().unwrap_or("baf2:dusk_moss");
+        format!("{} · {}", tr(fr, "Plante", "Plant"), crate::i18n::item_label(host, fr, plant))
+    } else if waila.block_id == "baf2:mob_farm" && let Some(cage) = &waila.input_item {
+        crate::i18n::item_label(host, fr, cage)
     } else if let Some(target) = &waila.assembler_target {
         format!("{} · {}", tr(fr, "Cible", "Target"), crate::i18n::item_label(host, fr, target))
     } else if waila.category == BlockCategory::SortingGate {
@@ -1047,18 +1061,25 @@ fn render_waila(
             2 => tr(fr, "Priorité à droite", "Right priority"),
             _ => tr(fr, "Alternance des trois sorties", "Three exits in rotation"),
         }.into()
+    } else if waila.block_id.ends_with("_loader") {
+        let rate = match waila.block_id.as_str() {
+            "baf2:express_loader" => 24,
+            "baf2:fast_loader" => 12,
+            _ => 4,
+        };
+        format!(
+            "{} · {} · {rate} {}/s",
+            direction(),
+            tr(fr, "Prise arrière", "Rear intake"),
+            tr(fr, "objets", "items")
+        )
     } else if waila.category == BlockCategory::Belt {
         let rate = match waila.block_id.as_str() {
             "baf2:express_belt" => 12,
             "baf2:fast_belt" => 8,
             _ => 4,
         };
-        let dir = match waila.facing.as_str() {
-            "north" => tr(fr, "Nord", "North"),
-            "east" => tr(fr, "Est", "East"),
-            "west" => tr(fr, "Ouest", "West"),
-            _ => tr(fr, "Sud", "South"),
-        };
+        let dir = direction();
         format!("{dir} · {rate} {}/s", tr(fr, "objets", "items"))
     } else if matches!(waila.category, BlockCategory::Battery | BlockCategory::PowerStorage) {
         let range = match waila.activity {
@@ -1077,19 +1098,23 @@ fn render_waila(
                 (2, _) => "Cryo",
                 _ => fluid_kind_label(waila.fluid_kind),
             };
-            format!(
-                "{fl} · {}/s · {}/{}",
-                format_compact_rate(waila.fluid_rate),
-                format_compact_rate(waila.fluid_stored),
-                format_compact_rate(waila.fluid_cap)
-            )
+            let label = if waila.block_id == "baf2:fluid_tank" {
+                if waila.fluid_cap > 0 && waila.fluid_stored >= waila.fluid_cap {
+                    tr(fr, "Pleine", "Full").to_owned()
+                } else if waila.fluid_stored == 0 {
+                    tr(fr, "Vide", "Empty").to_owned()
+                } else {
+                    let ratio = u64::from(waila.fluid_stored) * 100 / u64::from(waila.fluid_cap.max(1));
+                    format!("{} %", ratio.min(99))
+                }
+            } else {
+                format!("{}/s", format_compact_rate(waila.fluid_rate))
+            };
+            format!("{fl} · {label} · {}/{}", format_compact_rate(waila.fluid_stored), format_compact_rate(waila.fluid_cap))
+        } else if waila.block_id == "baf2:fluid_tank" {
+            tr(fr, "Cuve vide · Reliez un tuyau", "Empty tank · Connect a pipe").into()
         } else {
-            crate::i18n::tr(
-                fr,
-                "Tuyau vide · Relie Condenseur / Mixeur",
-                "Empty Pipe · Connect Condenser / Mixer",
-            )
-            .to_owned()
+            tr(fr, "Tuyau vide · Reliez une source", "Empty pipe · Connect a source").into()
         }
     } else if let Some(ref dep) = waila.deposit_yield {
         if waila.category == BlockCategory::Drill {
@@ -1200,24 +1225,6 @@ fn render_waila(
         draw_item_id(host, draw, &waila.block_id, [x + 4.5, y + 3.0], 14.0);
         draw_scaled_text(draw, &title_fit, [x + 21.5, y + 6.0], 0.86, BX_TEXT_WHITE, false, true);
     }
-}
-
-/// Pixel-exact truncation with `"…"` so WAILA text NEVER overflows its monitor border.
-fn fit_scaled_ellipsis(
-    draw: &dyn DrawContext,
-    text: &str,
-    max_w: f32,
-    scale: f32,
-    bold: bool,
-) -> String {
-    if scaled_text_width(draw, text, scale, bold) <= max_w {
-        return text.to_owned();
-    }
-    let mut out = text.to_owned();
-    while !out.is_empty() && scaled_text_width(draw, &format!("{}…", out.trim_end()), scale, bold) > max_w {
-        out.pop();
-    }
-    format!("{}…", out.trim_end())
 }
 
 /// Renders the sober, name-free Mob WAILA pill:
@@ -1677,7 +1684,7 @@ fn render_wilds_transition_banner(
     }
 }
 
-fn render_wilds_transit_overlay(draw: &mut dyn DrawContext, tr: &WildsTransitSnapshot, sw: f32, sh: f32) {
+fn render_wilds_transit_overlay(draw: &mut dyn DrawContext, tr: &WildsTransitSnapshot, sw: f32, sh: f32, fr: bool) {
     let w = 276.0f32.min(sw - 24.0);
     let h = 72.0;
     let x = ((sw - w) * 0.5).floor();
@@ -1695,7 +1702,11 @@ fn render_wilds_transit_overlay(draw: &mut dyn DrawContext, tr: &WildsTransitSna
     let sub_w = scaled_text_width(draw, &sub, 0.76, false);
     draw_scaled_text(draw, &sub, [x + ((w - sub_w) * 0.5).floor(), y + 25.0], 0.76, 0xFFC8D4F0, false, true);
 
-    let ret = format!("Retour sky-drop : {}", tr.returning_biome);
+    let ret = if fr {
+        format!("Retour sky-drop : {}", tr.returning_biome)
+    } else {
+        format!("Sky-drop return: {}", tr.returning_biome)
+    };
     let ret_w = scaled_text_width(draw, &ret, 0.78, false);
     draw_scaled_text(draw, &ret, [x + ((w - ret_w) * 0.5).floor(), y + 38.0], 0.78, BX_CYAN, false, true);
 
@@ -1738,10 +1749,11 @@ fn render_achievement_toast(
     let x = (right_edge - (w + 4.0) * slide).max(4.0).floor();
     let y = top_y.min(180.0);
 
+    let fr = crate::i18n::client_is_french(host);
     let (eyebrow, accent) = match ach.frame {
-        AchievementFrame::Task => ("Succès débloqué !", BX_GOLD),
-        AchievementFrame::Goal => ("Objectif atteint !", BX_SAFE_GREEN),
-        AchievementFrame::Challenge => ("Défi accompli !", BX_VIOLET),
+        AchievementFrame::Task => (crate::i18n::tr(fr, "Succès débloqué !", "Achievement Unlocked!"), BX_GOLD),
+        AchievementFrame::Goal => (crate::i18n::tr(fr, "Objectif atteint !", "Goal Reached!"), BX_SAFE_GREEN),
+        AchievementFrame::Challenge => (crate::i18n::tr(fr, "Défi accompli !", "Challenge Complete!"), BX_VIOLET),
     };
 
     draw.fill([x, y, w, h], HUD_MON_BG);

@@ -175,7 +175,7 @@ index 7a2cb30..d38f029 100644
          .push(packet)?;
      if let Some(bytes) = complete {
 diff --git a/crates/horizon-client/src/game.rs b/crates/horizon-client/src/game.rs
-index f6568a7..1f45d6d 100644
+index f6568a7..c8c95f9 100644
 --- a/crates/horizon-client/src/game.rs
 +++ b/crates/horizon-client/src/game.rs
 @@ -238,6 +238,12 @@ enum Screen {
@@ -301,14 +301,20 @@ index f6568a7..1f45d6d 100644
      }
      fn gui_metrics(size: [u32; 2], inputs: horizon_client_render::hud::GuiScale) -> GuiMetrics {
          let gui =
-@@ -5227,8 +5292,50 @@ impl Game<'_> {
+@@ -5227,8 +5292,56 @@ impl Game<'_> {
          self.hud_layers_into(size, &mut batch);
          batch
      }
 +    fn poll_web_auth_bridge(&mut self) {
 +        #[cfg(target_arch = "wasm32")]
-+        if horizon_os::web::take_settings_reload_requested() {
-+            self.reload_settings_from_vfs();
++        {
++            if horizon_os::web::take_settings_reload_requested() {
++                self.reload_settings_from_vfs();
++            }
++            let gui_scale_delta = horizon_os::web::take_gui_scale_delta();
++            if gui_scale_delta != 0 {
++                self.step_gui_scale_wrapping(gui_scale_delta);
++            }
 +        }
 +        let (auth_auto_open, auth_auto_close) = self.auth_ui.poll(self.screen == Screen::Auth);
 +        self.issue_report_ui
@@ -352,7 +358,7 @@ index f6568a7..1f45d6d 100644
          if self.title.is_some() {
              self.flush_skin_atlas();
          }
-@@ -5261,6 +5368,16 @@ impl Game<'_> {
+@@ -5261,6 +5374,16 @@ impl Game<'_> {
              self.draw_screen_with_post_hook(batch);
              return;
          }
@@ -369,7 +375,7 @@ index f6568a7..1f45d6d 100644
          if !dialog && self.screen == Screen::Options {
              if self.title.is_none() {
                  self.flush_skin_slots();
-@@ -5745,6 +5862,7 @@ impl Game<'_> {
+@@ -5745,6 +5868,7 @@ impl Game<'_> {
              Screen::Friends => self.draw_friends_screen(batch),
              Screen::Social => self.draw_social_screen(batch),
              Screen::ServerLinks => self.draw_server_links(batch),
@@ -377,7 +383,7 @@ index f6568a7..1f45d6d 100644
              Screen::ConfirmLink => self.draw_confirm_link(batch),
              Screen::DialogWarning => self.draw_dialog_warning(batch),
              Screen::DemoIntro => self.draw_demo_intro(batch),
-@@ -5767,7 +5885,11 @@ impl Game<'_> {
+@@ -5767,7 +5891,11 @@ impl Game<'_> {
                  self.draw_pad_menu_guide(batch, from);
              }
              Screen::Chat => self.draw_chat_screen(batch),
@@ -390,7 +396,7 @@ index f6568a7..1f45d6d 100644
          }
          glyph_scratch.clear();
          self.hud_glyph_scratch = glyph_scratch;
-@@ -7956,8 +8078,106 @@ impl Game<'_> {
+@@ -7956,8 +8084,106 @@ impl Game<'_> {
          }
          self.native_player_level_changed(old_level);
      }
@@ -497,7 +503,7 @@ index f6568a7..1f45d6d 100644
          if !self.renderer.as_ref().is_some_and(Renderer::device_lost) {
              return Ok(());
          }
-@@ -8003,32 +8223,67 @@ impl Game<'_> {
+@@ -8003,32 +8229,67 @@ impl Game<'_> {
              );
              horizon_client::graphics::lose_gpu_culling();
          }
@@ -588,7 +594,7 @@ index f6568a7..1f45d6d 100644
      }
      /// A translated message for the player the game acts for: `overlay` is
      /// `sendOverlayMessage` (the action bar), else `sendSystemMessage` (chat).
-@@ -9142,7 +9397,7 @@ impl Game<'_> {
+@@ -9142,7 +9403,7 @@ impl Game<'_> {
                  downfall: biomes.get(biome).downfall,
              };
              if let Some(particles) = &self.pack.polytone_particles
@@ -597,7 +603,7 @@ index f6568a7..1f45d6d 100644
              {
                  f.clone_from(&frame);
              }
-@@ -9181,6 +9436,22 @@ impl Game<'_> {
+@@ -9181,6 +9442,22 @@ impl Game<'_> {
                  std::array::from_fn(|i| sky.sky_color[i] + (flash[i] - sky.sky_color[i]) * 0.22);
              sky.sky_light_factor = 1.0;
          }
@@ -620,7 +626,7 @@ index f6568a7..1f45d6d 100644
          pr.lap("pr_environment");
          // FishingHookRenderer's line, then DebugRenderer: chunk borders and
          // hitboxes (F3+G, F3+B).
-@@ -9670,7 +9941,7 @@ impl Game<'_> {
+@@ -9670,7 +9947,7 @@ impl Game<'_> {
                  self.potions.effects.get("blindness").is_some()
                      || self.potions.effects.get("darkness").is_some(),
                  self.boss_overlay.should_create_world_fog(),
@@ -629,7 +635,29 @@ index f6568a7..1f45d6d 100644
              skybox: self.overworld_skybox() && self.settings.horizon.sky,
              end_sky: self.end_skybox() && self.settings.horizon.sky,
              end_sky_sprite: self
-@@ -10166,8 +10437,12 @@ impl Game<'_> {
+@@ -10025,6 +10302,21 @@ impl Game<'_> {
+             }
+             return;
+         }
++        // `Cmd/Ctrl + '+'/'-'` cycles GUI scale infinitely (`1..=max` wrapping both ways)
++        // on every screen before screens or text boxes consume the key.
++        if let WindowEvent::KeyboardInput { event, .. } = &event
++            && event.state == ElementState::Pressed
++            && !(self.screen == Screen::Options && self.options_waiting_for_key())
++            && !self.debug_keys.modifier_down
++            && let Some(delta) =
++                options::gui_scale_shortcut_delta(event, self.modifiers, &self.physical_keys)
++        {
++            self.last_input = Instant::now();
++            if !event.repeat {
++                self.step_gui_scale_wrapping(delta);
++            }
++            return;
++        }
+         // A screenshot is a window shortcut too: vanilla takes it before a
+         // screen or a text box consumes the key (`handleGlobalKeyPress`), so
+         // it works with chat, a sign or a book open.
+@@ -10166,8 +10458,12 @@ impl Game<'_> {
                      }
                  }
                  WindowEvent::Resized(size) => {
@@ -643,7 +671,7 @@ index f6568a7..1f45d6d 100644
                      }
                  }
                  WindowEvent::RedrawRequested => {
-@@ -10240,7 +10515,10 @@ impl Game<'_> {
+@@ -10240,7 +10536,10 @@ impl Game<'_> {
          {
              let title_text = control::title_owns_text(&self.screen, self.title.is_some());
              if self.screen_hooks_open()
@@ -655,7 +683,7 @@ index f6568a7..1f45d6d 100644
                  && (!title_text || self.title.as_mut().is_some_and(|t| t.has_caret_field()))
              {
                  typed = key_event.text.take().map(|text| text.to_string());
-@@ -10394,12 +10672,30 @@ impl Game<'_> {
+@@ -10394,12 +10693,30 @@ impl Game<'_> {
                      horizon_client::preedit::set_preedit(None)
                  }
                  WindowEvent::Resized(size) => {
@@ -686,7 +714,7 @@ index f6568a7..1f45d6d 100644
                      self.focused = focused;
                      self.focus_lost = (!focused).then(Instant::now);
                      if focused {
-@@ -10437,13 +10733,18 @@ impl Game<'_> {
+@@ -10437,13 +10754,18 @@ impl Game<'_> {
                          }
                          self.regrab_on_refocus = held;
                      }
@@ -706,7 +734,7 @@ index f6568a7..1f45d6d 100644
                          let editor_active = self.active_editor_overlay().is_some();
                          if !editor_active && self.studio_mouse_dragged(b.width) {
                              return Ok(());
-@@ -10482,6 +10783,17 @@ impl Game<'_> {
+@@ -10482,6 +10804,17 @@ impl Game<'_> {
                          if self.screen == Screen::WorldOptions {
                              self.world_options_drag();
                          }
@@ -724,7 +752,7 @@ index f6568a7..1f45d6d 100644
                          if self.screen == Screen::Creative {
                              let batch = HudBatch::new(dim, self.settings.gui_scale_inputs());
                              let (_, oy) = Self::creative_origin(&batch);
-@@ -10646,6 +10958,15 @@ impl Game<'_> {
+@@ -10646,6 +10979,15 @@ impl Game<'_> {
                      if self.screen == Screen::ServerLinks && d != 0.0 {
                          self.server_links_scroll(d);
                      }
@@ -740,7 +768,7 @@ index f6568a7..1f45d6d 100644
                      if self.screen == Screen::DebugOptions && d != 0.0 {
                          self.debug_options_scroll(d);
                      }
-@@ -10689,11 +11010,71 @@ impl Game<'_> {
+@@ -10689,11 +11031,71 @@ impl Game<'_> {
                  }
                  // ConnectScreen's Cancel, under the prompts and dialogs above.
                  WindowEvent::MouseInput { state, button, .. } if self.remote_loading() => {
@@ -813,7 +841,7 @@ index f6568a7..1f45d6d 100644
                  WindowEvent::MouseInput { state, button, .. } if self.screen == Screen::Options => {
                      if self.options_waiting_for_key() && state == ElementState::Pressed {
                          self.options_bind_mouse(button)?;
-@@ -10901,6 +11282,12 @@ impl Game<'_> {
+@@ -10901,6 +11303,12 @@ impl Game<'_> {
                          Screen::ServerLinks if pressed && button == MouseButton::Left => {
                              self.server_links_click()?
                          }
@@ -826,7 +854,7 @@ index f6568a7..1f45d6d 100644
                          Screen::DebugOptions if pressed && button == MouseButton::Left => {
                              self.debug_options_click()
                          }
-@@ -11109,6 +11496,68 @@ impl Game<'_> {
+@@ -11109,6 +11517,68 @@ impl Game<'_> {
                  }
                  // Options consumes presses; releases still reach the bound
                  // gameplay mapping below, including sneak/sprint toggles.
@@ -895,7 +923,7 @@ index f6568a7..1f45d6d 100644
                  WindowEvent::KeyboardInput { event, .. }
                      if self.screen == Screen::Options && event.state == ElementState::Pressed =>
                  {
-@@ -11301,6 +11750,8 @@ impl Game<'_> {
+@@ -11301,6 +11771,8 @@ impl Game<'_> {
                          }
                      }
                      horizon_client::spans::time("recover_device", || self.recover_device())?;
@@ -904,7 +932,7 @@ index f6568a7..1f45d6d 100644
                      self.observe_fullscreen();
                      self.sync_ime();
                      let now = Instant::now();
-@@ -11392,10 +11843,29 @@ impl Game<'_> {
+@@ -11392,10 +11864,29 @@ impl Game<'_> {
                      }
                      let ticked = Instant::now();
                      self.flush_immediate_meshes();
@@ -935,7 +963,7 @@ index f6568a7..1f45d6d 100644
                      };
                      if !exporting || rendered {
                          self.native_frame_end()?;
-@@ -11798,6 +12268,7 @@ impl<'a> Game<'a> {
+@@ -11798,6 +12289,7 @@ impl<'a> Game<'a> {
              left: false,
              right: false,
              cursor: (0.0, 0.0),
@@ -943,7 +971,7 @@ index f6568a7..1f45d6d 100644
              cursor_icon: horizon_client::widgets::Cursor::Arrow,
              captured: false,
              capture_mode: None,
-@@ -11830,6 +12301,8 @@ impl<'a> Game<'a> {
+@@ -11830,6 +12322,8 @@ impl<'a> Game<'a> {
              screen_state: screen_build::ScreenState::default(),
              window: None,
              resize_state: None,
@@ -952,7 +980,7 @@ index f6568a7..1f45d6d 100644
              renderer: None,
              last_device_recovery: None,
              safe_start_proof: Default::default(),
-@@ -12002,6 +12475,8 @@ impl<'a> Game<'a> {
+@@ -12002,6 +12496,8 @@ impl<'a> Game<'a> {
              narrator_toast: None,
              narration: Default::default(),
              options_from_title: false,
@@ -961,7 +989,7 @@ index f6568a7..1f45d6d 100644
              dragging: false,
              avatar: Default::default(),
              flash: 0,
-@@ -12238,6 +12713,8 @@ impl<'a> Game<'a> {
+@@ -12238,6 +12734,8 @@ impl<'a> Game<'a> {
                      .unwrap_or(false),
              ),
              dynamic_resolution: Default::default(),
@@ -970,7 +998,7 @@ index f6568a7..1f45d6d 100644
              rendered_mobs: Default::default(),
              screen_blur_requested: Default::default(),
              spawn_counts: HashMap::new(),
-@@ -12353,6 +12830,9 @@ impl<'a> Game<'a> {
+@@ -12353,6 +12851,9 @@ impl<'a> Game<'a> {
              stats_ui: Default::default(),
              adv_ui: Default::default(),
              links_ui: Default::default(),
@@ -980,7 +1008,7 @@ index f6568a7..1f45d6d 100644
              disconnect_details: None,
              camera_type: Default::default(),
              requested_camera_type: Default::default(),
-@@ -12598,12 +13078,17 @@ pub(crate) fn run_with(
+@@ -12598,12 +13099,17 @@ pub(crate) fn run_with(
      }
      // A game window's hooks (Discord's presence): never for a server.
      activity::client_started(&options);
@@ -1004,7 +1032,7 @@ index f6568a7..1f45d6d 100644
      if !synchronous_startup(&options) {
          return run_loading(options, early_settings, vanilla_root, None, started);
      }
-@@ -12631,6 +13116,11 @@ pub(crate) fn run_with(
+@@ -12631,6 +13137,11 @@ pub(crate) fn run_with(
          &Progress::new(),
          &mut |_, _| {},
      )?;
@@ -1016,7 +1044,7 @@ index f6568a7..1f45d6d 100644
      let gui = loaded.gui.ok_or("missing menu bundle")?;
      options.resources = loaded.root.clone();
      let audio = if !options.execution_role.is_client() || options.headless {
-@@ -12939,6 +13429,15 @@ mod hud_vertex_tests {
+@@ -12939,6 +13450,15 @@ mod hud_vertex_tests {
      }
  }
  
@@ -1032,6 +1060,106 @@ index f6568a7..1f45d6d 100644
  static FIRST_LAUNCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
  
  pub(super) fn take_first_launch() -> bool {
+diff --git a/crates/horizon-client/src/game/entities/text_displays.rs b/crates/horizon-client/src/game/entities/text_displays.rs
+index 8b0985b..652e2be 100644
+--- a/crates/horizon-client/src/game/entities/text_displays.rs
++++ b/crates/horizon-client/src/game/entities/text_displays.rs
+@@ -124,6 +124,20 @@ impl RemoteTextDisplay {
+     pub(super) fn position(&self) -> glam::DVec3 {
+         self.position
+     }
++    /// The stack and context update on receipt. An item without a previous
++    /// pose, or with an immediate transform, must use its matching pose even
++    /// if a frame is drawn before the next simulation tick.
++    fn model_pose(&self) -> TextDisplayData {
++        if self.shows == Shows::Item
++            && self.dirty
++            && (!self.initialized || self.data.interpolation_duration <= 0)
++        {
++            self.data.clone()
++        } else {
++            self.shown.blend(&self.from, self.last_progress)
++        }
++    }
++
+     fn progress(&self, partial: f32) -> f32 {
+         if self.duration <= 0 {
+             1.0
+@@ -317,7 +331,7 @@ impl Game<'_> {
+             self.mark_entity(out.len(), kind);
+             for (id, display) in displays.iter_mut().filter(|(_, d)| d.shows == shows) {
+                 display.last_progress = display.progress(partial as f32);
+-                let d = display.shown.blend(&display.from, display.last_progress);
++                let d = display.model_pose();
+                 let position = display.previous.lerp(display.position, partial);
+                 // An item display out of view has nothing of the ray scene's entity layer.
+                 let sight = self.display_sight(camera, position, &display.data, scale);
+@@ -498,6 +512,65 @@ fn has_special_model(block: &str) -> bool {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn item_pose_is_ready_before_the_first_tick_and_preserves_timed_changes() {
++        let mut item = RemoteTextDisplay::new(Shows::Item, [0.0; 3], 0.0);
++        let turn = [0.5, 0.5, -0.5, 0.5];
++        item.metadata(&[
++            (12, 0, Value::Floats(vec![0.44; 3])),
++            (13, 0, Value::Floats(turn.to_vec())),
++            (10, 0, Value::Int(2)),
++        ]);
++        assert_eq!(item.model_pose().scale, [0.44; 3]);
++        assert_eq!(item.model_pose().left_rotation, turn);
++        assert_eq!(item.age, 0);
++        item.tick();
++        assert_eq!(item.model_pose().scale, [0.44; 3]);
++        item.metadata(&[(12, 0, Value::Floats(vec![0.75; 3]))]);
++        assert_eq!(item.model_pose().scale, [0.75; 3]);
++        item.tick();
++        item.metadata(&[
++            (8, 0, Value::Int(0)),
++            (9, 0, Value::Int(4)),
++            (12, 0, Value::Floats(vec![1.0; 3])),
++        ]);
++        assert_eq!(item.model_pose().scale, [0.75; 3]);
++        item.tick();
++        item.last_progress = item.progress(0.5);
++        assert_eq!(item.model_pose().scale, [0.78125; 3]);
++    }
++
++    #[test]
++    fn zero_duration_turns_match_live_rotation_and_leave_delayed_displays_alone() {
++        let scale = (12, 0, Value::Floats(vec![0.44; 3]));
++        for shows in [Shows::Block, Shows::Text] {
++            let mut display = RemoteTextDisplay::new(shows, [0.0; 3], 0.0);
++            display.metadata(std::slice::from_ref(&scale));
++            assert_eq!(display.model_pose().scale, [1.0; 3]);
++            display.tick();
++            assert_eq!(display.model_pose().scale, [0.44; 3]);
++        }
++        let mut item = RemoteTextDisplay::new(Shows::Item, [0.0; 3], 0.0);
++        item.metadata(&[scale, (9, 0, Value::Int(5))]);
++        assert_eq!(item.model_pose().scale, [0.44; 3]);
++        item.tick();
++        for yaw in [0.0, 90.0_f32, 180.0, -90.0] {
++            let turn = glam::Quat::from_rotation_y(yaw.to_radians())
++                * glam::Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
++            item.metadata(&[
++                (9, 0, Value::Int(0)),
++                (13, 0, Value::Floats(turn.to_array().to_vec())),
++            ]);
++            assert_eq!(item.model_pose().left_rotation, turn.to_array());
++            assert_eq!(item.model_pose().scale, [0.44; 3]);
++            item.tick();
++            item.last_progress = item.progress(0.5);
++            assert!(
++                glam::Quat::from_array(item.model_pose().left_rotation).abs_diff_eq(turn, 1e-5)
++            );
++        }
++    }
++
+     #[test]
+     fn culled_display_keeps_quads_across_frame_rollover() {
+         let atlas = horizon_client::hud::HudAtlas::boot();
 diff --git a/crates/horizon-client/src/game/items/recipe_book.rs b/crates/horizon-client/src/game/items/recipe_book.rs
 index da37696..618216e 100644
 --- a/crates/horizon-client/src/game/items/recipe_book.rs
@@ -1118,6 +1246,31 @@ index e0bf5fc..c8a3b35 100644
      }
      /// One key event, the window's after it handled it or the control socket's: the mods'
      /// mappings bound to it hear it (`KeyMapping.set`, `KeyMapping.click`), then `input_key`
+diff --git a/crates/horizon-client/src/game/modding/native_menus.rs b/crates/horizon-client/src/game/modding/native_menus.rs
+index a76f031..5fd6af4 100644
+--- a/crates/horizon-client/src/game/modding/native_menus.rs
++++ b/crates/horizon-client/src/game/modding/native_menus.rs
+@@ -221,16 +221,11 @@ impl Game<'_> {
+             Err(MenuItemsRefusal::NotOpen)
+         }
+     }
+-    /// Closes the player's native menu (a `native_menu_closed` follows).
++    /// Closes whatever menu the player has open (native or vanilla container/station) and
++    /// returns any item held on the mouse cursor (`carried`) back into inventory so profile
++    /// switches, `/staff` isolation, and logout checkpoints can never smuggle cursor stacks (`P0-15`).
+     pub(super) fn close_menu(&mut self, uuid: u128) {
+-        if let Some(conn) = self.native_conn(uuid)
+-            && let Some(host) = self.lan.as_mut()
+-            && host
+-                .hub
+-                .guest(conn)
+-                .and_then(|g| g.menu.as_ref())
+-                .is_some_and(|m| m.slots == horizon_client::lan::menu::Slots::Native)
+-        {
++        if let Some(conn) = self.native_conn(uuid) {
+             self.guest_close_menus_and_tell(conn);
+         }
+     }
 diff --git a/crates/horizon-client/src/game/modding/native_visuals.rs b/crates/horizon-client/src/game/modding/native_visuals.rs
 index fe708b0..3e8c2f3 100644
 --- a/crates/horizon-client/src/game/modding/native_visuals.rs
@@ -1540,17 +1693,59 @@ index 62a838c..221fc96 100644
              && r.joined
              && r.sent_info != info
 diff --git a/crates/horizon-client/src/game/network/remote/connection.rs b/crates/horizon-client/src/game/network/remote/connection.rs
-index b225fe7..eb91dce 100644
+index b225fe7..01ff532 100644
 --- a/crates/horizon-client/src/game/network/remote/connection.rs
 +++ b/crates/horizon-client/src/game/network/remote/connection.rs
-@@ -137,21 +137,75 @@ impl Game<'_> {
-             // A failed transfer leaves no packs of the connection it replaced behind.
-             self.server_packs_disconnect();
+@@ -132,26 +132,115 @@ impl Game<'_> {
+         }
+         self.join_world_rest()?;
+         self.client_logging_out();
+-        if let Err(error) = self.join_server(address, name, None, cookies, lan, realm) {
+-            log::warn!("Horizon: could not join server: {error}");
+-            // A failed transfer leaves no packs of the connection it replaced behind.
+-            self.server_packs_disconnect();
++        #[cfg(target_arch = "wasm32")]
++        if horizon_os::web::play_queue_active() {
              let skip = self.settings.file.bool("skipMultiplayerWarning");
--            match &mut self.title {
--                Some(title) => {
--                    title.skip_multiplayer_warning = skip;
++            let normalized = "__mf:server_full".to_owned();
++            let retry = self.reconnect_after(&normalized, None, false);
++            let mode = horizon_client::title::Mode::Multiplayer(
++                horizon_client::multiplayer::Screen::Disconnected {
++                    title: horizon_client::multiplayer::DisconnectTitle::ConnectFailed,
++                    reason: Text::literal(normalized),
++                    retry: None,
++                    rejoin: Default::default(),
++                    lines: std::cell::Cell::new(1),
++                    back: horizon_client::multiplayer::DisconnectBack::NoMultiplayer,
++                    report: None,
++                    bug_report: None,
++                },
++            );
+             match &mut self.title {
+                 Some(title) => {
+                     title.skip_multiplayer_warning = skip;
 -                    title.failed(error);
++                    title.set_mode(mode);
+                 }
+                 None => {
+                     let mut title = self
+                         .new_title(horizon_os::env::current_dir()?.join("saves"))
+                         .with_user(|| self.options.player_name());
+                     title.skip_multiplayer_warning = skip;
+-                    title.failed(error);
++                    title.set_mode(mode);
+                     self.show_title(title);
+                 }
+             }
++            self.offer_reconnect(retry);
+             self.capture(false);
++            return Ok(());
++        }
++        if let Err(error) = self.join_server(address, name, None, cookies, lan, realm) {
++            log::warn!("Horizon: could not join server: {error}");
++            // A failed transfer leaves no packs of the connection it replaced behind.
++            self.server_packs_disconnect();
++            let skip = self.settings.file.bool("skipMultiplayerWarning");
 +            #[cfg(target_arch = "wasm32")]
 +            {
 +                let raw_err = error.to_string();
@@ -1597,14 +1792,7 @@ index b225fe7..eb91dce 100644
 +                        title.set_mode(mode);
 +                        self.show_title(title);
 +                    }
-                 }
--                None => {
--                    let mut title = self
--                        .new_title(horizon_os::env::current_dir()?.join("saves"))
--                        .with_user(|| self.options.player_name());
--                    title.skip_multiplayer_warning = skip;
--                    title.failed(error);
--                    self.show_title(title);
++                }
 +                self.offer_reconnect(retry);
 +                self.capture(false);
 +                return Ok(());
@@ -1624,14 +1812,13 @@ index b225fe7..eb91dce 100644
 +                        title.failed(error);
 +                        self.show_title(title);
 +                    }
-                 }
++                }
 +                self.capture(false);
-             }
--            self.capture(false);
++            }
          }
          Ok(())
      }
-@@ -182,7 +236,7 @@ impl Game<'_> {
+@@ -182,7 +271,7 @@ impl Game<'_> {
          // sent again when one of those options changes.
          let info = self
              .settings
@@ -1640,7 +1827,7 @@ index b225fe7..eb91dce 100644
          if local.is_none() && !self.options.split_guest {
              mod_api::content::crash::set_detail(
                  "Server",
-@@ -527,7 +581,7 @@ impl Game<'_> {
+@@ -527,7 +616,7 @@ impl Game<'_> {
          let lang = Arc::new(horizon_client::net::load_language(&root));
          let info = self
              .settings
@@ -1649,7 +1836,7 @@ index b225fe7..eb91dce 100644
          let auth = self.auth();
          let name = auth.as_ref().map_or("ReplayPlayer", |a| a.name.as_str());
          let user = auth.as_ref().map_or_else(
-@@ -974,6 +1028,9 @@ impl Game<'_> {
+@@ -974,6 +1063,9 @@ impl Game<'_> {
              None if realm => horizon_client::title::Mode::Realms(
                  horizon_client::realms::Screen::with_saves(Some(saves.clone())),
              ),
@@ -3966,7 +4153,7 @@ index 2a35413..7bf305a 100644
      /// `location_changed` enchantment effects (a server's player too, whose
      /// client does the walking).
 diff --git a/crates/horizon-client/src/multiplayer.rs b/crates/horizon-client/src/multiplayer.rs
-index 28d4f9c..17e59af 100644
+index 28d4f9c..b387768 100644
 --- a/crates/horizon-client/src/multiplayer.rs
 +++ b/crates/horizon-client/src/multiplayer.rs
 @@ -233,6 +233,12 @@ impl DisconnectBack {
@@ -4553,7 +4740,7 @@ index 28d4f9c..17e59af 100644
  struct DisconnectedLayout {
      title: f32,
      message: f32,
-@@ -2582,25 +2851,838 @@ struct DisconnectedLayout {
+@@ -2582,25 +2851,913 @@ struct DisconnectedLayout {
  /// is `lines` rows of 9, so the buttons always sit below it.
  /// `DisconnectedScreen.init`'s buttons above Back: Report to Server when the server sent a
  /// `bug_report` link, Open Report Directory when a report was written; id, key and fallback.
@@ -4673,6 +4860,16 @@ index 28d4f9c..17e59af 100644
 +    pub ban_ref: String,
 +    #[serde(default)]
 +    pub ban_expires_at: Option<String>,
++    #[serde(default)]
++    pub queue_position: Option<u32>,
++    #[serde(default)]
++    pub queue_len: Option<u32>,
++    #[serde(default)]
++    pub queue_online: Option<u32>,
++    #[serde(default)]
++    pub queue_max: Option<u32>,
++    #[serde(default)]
++    pub queue_full: bool,
 +}
 +
 +static WEB_RECONNECT_SNAPSHOT: std::sync::OnceLock<Mutex<WebReconnectSnapshot>> =
@@ -4815,7 +5012,7 @@ index 28d4f9c..17e59af 100644
 +                    color_rgba: green,
 +                });
 +            }
-+            "starting" | "deploying" | "restarting" | "stopping" | "full" => {
++            "starting" | "deploying" | "restarting" | "stopping" | "full" | "queued" => {
 +                if let Some(exp) = snap.expected_secs.filter(|&e| e > 0)
 +                    && !snap.overrun
 +                {
@@ -4823,7 +5020,7 @@ index 28d4f9c..17e59af 100644
 +                    return Some(WebProgressBar {
 +                        start_frac: 0.0,
 +                        end_frac: frac,
-+                        color_rgba: if snap.phase == "full" { aqua } else { gold },
++                        color_rgba: if snap.phase == "full" || snap.phase == "queued" { aqua } else { gold },
 +                    });
 +                }
 +            }
@@ -4958,6 +5155,28 @@ index 28d4f9c..17e59af 100644
 +                    ))
 +                }
 +            }
++            "queued" => {
++                let fr = crate::lang::code().to_ascii_lowercase().starts_with("fr");
++                let pos = snap.queue_position.unwrap_or(1);
++                let len = snap.queue_len.unwrap_or(pos).max(pos);
++                let secs = snap.eta_secs.unwrap_or(15).max(1);
++                let line = if fr {
++                    format!("File d'attente : #{pos} / {len} · entrée estimée ~{secs} s")
++                } else {
++                    format!("Waiting queue: #{pos} / {len} · estimated wait ~{secs} s")
++                };
++                Some((line, aqua))
++            }
++            "queue_full" => {
++                let fr = crate::lang::code().to_ascii_lowercase().starts_with("fr");
++                let secs = snap.eta_secs.unwrap_or(15).max(1);
++                let line = if fr {
++                    format!("File saturée — nouvelle tentative dans ~{secs} s")
++                } else {
++                    format!("Queue full — retrying automatically in ~{secs} s")
++                };
++                Some((line, gold))
++            }
 +            "full" => {
 +                let secs = snap.eta_secs.unwrap_or(10).max(1);
 +                let tpl = get(
@@ -5087,6 +5306,49 @@ index 28d4f9c..17e59af 100644
 +                "Check your internet connection. Minefactory will reconnect automatically as soon as you are back online.",
 +            ),
 +            accent_rgba: aqua,
++        };
++    }
++    if snap.phase == "queued" {
++        let fr = crate::lang::code().to_ascii_lowercase().starts_with("fr");
++        let pos = snap.queue_position.unwrap_or(1);
++        let len = snap.queue_len.unwrap_or(pos).max(pos);
++        let cap_str = match (snap.queue_online, snap.queue_max) {
++            (Some(on), Some(mx)) if mx > 0 => format!(" ({on}/{mx})"),
++            _ => String::new(),
++        };
++        return WebDisconnectCopy {
++            kind: WebDisconnectKind::ServerFull,
++            badge: if fr { "FILE D'ATTENTE".into() } else { "WAITING QUEUE".into() },
++            title: if fr {
++                format!("Serveur plein{cap_str} — File d'attente")
++            } else {
++                format!("Server Full{cap_str} — Waiting Queue")
++            },
++            body: if fr {
++                format!("Vous êtes #{pos} sur {len} dans la file. Vous entrerez automatiquement dès qu'une place se libère.")
++            } else {
++                format!("You are #{pos} of {len} in line. You will join automatically as soon as a slot opens.")
++            },
++            accent_rgba: aqua,
++        };
++    }
++    if snap.phase == "queue_full" || snap.queue_full {
++        let fr = crate::lang::code().to_ascii_lowercase().starts_with("fr");
++        return WebDisconnectCopy {
++            kind: WebDisconnectKind::ServerFull,
++            badge: if fr { "FILE SATURÉE".into() } else { "QUEUE FULL".into() },
++            title: if fr {
++                "Serveur très demandé".into()
++            } else {
++                "Server at Peak Demand".into()
++            },
++            body: if fr {
++                "La file d'attente est momentanément complète. Minefactory réessaie automatiquement toutes les quelques secondes."
++            } else {
++                "The waiting queue is temporarily full. Minefactory will retry automatically every few seconds."
++            }
++            .into(),
++            accent_rgba: gold,
 +        };
 +    }
 +    if snap.phase == "maintenance" {
@@ -5403,7 +5665,7 @@ index 28d4f9c..17e59af 100644
  fn disconnected_layout(h: f32, lines: usize, retry: bool, extra: usize) -> DisconnectedLayout {
      let message_h = lines as f32 * 9.0 + 20.0;
      let retry_h = if retry { 13.0 } else { 0.0 };
-@@ -2617,6 +3699,7 @@ fn disconnected_layout(h: f32, lines: usize, retry: bool, extra: usize) -> Disco
+@@ -2617,6 +3774,7 @@ fn disconnected_layout(h: f32, lines: usize, retry: bool, extra: usize) -> Disco
  /// `disconnected_layout`, with Reconnect and Auto Reconnect under Back when `offered`: two
  /// more buttons and no countdown line (Auto Reconnect's label counts down), the block kept
  /// centred.
@@ -5411,7 +5673,7 @@ index 28d4f9c..17e59af 100644
  fn rejoin_layout(
      h: f32,
      lines: usize,
-@@ -2624,15 +3707,31 @@ fn rejoin_layout(
+@@ -2624,15 +3782,31 @@ fn rejoin_layout(
      extra: usize,
      offered: bool,
  ) -> DisconnectedLayout {
@@ -5451,7 +5713,7 @@ index 28d4f9c..17e59af 100644
      }
  }
  
-@@ -3833,4 +4932,140 @@ mod tests {
+@@ -3833,4 +5007,157 @@ mod tests {
              );
          });
      }
@@ -5590,6 +5852,23 @@ index 28d4f9c..17e59af 100644
 +        assert!(eff_ban.body.contains("2026-12-31T00:00Z"));
 +        assert!(web_progress_bar_state(eff_ban.kind, &ban_snap, 0).is_none());
 +        assert!(web_status_line(eff_ban.kind, &ban_snap, None).is_none());
++
++        // Native FIFO Waiting Queue view (`DL-03`)
++        let q_snap = parse_web_reconnect_state(
++            r#"{"active":true,"phase":"queued","paused":false,"eta_secs":25,"expected_secs":30,"elapsed_secs":5,"queue_position":3,"queue_len":7,"queue_online":40,"queue_max":40,"queue_full":false}"#,
++        )
++        .expect("parse queued reconnect snapshot");
++        let eff_q = effective_web_disconnect_copy(
++            DisconnectTitle::ConnectFailed,
++            "__mf:server_full",
++            &q_snap,
++        );
++        assert_eq!(eff_q.kind, WebDisconnectKind::ServerFull);
++        assert!(eff_q.body.contains("#3") && eff_q.body.contains("7"));
++        assert!(eff_q.title.contains("40/40"));
++        let (q_status, _) =
++            web_status_line(eff_q.kind, &q_snap, None).expect("queued status line");
++        assert!(q_status.contains("#3") && q_status.contains("25"));
 +    }
  }
 diff --git a/crates/horizon-client/src/net.rs b/crates/horizon-client/src/net.rs

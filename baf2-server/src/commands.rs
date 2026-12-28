@@ -188,6 +188,7 @@ impl Baf2Engine {
             Command::new("admin ban <arg:player_name>"),
             Command::new("admin alert <arg:text>"),
             Command::new("admin lab"),
+            Command::new("admin lab <arg:text>"),
             Command::new("admin <sub:word>"),
             Command::new("admin <sub:word> <arg:text>"),
             // --- Admin / Sandbox Commands (Role 4 in prod, gated by effective_permission) ---
@@ -519,7 +520,18 @@ impl Baf2Engine {
                     .ok()
                     .and_then(|rt| rt.player_is_french.get(&uuid).copied())
                     .unwrap_or(true);
-                let _ = player.tell(host, chat_text::support_card(is_fr));
+                if !crate::is_billing_enabled() {
+                    let _ = player.tell(
+                        host,
+                        Text::literal(if is_fr {
+                            "[Minefactory] Minefactory est 100 % gratuit au lancement. Une boutique cosmétique pure ouvrira ultérieurement."
+                        } else {
+                            "[Minefactory] Minefactory is 100% free at launch. A cosmetic-only shop will open later."
+                        }),
+                    );
+                } else {
+                    let _ = player.tell(host, chat_text::support_card(is_fr));
+                }
                 Flow::Cancel
             }
             "badge" | "fondateur" | "founder" => {
@@ -532,7 +544,13 @@ impl Baf2Engine {
                 if !self.staff.is_founder_entitled(uuid) {
                     let _ = player.tell(
                         host,
-                        Text::literal(if is_fr {
+                        Text::literal(if !crate::is_billing_enabled() {
+                            if is_fr {
+                                "[Badge] Les badges cosmétiques seront disponibles après l'ouverture de la boutique cosmétique."
+                            } else {
+                                "[Badge] Cosmetic badges will become available once the cosmetic shop opens."
+                            }
+                        } else if is_fr {
                             "[Fondateur] Ce badge cosmétique est réservé aux soutiens Minefactory (/support)."
                         } else {
                             "[Founder] This cosmetic badge is reserved for Minefactory supporters (/support)."
@@ -1564,51 +1582,83 @@ impl Baf2Engine {
                             Text::literal("[Recovery] Aucun coffre de récupération en attente."),
                         );
                     } else {
+                        let active_island = self
+                            .runtime
+                            .lock()
+                            .ok()
+                            .and_then(|rt| rt.player_home_island.get(&uuid).cloned());
                         let mut total_items = 0u32;
                         let mut claimed_batches = 0u32;
+                        let mut skipped_other_profile = 0u32;
+                        let mut blocked_msg: Option<String> = None;
                         for b in batches {
-                            let mut batch_ok = true;
-                            let mut batch_items = 0u32;
-                            for it in &b.items {
-                                if self.staff.is_item_eco_blocked(&it.item_id) {
-                                    let _ = player.tell(
-                                        host,
-                                        Text::literal(format!(
-                                            "[Recovery] L'item {} est temporairement bloqué par l'administration.",
-                                            it.item_id
-                                        )),
-                                    );
-                                    batch_ok = false;
-                                    break;
-                                }
-                                if give_item(host, player, &it.item_id, it.count) {
-                                    batch_items = batch_items.saturating_add(it.count);
-                                } else {
-                                    batch_ok = false;
-                                    break;
-                                }
+                            if let Some(ref req_isl) = b.target_island_id
+                                && !req_isl.is_empty()
+                                && active_island.as_deref() != Some(req_isl.as_str())
+                            {
+                                skipped_other_profile += 1;
+                                continue;
                             }
-                            if batch_ok {
-                                if db.mark_recovery_chest_claimed(b.id, &uuid_str).unwrap_or(false) {
-                                    claimed_batches += 1;
-                                    total_items = total_items.saturating_add(batch_items);
+                            let mut needed_by_item: BTreeMap<&str, u32> = BTreeMap::new();
+                            let mut batch_valid = true;
+                            for it in &b.items {
+                                if it.count == 0 {
+                                    continue;
                                 }
-                            } else {
-                                let _ = player.tell(
-                                    host,
-                                    Text::literal("[Recovery] Livraison interrompue (réessayez en vie / sur votre île)."),
+                                if self.staff.is_item_eco_blocked(&it.item_id) {
+                                    blocked_msg = Some(format!(
+                                        "[Recovery] L'item {} est temporairement bloqué par l'administration.",
+                                        it.item_id
+                                    ));
+                                    batch_valid = false;
+                                    break;
+                                }
+                                if make_stack(&*host, &it.item_id, 1).is_none() {
+                                    blocked_msg = Some(format!(
+                                        "[Recovery] Item invalide ({}) dans le coffre — contactez le staff.",
+                                        it.item_id
+                                    ));
+                                    batch_valid = false;
+                                    break;
+                                }
+                                let e = needed_by_item.entry(it.item_id.as_str()).or_insert(0);
+                                *e = e.saturating_add(it.count);
+                            }
+                            if !batch_valid {
+                                continue;
+                            }
+                            if !has_inventory_room_for_batch(&*host, player, &needed_by_item) {
+                                blocked_msg = Some(
+                                    "[Recovery] Libérez de la place dans votre inventaire avant de réclamer ce coffre.".into(),
                                 );
                                 break;
+                            }
+                            if !db.mark_recovery_chest_claimed(b.id, &uuid_str).unwrap_or(false) {
+                                continue;
+                            }
+                            claimed_batches += 1;
+                            for it in &b.items {
+                                if it.count > 0 && give_item(host, player, &it.item_id, it.count) {
+                                    total_items = total_items.saturating_add(it.count);
+                                }
                             }
                         }
                         if claimed_batches > 0 {
                             let mut rt = self.runtime.lock().unwrap();
+                            rt.recovery_count_cache.remove(&uuid);
                             set_toast(
                                 &mut rt,
                                 uuid,
                                 format!("Coffre de récupération réclamé (+{total_items} items)!"),
                             );
                             push_hud_sync(host, level, &mut rt, player);
+                        } else if let Some(msg) = blocked_msg {
+                            let _ = player.tell(host, Text::literal(msg));
+                        } else if skipped_other_profile > 0 {
+                            let _ = player.tell(
+                                host,
+                                Text::literal("[Recovery] Ce coffre appartient à un autre profil d'île — changez d'île pour le réclamer."),
+                            );
                         }
                     }
                 }
@@ -1798,6 +1848,16 @@ impl Baf2Engine {
                                 return Flow::Cancel;
                             }
                         }
+                        let a_island = self
+                            .runtime
+                            .lock()
+                            .ok()
+                            .and_then(|rt| rt.player_home_island.get(&sess.player_a).cloned());
+                        let b_island = self
+                            .runtime
+                            .lock()
+                            .ok()
+                            .and_then(|rt| rt.player_home_island.get(&sess.player_b).cloned());
                         let a_uuid = format_uuid_dashed(sess.player_a);
                         let b_uuid = format_uuid_dashed(sess.player_b);
                         let mut overflow_a = 0u32;
@@ -1809,6 +1869,12 @@ impl Baf2Engine {
                             &b_uuid,
                             |oa, ob| {
                                 for it in oa {
+                                    if self.staff.is_item_eco_blocked(&it.item_id) {
+                                        return Err(format!(
+                                            "L'item {} est temporairement bloqué à l'échange",
+                                            it.item_id
+                                        ));
+                                    }
                                     if count_unworn_in_inventory(&*host, pa, &it.item_id) < it.count {
                                         return Err(format!(
                                             "{} ne possède plus {}x {}",
@@ -1817,6 +1883,12 @@ impl Baf2Engine {
                                     }
                                 }
                                 for it in ob {
+                                    if self.staff.is_item_eco_blocked(&it.item_id) {
+                                        return Err(format!(
+                                            "L'item {} est temporairement bloqué à l'échange",
+                                            it.item_id
+                                        ));
+                                    }
                                     if count_unworn_in_inventory(&*host, pb, &it.item_id) < it.count {
                                         return Err(format!(
                                             "{} ne possède plus {}x {}",
@@ -1830,18 +1902,32 @@ impl Baf2Engine {
                                 for it in ob {
                                     consume_unworn_from_inventory(host, pb, &it.item_id, it.count);
                                 }
-                                // Route trade overflow straight to `recovery_chests` (NEVER drop on floor
-                                // in Hub or on visited islands where others could steal or lose items!).
+                                // P1-8 + P0-16: Check real `room_in_inventory` BEFORE `give_stack` (which
+                                // would otherwise drop excess on the Hub floor!) and scope any overflow to
+                                // the recipient's active island profile in `recovery_chests`.
                                 let deliver_trade_safe = |host: &mut dyn ServerHost,
                                                           recipient: PlayerRef,
                                                           recipient_uuid: &str,
+                                                          recipient_island: Option<&str>,
                                                           item_id: &str,
                                                           mut count: u32|
                                  -> u32 {
                                     let max_stack = native_slots::item_max_stack_size(&*host, item_id);
                                     let mut recovered = 0u32;
                                     while count > 0 {
-                                        let chunk = count.min(max_stack);
+                                        let room = room_in_inventory(&*host, recipient, item_id);
+                                        if room == 0 {
+                                            let _ = db.insert_recovery_item(
+                                                recipient_uuid,
+                                                "trade_overflow",
+                                                item_id,
+                                                count,
+                                                recipient_island,
+                                            );
+                                            recovered = recovered.saturating_add(count);
+                                            break;
+                                        }
+                                        let chunk = count.min(max_stack).min(room);
                                         if let Some(stack) = make_stack(&*host, item_id, chunk) {
                                             if recipient.give_stack(host, stack).is_err() {
                                                 let _ = db.insert_recovery_item(
@@ -1849,7 +1935,7 @@ impl Baf2Engine {
                                                     "trade_overflow",
                                                     item_id,
                                                     chunk,
-                                                    None,
+                                                    recipient_island,
                                                 );
                                                 recovered = recovered.saturating_add(chunk);
                                             }
@@ -1865,6 +1951,7 @@ impl Baf2Engine {
                                         host,
                                         pb,
                                         &b_uuid,
+                                        b_island.as_deref(),
                                         &it.item_id,
                                         it.count,
                                     ));
@@ -1874,6 +1961,7 @@ impl Baf2Engine {
                                         host,
                                         pa,
                                         &a_uuid,
+                                        a_island.as_deref(),
                                         &it.item_id,
                                         it.count,
                                     ));
@@ -2286,7 +2374,17 @@ impl Baf2Engine {
                 rt.dirty = true;
                 let from_r = island_radius_for_tier(cur_exp);
                 let to_r = island_radius_for_tier(target_t);
-                world_gen::evolve_homestead_core_at(host, level, slot.anchor(), target_t);
+                if player_dim_id(&*host, player) == DIM_ISLANDS {
+                    evolve_homestead_core_with_relocation(host, level, &mut rt, slot.anchor(), target_t);
+                } else if let Some(isl_level) = host.level(DIM_ISLANDS) {
+                    evolve_homestead_core_with_relocation(host, isl_level, &mut rt, slot.anchor(), target_t);
+                }
+                if target_t > prev_t {
+                    start_core_pulse(&mut rt, slot, target_t);
+                    core_cue(host, &mut rt, player, "baf2:charge_burst", 0.4);
+                } else if target_t < prev_t {
+                    rt.core_pulses.remove(&slot);
+                }
                 if to_r > from_r {
                     rt.expansion_jobs.push(world_gen::create_expansion_job(
                         isl_id, slot, from_r, to_r, cur_exp, target_t,

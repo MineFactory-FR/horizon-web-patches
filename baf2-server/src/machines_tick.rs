@@ -4,6 +4,90 @@ use super::*;
 use horizon_baf2_proto::MachineActivity as Activity;
 
 impl Baf2Engine {
+    /// A resident island can still have an unloaded column when the last player
+    /// rejoins. Retry only from the same spawn, without bypassing the floor test.
+    fn finish_active_home_restores(&self, host: &mut dyn ServerHost, level: LevelRef) {
+        use player_location::PendingPlayerRestore::ActiveHome;
+        let mut rt = self.runtime.lock().unwrap();
+        let pending: Vec<_> = rt
+            .pending_location_restores
+            .iter()
+            .filter_map(|(&uid, entry)| matches!(entry, ActiveHome { .. }).then_some(uid))
+            .collect();
+        for uid in pending {
+            let Some(entry @ ActiveHome { .. }) = rt.pending_location_restores.remove(&uid) else {
+                continue;
+            };
+            let ActiveHome {
+                ref island_id,
+                slot,
+                target,
+                rot,
+                queued_tick,
+            } = entry
+            else {
+                unreachable!()
+            };
+            let Some(player) = host.player(uid) else {
+                continue;
+            };
+            if rt.player_home_island.get(&uid) != Some(island_id)
+                || rt.try_slot_for_player(uid) != Some(slot)
+                || !rt.slots.is_slot_strictly_active(slot)
+                || player_dim_id(&*host, player) != DIM_ISLANDS
+                || self.staff.is_quarantined_staff(uid)
+            {
+                continue;
+            }
+            let origin = slot.spawn_pos();
+            let Some(current) = EntityRef::from(player).position(&*host) else {
+                continue;
+            };
+            if !player_location::still_at_home_spawn(current, origin) {
+                continue;
+            }
+            if rt.tick.saturating_sub(queued_tick) >= 60 {
+                set_toast(
+                    &mut rt,
+                    uid,
+                    "Position indisponible — retour au point d’apparition de l’île.",
+                );
+                continue;
+            }
+            let [x, y, z] = target.map(|n| n.floor() as i32);
+            if [y - 1, y, y + 1]
+                .iter()
+                .any(|&h| level.block(&*host, [x, h, z]).is_none())
+            {
+                rt.pending_location_restores.insert(uid, entry);
+                continue;
+            }
+            let safe = player_location::find_safe_standing_pos(
+                &*host,
+                level,
+                target,
+                origin,
+                horizon_baf2_proto::ISLAND_BUILD_MIN_Y,
+                horizon_baf2_proto::ISLAND_BUILD_MAX_Y,
+                Some(slot.bounds_xz()),
+                false,
+                false,
+            );
+            if !safe.fell_back
+                && EntityRef::from(player).teleport_to_level(host, DIM_ISLANDS, safe.pos, Some(rot))
+            {
+                let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
+                set_toast(&mut rt, uid, "Position reprise sur votre île.");
+            } else {
+                set_toast(
+                    &mut rt,
+                    uid,
+                    "Position indisponible — retour au point d’apparition de l’île.",
+                );
+            }
+        }
+    }
+
     /// Drives budgeted dynamic island loading (`IslandLoadJob`) and zero-residue unloading
     /// (`IslandUnloadJob`) strictly while `minecraft:overworld` (`DIM_ISLANDS`) is the active level
     /// in place — required by Horizon's `chunk_sections` and `edit_blocks` (`ADR-0010`).
@@ -72,6 +156,10 @@ impl Baf2Engine {
             }
             return;
         }
+        if dim == horizon_baf2_proto::DIM_ADMIN_LAB {
+            self.admin_lab.tick_lab_level(host, event.level, &self.staff);
+            return;
+        }
         if dim != DIM_ISLANDS {
             return;
         }
@@ -79,6 +167,7 @@ impl Baf2Engine {
             return;
         };
         let level = event.level;
+        self.finish_active_home_restores(host, level);
 
         // 0a. Step the chunk-row island expansions. Here and not in `server_tick`: the engine refuses
         // every block of a level it is not ticking, and the islands are not ticked while everyone
@@ -99,6 +188,18 @@ impl Baf2Engine {
             } else {
                 if let Some(p) = rt.island_progress.get_mut(&job.island_id) {
                     p.expanded_tier = p.expanded_tier.max(job.target_tier);
+                }
+                // A slow terrain job must never replace a newer tier or another island.
+                if rt.slots.island_at_slot(job.slot) == Some(job.island_id.as_str())
+                    && let Some(tier) = rt.island_progress.get(&job.island_id).map(|p| p.core_tier)
+                {
+                    evolve_homestead_core_with_relocation(
+                        host,
+                        level,
+                        &mut rt,
+                        job.slot.anchor(),
+                        tier.max(1),
+                    );
                 }
                 rt.dirty = true;
             }
@@ -281,9 +382,12 @@ impl Baf2Engine {
                 if let Some(logic_snap) = deferred_logic {
                     let _ = clear_slot_logic_state(host, &mut rt, &isl_id, slot, false);
                     register_collected_machines(&mut rt, voxel_machines);
+                    // P1-10: Force fresh slot power capacity calculation before offline catch-up!
+                    rt.slot_stats_tick = 0;
                     let _ = inject_slot_logic_snapshot_without_clear(host, &mut rt, &isl_id, slot, logic_snap);
                 } else {
                     register_collected_machines(&mut rt, voxel_machines);
+                    rt.slot_stats_tick = 0;
                 }
 
                 let waiting = rt.slots.mark_active(&isl_id);
@@ -383,11 +487,14 @@ impl Baf2Engine {
                 for (mpos, mbid) in slot_machines {
                     let _ = native_slots::ensure_machine_block_entity_ready(host, level, mpos, &mbid);
                 }
-                // Apply Homestead Core evolution visually if expanded tier > 1
-                let tier = rt.slot_progress(slot).core_tier.max(1);
-                if tier > 1 {
-                    world_gen::evolve_homestead_core_at(host, level, slot.anchor(), tier);
+                for (&p, bid) in &rt.machines {
+                    if slot.contains_xz(p) && is_corner_belt_block(bid) {
+                        sync_belt_shape(host, level, p, None);
+                    }
                 }
+                // Apply Homestead Core monument layout on slot load (upgrades legacy vanilla totems & T1 floors)
+                let tier = rt.slot_progress(slot).core_tier.max(1);
+                evolve_homestead_core_with_relocation(host, level, &mut rt, slot.anchor(), tier);
                 recompute_fluid_networks(host, level, &mut rt, 0.0);
                 sync_all_silo_visuals(host, level, &mut rt);
                 log::info!(
@@ -907,10 +1014,13 @@ impl Baf2Engine {
                     .filter_map(|(&uuid, &pos)| {
                         let is_elec = rt.persisted.electrified.contains(&pos)
                             || rt.persisted.coupler_levels.get(&pos).copied().unwrap_or(0) > 0;
+                        let bid = level.block(&*host, pos)?.id(&*host);
+                        if bid == "baf2:coolant_mixer" {
+                            return Some((uuid, pos, bid));
+                        }
                         if !is_elec {
                             return None;
                         }
-                        let bid = level.block(&*host, pos)?.id(&*host);
                         matches!(
                             bid.as_str(),
                             "baf2:smelter"
@@ -926,6 +1036,10 @@ impl Baf2Engine {
             *OPEN_COUPLED.lock().unwrap_or_else(|e| e.into_inner()) =
                 open_elec.iter().map(|(_, pos, bid)| (*pos, bid.clone())).collect();
             for (uuid, pos, bid) in open_elec {
+                // A mixer's single input must never participate in fuel refunds.
+                if bid == "baf2:coolant_mixer" {
+                    continue;
+                }
                 let fuel_si: u32 = match bid.as_str() {
                     "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln" => 1,
                     _ => 0,
@@ -947,6 +1061,7 @@ impl Baf2Engine {
         let tick = {
             let mut rt = self.runtime.lock().unwrap();
             rt.tick += 1;
+            advance_core_pulses(host, level, &mut rt);
             rt.tick
         };
 
@@ -1847,15 +1962,15 @@ impl Baf2Engine {
             // Build & diff-sync floating 3D machine data holograms (`ItemDisplay` + `TextDisplay`)
             if !player_positions.is_empty() {
                 let mut rt = self.runtime.lock().unwrap();
-                let desired = build_machine_holograms(&*host, level, &rt);
+                let desired = build_machine_holograms(&*host, level, &rt, &player_positions);
                 let mut holograms = std::mem::take(&mut rt.holograms);
                 holograms.sync(host, &player_positions, desired);
                 rt.holograms = holograms;
             }
         }
 
-        // 2. 60 FPS GLASS-SMOOTH CONVEYOR BELT STEP (every 2 ticks = 10 Hz, matched with teleport_duration = 2!)
-        if tick % 2 == 0 && !player_positions.is_empty() {
+        // 2. 20 Hz RIGID-BODY CONTINUOUS CONVEYOR BELT STEP (matched 1:1 with teleport_duration = 1!)
+        if !player_positions.is_empty() {
             let mut rt = self.runtime.lock().unwrap();
             let sim_slots: HashSet<SlotCoord> = rt
                 .slots
@@ -1863,317 +1978,403 @@ impl Baf2Engine {
                 .into_iter()
                 .map(|(_, s)| s)
                 .collect();
+            // Catch edits outside the placement hooks (commands, vanilla storage, scripts).
+            // Amortize checks across 32 pairs of ticks, only for tracked belts on active islands.
+            if tick % 2 == 0 {
+                let offset = ((tick / 2) % 32) as i32;
+                for (&pos, id) in &rt.machines {
+                    if (pos[0].wrapping_add(pos[2].wrapping_mul(13)) & 31) == offset
+                        && is_corner_belt_block(id)
+                        && sim_slots.contains(&SlotCoord::from_world_xz(pos[0], pos[2]))
+                    {
+                        sync_belt_shape(host, level, pos, None);
+                    }
+                }
+            }
             let mut belts = std::mem::take(&mut rt.belts);
-            belts.step(
-                host,
-                level,
-                &player_positions,
-                |slot| sim_slots.contains(&slot),
-                |host, pos, dst_id, _, item_id| {
+            let mut tiles = belts::BeltTiles::new();
+            struct IslandBeltOps<'a> {
+                level: LevelRef,
+                rt: &'a mut FactoryRuntime,
+            }
+            impl belts::BeltStepOps for IslandBeltOps<'_> {
+                fn deliver(
+                    &mut self,
+                    host: &mut dyn ServerHost,
+                    pos: [i32; 3],
+                    dst_id: &str,
+                    _facing: &str,
+                    item_id: &str,
+                ) -> BeltHandoff {
                     if matches!(dst_id, "baf2:splitter" | "baf2:sorting_gate") {
                         return BeltHandoff::Blocked;
                     }
-                    if emit_from_machine(host, level, &mut rt, pos, item_id) {
+                    if emit_from_machine(host, self.level, self.rt, pos, item_id) {
                         if dst_id == "baf2:burner_drill" {
-                            record_quest_event_at(&mut rt, pos, QuestEvent::BurnerFedByBelt);
+                            record_quest_event_at(self.rt, pos, QuestEvent::BurnerFedByBelt);
+                        }
+                        // Zero-lag visual wake-up: if an idle/NoInput processor just received a valid
+                        // ingredient off a belt, wake its running state immediately on this 20 Hz tick!
+                        if matches!(
+                            self.rt.live.visuals.get(&pos).copied(),
+                            None | Some(Activity::Idle | Activity::NoInput)
+                        ) && matches!(
+                            classify_block(dst_id),
+                            BlockCategory::Processor | BlockCategory::Assembler
+                        ) && native_slots::slot_layout(dst_id).is_some()
+                        {
+                            let slot = SlotCoord::from_world_xz(pos[0], pos[2]);
+                            let has_power = slot_power_get(self.rt, slot) >= 1.0
+                                || matches!(dst_id, "baf2:smelter" | "baf2:crusher" | "baf2:alloy_kiln");
+                            if has_power {
+                                machine_visuals::sync(host, self.level, self.rt, pos, Activity::Running);
+                            }
                         }
                         BeltHandoff::Absorbed
                     } else {
                         BeltHandoff::Blocked
                     }
-                },
+                }
+
+                fn gate_dirs(
+                    &self,
+                    pos: [i32; 3],
+                    block_id: &str,
+                    facing: &str,
+                    item_id: &str,
+                ) -> Vec<&'static str> {
+                    let fwd = match facing {
+                        "north" => "north",
+                        "south" => "south",
+                        "west" => "west",
+                        _ => "east",
+                    };
+                    if block_id == "baf2:sorting_gate" {
+                        let filter = self.rt.persisted.sorting_filters.get(&pos).map(String::as_str);
+                        if filter == Some(item_id) {
+                            // Strict backpressure: filtered item ONLY routes left (never leaks straight!)
+                            vec![left_facing(fwd)]
+                        } else {
+                            vec![fwd, right_facing(fwd)]
+                        }
+                    } else {
+                        let mode = self.rt.persisted.splitter_modes.get(&pos).copied().unwrap_or(0);
+                        let rr_val = self.rt.splitter_rr.get(&pos).copied().unwrap_or(0);
+                        match mode {
+                            1 => vec![left_facing(fwd), fwd, right_facing(fwd)],
+                            2 => vec![right_facing(fwd), fwd, left_facing(fwd)],
+                            _ => match rr_val % 3 {
+                                0 => vec![left_facing(fwd), fwd, right_facing(fwd)],
+                                1 => vec![fwd, right_facing(fwd), left_facing(fwd)],
+                                _ => vec![right_facing(fwd), left_facing(fwd), fwd],
+                            },
+                        }
+                    }
+                }
+
+                fn on_splitter_routed(&mut self, pos: [i32; 3]) {
+                    let rr = self.rt.splitter_rr.entry(pos).or_insert(0);
+                    *rr = rr.wrapping_add(1);
+                }
+            }
+            belts.step(
+                host,
+                level,
+                &mut tiles,
+                |slot| sim_slots.contains(&slot),
+                IslandBeltOps { level, rt: &mut rt },
             );
 
-            // Splitter, Sorting Gate & Belt Loader routing (strictly paused on inactive/grace slots & same-slot guarded!)
-            let gate_positions: Vec<([i32; 3], String)> = rt
+            // Belt Loader extraction (strictly paused on inactive/grace slots & same-slot guarded!)
+            let loader_positions: Vec<([i32; 3], String)> = rt
                 .machines
                 .iter()
                 .filter(|(p, id)| {
                     sim_slots.contains(&SlotCoord::from_world_xz(p[0], p[2]))
-                        && matches!(
-                            id.as_str(),
-                            "baf2:splitter"
-                                | "baf2:sorting_gate"
-                                | "baf2:belt_loader"
-                                | "baf2:fast_loader"
-                                | "baf2:express_loader"
-                        )
+                        && recipes::is_loader_block(id)
                 })
                 .map(|(&p, id)| (p, id.clone()))
                 .collect();
 
-            for (gpos, gid) in gate_positions {
+            for (gpos, gid) in loader_positions {
                 let facing = level
                     .block_property(&*host, gpos, "facing")
                     .unwrap_or_else(|| "east".to_owned());
-                if recipes::is_loader_block(&gid) {
-                    if tick % 20 == 0 {
-                        machine_ops::settle_loader(host, level, gpos, &gid);
-                    }
-                    let back_d = facing_delta(opposite_facing(&facing));
-                    let back = [gpos[0] + back_d[0], gpos[1], gpos[2] + back_d[2]];
-                    let fwd_d = facing_delta(&facing);
-                    let fwd = [gpos[0] + fwd_d[0], gpos[1], gpos[2] + fwd_d[2]];
-                    // P0-16: NEVER pull from or push into a neighboring island across `+95 | +96`!
-                    if !border_guard::same_slot_xz(gpos, back) || !border_guard::same_slot_xz(gpos, fwd) {
-                        continue;
-                    }
-                    // Items it may move in this step (a tenth of a second), the fraction kept for the next.
-                    let per_step = recipes::loader_items_per_s(&gid) / 10.0;
-                    let mut credit = rt.live.loader_credit.get(&gpos).copied().unwrap_or(0.0);
-                    credit = (credit + per_step).min(1.0 + per_step);
-                    while credit >= 1.0 {
-                        // Peek candidate item WITHOUT decrementing source so ZERO items are ever lost!
-                        enum LoaderSource {
-                            Silo,
-                            NativeMachineOutput(String),
-                            MachineOutput,
-                            ReactorWaste([i32; 3]),
-                            ColliderOutput,
-                            VanillaChest(usize, mod_api::ItemResource),
-                        }
-                        let mut candidate: Option<(String, LoaderSource)> = None;
-                        if let Some(silo) = rt.persisted.silos.get(&back)
-                            && silo.count > 0
-                            && !silo.item.is_empty()
-                        {
-                            candidate = Some((silo.item.clone(), LoaderSource::Silo));
-                        } else if let Some(bk) = level.block(&*host, back) {
-                            let back_id = bk.id(&*host);
-                            if back_id == "baf2:collider"
-                                && rt
-                                    .persisted
-                                    .colliders
-                                    .get(&back)
-                                    .is_some_and(|st| st.nova_out > 0)
-                            {
-                                // D-BETA-06: Belt Loader extracts Nova Matter automatically from Particle Collider!
-                                candidate = Some((
-                                    "baf2:nova_matter".to_owned(),
-                                    LoaderSource::ColliderOutput,
-                                ));
-                            } else if native_slots::slot_layout(&back_id).is_some()
-                                && let Some((oid, _)) = native_slots::peek_first_output(&*host, level, back, &back_id)
-                            {
-                                candidate = Some((oid, LoaderSource::NativeMachineOutput(back_id)));
-                            } else if let Some(m) = rt.persisted.machine_slots.get(&back)
-                                && m.output_count > 0
-                                && let Some(oid) = m.output_item.clone()
-                            {
-                                candidate = Some((oid, LoaderSource::MachineOutput));
-                            } else if back_id == "baf2:reactor_port"
-                                && rt.persisted.reactor_port_modes.get(&back).copied().unwrap_or(0) % 4 == 1
-                            {
-                                let det_opt = if let Some((cached_tick, cached_det)) =
-                                    rt.reactor_detect_cache.get(&back)
-                                    && tick.saturating_sub(*cached_tick) < 40
-                                {
-                                    cached_det.clone()
-                                } else {
-                                    let reader = reactor::WorldBlockReader {
-                                        host: &*host,
-                                        level,
-                                        port_modes: &rt.persisted.reactor_port_modes,
-                                    };
-                                    let d = reactor::detect_multiblock(&reader, back);
-                                    rt.reactor_detect_cache.insert(back, (tick, d.clone()));
-                                    d
-                                };
-                                if let Some(det) = det_opt
-                                    && rt
-                                        .persisted
-                                        .reactors
-                                        .get(&det.min_pos)
-                                        .is_some_and(|st| st.waste_stored > 0)
-                                {
-                                    candidate = Some((
-                                        "baf2:spent_pellet".to_owned(),
-                                        LoaderSource::ReactorWaste(det.min_pos),
-                                    ));
-                                }
-                            } else if recipes::is_chest_block(&back_id)
-                                && let Some(cap) = level.capability(host, &ITEMS, back, None)
-                            {
-                                let sz = cap.size(host);
-                                for idx in 0..sz {
-                                    // A worn tool stays in its chest: a belt would forget its wear.
-                                    if cap.amount(host, idx) > 0
-                                        && let Some(res) = cap.resource(host, idx)
-                                        && !gear::is_worn(res.as_stack())
-                                    {
-                                        let iid = res.item().id(&*host);
-                                        candidate = Some((iid, LoaderSource::VanillaChest(idx, res)));
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some((item_id, src)) = candidate {
-                            let fwd_is_belt = level
-                                .block(&*host, fwd)
-                                .is_some_and(|k| recipes::is_belt_block(&k.id(&*host)));
-                            let sent = if fwd_is_belt {
-                                let ff = level
-                                    .block_property(&*host, fwd, "facing")
-                                    .unwrap_or_else(|| facing.clone());
-                                belts.try_insert_packed(host, fwd, &item_id, &ff)
-                            } else {
-                                emit_from_machine(host, level, &mut rt, fwd, &item_id)
-                            };
-                            let moved = sent || belts.try_insert_packed(host, gpos, &item_id, &facing);
-                            if !moved {
-                                break;
-                            }
-                            credit -= 1.0;
-                            {
-                                match src {
-                                    LoaderSource::Silo => {
-                                        if let Some(silo) = rt.persisted.silos.get_mut(&back)
-                                            && silo.count > 0
-                                        {
-                                            silo.count -= 1;
-                                            if silo.count == 0 && !silo.locked {
-                                                silo.item.clear();
-                                            }
-                                            rt.dirty = true;
-                                        }
-                                        sync_silo_visual(host, level, &mut rt, back);
-                                    }
-                                    LoaderSource::NativeMachineOutput(back_id) => {
-                                        let _ = native_slots::try_pull_one_output(host, level, back, &back_id);
-                                    }
-                                    LoaderSource::MachineOutput => {
-                                        if let Some(m) = rt.persisted.machine_slots.get_mut(&back)
-                                            && m.output_count > 0
-                                        {
-                                            m.output_count -= 1;
-                                            if m.output_count == 0 {
-                                                m.output_item = None;
-                                            }
-                                            rt.dirty = true;
-                                        }
-                                    }
-                                    LoaderSource::ReactorWaste(anchor) => {
-                                        if let Some(st) = rt.persisted.reactors.get_mut(&anchor)
-                                            && st.waste_stored > 0
-                                        {
-                                            st.waste_stored -= 1;
-                                            rt.dirty = true;
-                                            record_quest_event_at(
-                                                &mut rt,
-                                                back,
-                                                QuestEvent::SpentPelletBelted,
-                                            );
-                                        }
-                                    }
-                                    LoaderSource::ColliderOutput => {
-                                        if let Some(st) = rt.persisted.colliders.get_mut(&back)
-                                            && st.nova_out > 0
-                                        {
-                                            st.nova_out -= 1;
-                                            rt.dirty = true;
-                                        }
-                                    }
-                                    LoaderSource::VanillaChest(slot_idx, res) => {
-                                        if let Some(cap) = level.capability(host, &ITEMS, back, None) {
-                                            let _: Result<(), ()> = host.transaction(|host, tx| {
-                                                cap.extract(host, tx, slot_idx, &res, 1);
-                                                Ok(())
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    rt.live.loader_credit.insert(gpos, credit);
+                if tick % 20 == 0 {
+                    machine_ops::settle_loader(host, level, gpos, &gid);
+                }
+                let back_d = facing_delta(opposite_facing(&facing));
+                let back = [gpos[0] + back_d[0], gpos[1], gpos[2] + back_d[2]];
+                let fwd_d = facing_delta(&facing);
+                let fwd = [gpos[0] + fwd_d[0], gpos[1], gpos[2] + fwd_d[2]];
+                // P0-16: NEVER pull from or push into a neighboring island across `+95 | +96`!
+                if !border_guard::same_slot_xz(gpos, back) || !border_guard::same_slot_xz(gpos, fwd) {
                     continue;
                 }
-
-                while let Some(item_id) = belts.front_at_exit(gpos) {
-                    let is_splitter = gid == "baf2:splitter";
-                    let dirs: Vec<&str> = if gid == "baf2:sorting_gate" {
-                        let filter = rt.persisted.sorting_filters.get(&gpos).map(String::as_str);
-                        if filter == Some(item_id.as_str()) {
-                            // Strict backpressure: filtered item ONLY routes left (never leaks straight!)
-                            vec![left_facing(&facing)]
-                        } else {
-                            vec![&facing, right_facing(&facing)]
-                        }
-                    } else {
-                        let mode = rt.persisted.splitter_modes.get(&gpos).copied().unwrap_or(0);
-                        let rr_val = rt.splitter_rr.get(&gpos).copied().unwrap_or(0);
-                        match mode {
-                            1 => vec![left_facing(&facing), &facing, right_facing(&facing)],
-                            2 => vec![right_facing(&facing), &facing, left_facing(&facing)],
-                            _ => match rr_val % 3 {
-                                0 => vec![left_facing(&facing), &facing, right_facing(&facing)],
-                                1 => vec![&facing, right_facing(&facing), left_facing(&facing)],
-                                _ => vec![right_facing(&facing), left_facing(&facing), &facing],
-                            },
-                        }
-                    };
-                    let mut did_move = false;
-                    for dir in dirs {
-                        let d = facing_delta(dir);
-                        let target = [gpos[0] + d[0], gpos[1], gpos[2] + d[2]];
-                        if !border_guard::same_slot_xz(gpos, target) {
-                            continue;
-                        }
-                        if let Some(k) = level.block(&*host, target) {
-                            let tid = k.id(&*host);
-                            let moved = if recipes::is_belt_block(&tid) {
-                                let tf = level
-                                    .block_property(&*host, target, "facing")
-                                    .unwrap_or_else(|| dir.to_owned());
-                                belts.transfer_front_to_belt(gpos, target, dir, &tf)
-                            } else if emit_from_machine(host, level, &mut rt, target, &item_id) {
-                                belts.take_one(host, gpos);
-                                true
+                // Items it may move in this tick (1/20 s), carrying the fraction to the next tick.
+                let per_step = recipes::loader_items_per_s(&gid) / 20.0;
+                let mut credit = rt.live.loader_credit.get(&gpos).copied().unwrap_or(0.0);
+                credit = (credit + per_step).min(1.0 + per_step);
+                while credit >= 1.0 {
+                    // Peek candidate item WITHOUT decrementing source so ZERO items are ever lost!
+                    enum LoaderSource {
+                        Silo,
+                        NativeMachineOutput(String),
+                        MachineOutput,
+                        ReactorWaste([i32; 3]),
+                        ColliderOutput,
+                        VanillaChest(usize, mod_api::ItemResource),
+                    }
+                    let mut candidate: Option<(String, LoaderSource)> = None;
+                    if let Some(silo) = rt.persisted.silos.get(&back)
+                        && silo.count > 0
+                        && !silo.item.is_empty()
+                    {
+                        candidate = Some((silo.item.clone(), LoaderSource::Silo));
+                    } else if let Some(bk) = level.block(&*host, back) {
+                        let back_id = bk.id(&*host);
+                        if back_id == "baf2:collider"
+                            && rt
+                                .persisted
+                                .colliders
+                                .get(&back)
+                                .is_some_and(|st| st.nova_out > 0)
+                        {
+                            // D-BETA-06: Belt Loader extracts Nova Matter automatically from Particle Collider!
+                            candidate = Some((
+                                "baf2:nova_matter".to_owned(),
+                                LoaderSource::ColliderOutput,
+                            ));
+                        } else if native_slots::slot_layout(&back_id).is_some()
+                            && let Some((oid, _)) =
+                                native_slots::peek_first_output(&*host, level, back, &back_id)
+                        {
+                            candidate = Some((oid, LoaderSource::NativeMachineOutput(back_id)));
+                        } else if let Some(m) = rt.persisted.machine_slots.get(&back)
+                            && m.output_count > 0
+                            && let Some(oid) = m.output_item.clone()
+                        {
+                            candidate = Some((oid, LoaderSource::MachineOutput));
+                        } else if back_id == "baf2:reactor_port"
+                            && rt.persisted.reactor_port_modes.get(&back).copied().unwrap_or(0) % 4 == 1
+                        {
+                            let det_opt = if let Some((cached_tick, cached_det)) =
+                                rt.reactor_detect_cache.get(&back)
+                                && tick.saturating_sub(*cached_tick) < 40
+                            {
+                                cached_det.clone()
                             } else {
-                                false
+                                let reader = reactor::WorldBlockReader {
+                                    host: &*host,
+                                    level,
+                                    port_modes: &rt.persisted.reactor_port_modes,
+                                };
+                                let d = reactor::detect_multiblock(&reader, back);
+                                rt.reactor_detect_cache.insert(back, (tick, d.clone()));
+                                d
                             };
-                            if moved {
-                                did_move = true;
-                                break;
+                            if let Some(det) = det_opt
+                                && rt
+                                    .persisted
+                                    .reactors
+                                    .get(&det.min_pos)
+                                    .is_some_and(|st| st.waste_stored > 0)
+                            {
+                                candidate = Some((
+                                    "baf2:spent_pellet".to_owned(),
+                                    LoaderSource::ReactorWaste(det.min_pos),
+                                ));
+                            }
+                        } else if recipes::is_chest_block(&back_id)
+                            && let Some(cap) = level.capability(host, &ITEMS, back, None)
+                        {
+                            let sz = cap.size(host);
+                            for idx in 0..sz {
+                                // A worn tool stays in its chest: a belt would forget its wear.
+                                if cap.amount(host, idx) > 0
+                                    && let Some(res) = cap.resource(host, idx)
+                                    && belts::can_transport(res.as_stack())
+                                {
+                                    let iid = res.item().id(&*host);
+                                    candidate = Some((iid, LoaderSource::VanillaChest(idx, res)));
+                                    break;
+                                }
                             }
                         }
                     }
-                    // Fair round-robin: ONLY advance `splitter_rr` when an item actually moves!
-                    if is_splitter && did_move {
-                        let rr = rt.splitter_rr.entry(gpos).or_insert(0);
-                        *rr = rr.wrapping_add(1);
-                    }
-                    if !did_move {
-                        belts.hold_front(gpos);
+
+                    if let Some((item_id, src)) = candidate {
+                        let fwd_is_belt = level
+                            .block(&*host, fwd)
+                            .is_some_and(|k| recipes::is_belt_block(&k.id(&*host)));
+                        // Journal fallible sources first. Refusal by the destination restores
+                        // the original slot, including any component data, in the same tick.
+                        let moved = host.transaction(|host, tx| {
+                            match &src {
+                                LoaderSource::NativeMachineOutput(bid) => {
+                                    if native_slots::try_pull_one_output(host, level, back, bid).as_deref() != Some(item_id.as_str()) {
+                                        return Err(());
+                                    }
+                                }
+                                LoaderSource::VanillaChest(idx, res) => {
+                                    let cap = level.capability(host, &ITEMS, back, None).ok_or(())?;
+                                    if cap.extract(host, tx, *idx, res, 1) != 1 {
+                                        return Err(());
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let direct = !fwd_is_belt && !belts.lanes.contains_key(&gpos)
+                                && emit_from_machine(host, level, &mut rt, fwd, &item_id);
+                            (direct || belts.try_insert_packed(host, gpos, &item_id, &facing))
+                                .then_some(()).ok_or(())
+                        });
+                        if moved.is_err() { break; }
+                        credit -= 1.0;
+                        match src {
+                            LoaderSource::Silo => {
+                                if let Some(silo) = rt.persisted.silos.get_mut(&back)
+                                    && silo.count > 0
+                                {
+                                    silo.count -= 1;
+                                    if silo.count == 0 && !silo.locked {
+                                        silo.item.clear();
+                                    }
+                                    rt.dirty = true;
+                                }
+                                sync_silo_visual(host, level, &mut rt, back);
+                            }
+                            LoaderSource::MachineOutput => {
+                                if let Some(m) = rt.persisted.machine_slots.get_mut(&back)
+                                    && m.output_count > 0
+                                {
+                                    m.output_count -= 1;
+                                    if m.output_count == 0 {
+                                        m.output_item = None;
+                                    }
+                                    rt.dirty = true;
+                                }
+                            }
+                            LoaderSource::ReactorWaste(anchor) => {
+                                if let Some(st) = rt.persisted.reactors.get_mut(&anchor)
+                                    && st.waste_stored > 0
+                                {
+                                    st.waste_stored -= 1;
+                                    rt.dirty = true;
+                                    record_quest_event_at(
+                                        &mut rt,
+                                        back,
+                                        QuestEvent::SpentPelletBelted,
+                                    );
+                                }
+                            }
+                            LoaderSource::ColliderOutput => {
+                                if let Some(st) = rt.persisted.colliders.get_mut(&back)
+                                    && st.nova_out > 0
+                                {
+                                    st.nova_out -= 1;
+                                    rt.dirty = true;
+                                }
+                            }
+                            LoaderSource::VanillaChest(..) | LoaderSource::NativeMachineOutput(_) => {}
+                        }
+                    } else {
                         break;
                     }
                 }
+                rt.live.loader_credit.insert(gpos, credit);
             }
+            belts.sync_displays(host, level, &player_positions, tiles, |s| sim_slots.contains(&s));
             rt.belts = belts;
         }
 
-        // 2b. Machines whose belt was full hand over what they still hold as soon as it moves on
-        if tick % 4 == 0 && tick % 10 != 0 {
+        // 2b. 20 Hz output flush (O(pending_outputs), 0 work when idle) so finished machine outputs
+        // slide seamlessly onto newly freed belt tiles on the exact tick!
+        if tick % 10 != 0 {
             let mut rt = self.runtime.lock().unwrap();
-            let pending: Vec<[i32; 3]> = rt.live.pending_outputs.iter().copied().collect();
-            for pos in pending {
-                let Some(block_id) = rt.machines.get(&pos).cloned() else {
-                    rt.live.pending_outputs.remove(&pos);
-                    continue;
-                };
-                if !rt.slots.is_slot_strictly_active(SlotCoord::from_world_xz(pos[0], pos[2])) {
-                    continue;
+            if !rt.live.pending_outputs.is_empty() {
+                let pending: Vec<[i32; 3]> = rt.live.pending_outputs.iter().copied().collect();
+                for pos in pending {
+                    let Some(block_id) = rt.machines.get(&pos).cloned() else {
+                        rt.live.pending_outputs.remove(&pos);
+                        continue;
+                    };
+                    if !rt.slots.is_slot_strictly_active(SlotCoord::from_world_xz(pos[0], pos[2])) {
+                        continue;
+                    }
+                    let facing = level
+                        .block_property(&*host, pos, "facing")
+                        .unwrap_or_else(|| "east".to_owned());
+                    let out = machine_ops::front_of(pos, &facing);
+                    machine_ops::flush_output(host, level, &mut rt, pos, &block_id, out);
                 }
+            }
+        }
+
+        // 2c. 20 Hz synchronized 3D machine animations & live workpieces (Press hydraulic die head,
+        // Wire Mill spool draw, Crusher hopper jaws) driven directly from real recipe progress!
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            let sub_tick = (tick % 10) as u32;
+            let animated_positions: Vec<([i32; 3], String, Activity)> = rt
+                .machines
+                .iter()
+                .filter_map(|(&pos, id)| {
+                    if !machine_anim::is_animated_machine(id)
+                        || !rt
+                            .slots
+                            .is_slot_strictly_active(SlotCoord::from_world_xz(pos[0], pos[2]))
+                    {
+                        return None;
+                    }
+                    let act = rt.live.visuals.get(&pos).copied().unwrap_or(Activity::Idle);
+                    matches!(act, Activity::Running | Activity::OutputFull)
+                        .then(|| (pos, id.clone(), act))
+                })
+                .collect();
+            let mut specs: Vec<([i32; 3], String, String, Activity, f32, Option<String>, Option<String>)> =
+                Vec::with_capacity(animated_positions.len());
+            for (pos, id, act) in animated_positions {
                 let facing = level
                     .block_property(&*host, pos, "facing")
                     .unwrap_or_else(|| "east".to_owned());
-                let out = machine_ops::front_of(pos, &facing);
-                machine_ops::flush_output(host, level, &mut rt, pos, &block_id, out);
+                let coupler = machine_ops::coupler_level_at(&rt, pos);
+                let (speed, _) = recipes::coupler_divisor_and_power(coupler);
+                let step = machine_ops::STEP_TICKS * speed;
+                let (prog, max_prog) = rt
+                    .persisted
+                    .machine_slots
+                    .get(&pos)
+                    .map(|m| (m.progress, m.max_progress))
+                    .unwrap_or((0, 60));
+                let in_item = native_slots::first_input_item(&*host, level, pos, &id).map(|(i, _)| i);
+                let tier = machine_ops::tier_at(&rt, pos);
+                let watered = rt.watered.contains(&pos);
+                let recipe = in_item.as_deref()
+                    .and_then(|inp| recipes::processor_recipe(&id, inp, None, watered, tier));
+                let op_ticks = recipe.map_or(max_prog.max(20), |(_, _, ticks, _)| ticks);
+                let recipe_out = machine_anim::display_product(act, recipe.map(|r| r.0), || {
+                    native_slots::peek_first_output(&*host, level, pos, &id).map(|(item, _)| item)
+                });
+                let phase = machine_anim::cycle_phase(prog, op_ticks, step, sub_tick);
+                specs.push((pos, id, facing, act, phase, in_item, recipe_out));
             }
+            let inputs: Vec<machine_anim::MachineAnimInput<'_>> = specs
+                .iter()
+                .map(|(pos, id, facing, act, phase, in_it, out_it)| machine_anim::MachineAnimInput {
+                    pos: *pos,
+                    block_id: id.as_str(),
+                    block_facing: facing.as_str(),
+                    flow_facing: facing.as_str(),
+                    activity: *act,
+                    phase: *phase,
+                    input_item: in_it.as_deref(),
+                    output_item: out_it.as_deref(),
+                })
+                .collect();
+            let mut anim = std::mem::take(&mut rt.machine_anim);
+            anim.sync_dim(host, level, DIM_ISLANDS, &player_positions, &inputs);
+            rt.machine_anim = anim;
         }
 
         // 3. POWER GENERATION, NUCLEAR REACTOR, DRILLS & PROCESSORS (every 10 ticks = 2 Hz, PER-ISLAND!)
@@ -3222,7 +3423,9 @@ impl Baf2Engine {
                             spawn_particle(host, level, |p| p.snowflake, [mx, my, mz], [0.22, 0.18, 0.22], 0.02, 2);
                             emitted_p += 1;
                         }
-                        "baf2:homestead_core" | "baf2:star_forge" | "baf2:sky_tap" if bid != "baf2:sky_tap" || active => {
+                        // The core already breathes through its textures. Its particles mark a level-up.
+                        "baf2:homestead_core" => {}
+                        "baf2:star_forge" | "baf2:sky_tap" if bid != "baf2:sky_tap" || active => {
                             spawn_particle(host, level, |p| p.enchant, [mx, my + 0.3, mz], [0.35, 0.35, 0.35], 0.05, 2);
                             emitted_p += 1;
                         }
@@ -3303,8 +3506,7 @@ impl Baf2Engine {
                             }
                         }
 
-                        // Dropped-item Conveyor Belt Auto-Ingestion (2 Hz): decrements stack by 1
-                        // (respawning `cnt - 1` remainder cleanly so ZERO items are lost `P1-20`!).
+                        // Debit a dropped stack in place. Preserve pickup delay, motion and age.
                         let p_slot = SlotCoord::from_world_xz(px, pz);
                         if rt.slots.is_slot_strictly_active(p_slot) {
                             let bmin = [ppos[0] - 18.0, ppos[1] - 4.0, ppos[2] - 18.0];
@@ -3315,7 +3517,8 @@ impl Baf2Engine {
                                         && let Some(epos) = e.position(&*host)
                                         && border_guard::same_slot_f64(p_slot, epos)
                                         && let Some(stack) = item_ent.stack(&*host)
-                                        && !gear::is_worn(&stack)
+                                        && belts::can_transport(&stack)
+                                        && item_ent.target(&*host).is_none()
                                         && !e
                                             .tags(&*host)
                                             .is_some_and(|tags| tags.iter().any(|t| t == OFF_BELT_TAG))
@@ -3336,24 +3539,14 @@ impl Baf2Engine {
                                         });
                                         if let Some(bp) = belt_pos {
                                             let iid = stack.item().id(&*host);
-                                            let cnt = stack.count();
                                             let bf = level
                                                 .block_property(&*host, bp, "facing")
                                                 .unwrap_or_else(|| "east".to_owned());
-                                            if rt.belts.try_insert(host, bp, &iid, &bf) {
-                                                let _ = e.discard(host);
-                                                if cnt > 1
-                                                    && let Some(rem_stack) = stack.shrink(1)
-                                                {
-                                                    let _ = level.spawn_item(
-                                                        host,
-                                                        epos[0],
-                                                        epos[1],
-                                                        epos[2],
-                                                        rem_stack,
-                                                        0,
-                                                    );
-                                                }
+                                            if rt.belts.insert_after(bp, &iid, &bf, || match stack.shrink(1) {
+                                                Some(remainder) => matches!(item_ent.set_stack(host, remainder), Ok(true)),
+                                                None => e.discard(host),
+                                            }) {
+                                                rt.dirty = true;
                                             }
                                         }
                                     }
@@ -3399,8 +3592,6 @@ impl Baf2Engine {
                         }
                     }
                 }
-                // Diff-cached HUD sync -> 0 wasted packets when AFK or steady!
-                push_hud_sync_if_changed(host, level, &mut rt, p);
             }
             } // drop `rt` lock before invoking synchronous `ent.hurt(...)` hooks!
             for (p, cy, pp) in deferred_laser_hits {
@@ -3430,6 +3621,36 @@ impl Baf2Engine {
                     play_oneshot(host, level, &mut rt, p, "baf2:power_pulse", 0.72, 1.55);
                     set_toast(&mut rt, p.uuid(), "Danger : faisceau laser actif !");
                     push_hud_sync(host, level, &mut rt, p);
+                }
+            }
+        }
+
+        // A delivery can cause the very machine or belt being stepped to move.
+        // Finish the handoff, all source debits and the machine pass first.
+        {
+            let mut rt = self.runtime.lock().unwrap();
+            if !rt.pending_core_deliveries.is_empty() {
+                let pending = std::mem::take(&mut rt.pending_core_deliveries);
+                for slot in pending {
+                    try_complete_core_tier(host, level, &mut rt, slot, None);
+                }
+            }
+        }
+
+        // 3c. Staggered 2 Hz HUD sync spread evenly across all 10 ticks (`P0-17`):
+        // each player still syncs every 10 ticks (500 ms), avoiding 2 Hz CPU spikes on 2 vCPUs!
+        {
+            let online_now = host.players().server_players();
+            let bucket = tick % 10;
+            if online_now
+                .iter()
+                .any(|p| ((p.uuid() as u64) % 10) == bucket)
+            {
+                let mut rt = self.runtime.lock().unwrap();
+                for p in online_now {
+                    if ((p.uuid() as u64) % 10) == bucket {
+                        push_hud_sync_if_changed(host, level, &mut rt, p);
+                    }
                 }
             }
         }
@@ -3481,27 +3702,43 @@ impl Baf2Engine {
             rt.dirty = false;
         }
 
-        // 5. Staggered 5-minute full-chunk voxel checkpoint (1 active island round-robin, `P0-01`):
-        // bounds worst-case crash voxel loss to <= 5 minutes even for long uninterrupted sessions!
-        if tick > 0 && tick % 6000 == 0 {
-            let mut rt = self.runtime.lock().unwrap();
-            let candidates: Vec<(String, SlotCoord)> = rt
-                .slots
-                .all_simulating_slots()
-                .into_iter()
-                .filter(|(isl_id, _)| {
-                    !rt.load_jobs.iter().any(|j| j.island_id == *isl_id)
-                        && !rt.unload_jobs.iter().any(|j| j.island_id == *isl_id)
-                        && !rt.checkpoint_jobs.iter().any(|j| j.island_id == *isl_id)
-                })
-                .collect();
-            if !candidates.is_empty() {
-                let idx = rt.next_voxel_checkpoint_idx % candidates.len();
-                rt.next_voxel_checkpoint_idx = rt.next_voxel_checkpoint_idx.wrapping_add(1);
-                let (isl_id, slot) = candidates[idx].clone();
-                rt.checkpoint_jobs
-                    .push(island_store::VoxelCheckpointJob::new(isl_id, slot));
-                self.ensure_overworld_ticking(host, &mut rt);
+        // 5. Adaptive full-chunk voxel checkpoint (`P0-01` + `P1-10`):
+        // scales cadence with active island count (15s..5m) so EVERY active island gets a full
+        // voxel checkpoint every <= 5–10 minutes even at 40+ concurrent islands!
+        if tick > 0 {
+            let active_count = {
+                let rt = self.runtime.lock().unwrap();
+                rt.slots.active_count()
+            };
+            let interval = (6000u64 / (active_count as u64).max(1)).clamp(300, 6000);
+            if tick % interval == 0 {
+                let mut rt = self.runtime.lock().unwrap();
+                let candidates: Vec<(String, SlotCoord)> = rt
+                    .slots
+                    .all_simulating_slots()
+                    .into_iter()
+                    .filter(|(isl_id, _)| {
+                        !rt.load_jobs.iter().any(|j| j.island_id == *isl_id)
+                            && !rt.unload_jobs.iter().any(|j| j.island_id == *isl_id)
+                            && !rt.checkpoint_jobs.iter().any(|j| j.island_id == *isl_id)
+                    })
+                    .collect();
+                if !candidates.is_empty() {
+                    let idx = rt.next_voxel_checkpoint_idx % candidates.len();
+                    rt.next_voxel_checkpoint_idx = rt.next_voxel_checkpoint_idx.wrapping_add(1);
+                    let (isl_id, slot) = candidates[idx].clone();
+                    rt.checkpoint_jobs
+                        .push(island_store::VoxelCheckpointJob::new(isl_id, slot));
+                    self.ensure_overworld_ticking(host, &mut rt);
+                }
+            }
+            // Daily RGPD 12-month retention purge for closed in-game `/report` rows (`P0-3`).
+            if tick % (20 * 86_400) == 1200
+                && let Some(db) = shared_world_db()
+                && let Ok(removed) = db.purge_expired_in_game_reports(365)
+                && removed > 0
+            {
+                log::info!("baf2_engine: RGPD 365d purge removed {removed} closed in-game report(s)");
             }
         }
     }

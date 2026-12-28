@@ -32,23 +32,24 @@ pub fn pos_within_slot_and_y(slot: SlotCoord, pos: [i32; 3]) -> bool {
 /// Returns `true` for critical blocks that MUST NEVER be pushed/destroyed by pistons,
 /// blown up by explosions, overwritten by Deposit Seeds, or broken by AoE secondary hits.
 pub fn is_protected_world_block(block_id: &str) -> bool {
-    matches!(
-        block_id,
-        "baf2:homestead_core"
-            | "baf2:drop_pad"
-            | "baf2:storage_silo"
-            | "baf2:dense_silo"
-            | "baf2:battery_cell"
-            | "baf2:battery_core"
-            | "baf2:collider"
-            | "baf2:star_forge"
-            | "baf2:forge_hopper"
-            | "baf2:wireless_terminal"
-            | "baf2:charge_vault"
-            | "baf2:charging_pad"
-            | "minecraft:bedrock"
-            | "minecraft:end_portal_frame"
-    ) || recipes::is_deposit_block(block_id)
+    horizon_baf2_proto::is_core_monument_block(block_id)
+        || matches!(
+            block_id,
+            "baf2:drop_pad"
+                | "baf2:storage_silo"
+                | "baf2:dense_silo"
+                | "baf2:battery_cell"
+                | "baf2:battery_core"
+                | "baf2:collider"
+                | "baf2:star_forge"
+                | "baf2:forge_hopper"
+                | "baf2:wireless_terminal"
+                | "baf2:charge_vault"
+                | "baf2:charging_pad"
+                | "minecraft:bedrock"
+                | "minecraft:end_portal_frame"
+        )
+        || recipes::is_deposit_block(block_id)
         || reactor::is_nuclear_block(block_id)
         || native_slots::slot_layout(block_id).is_some()
 }
@@ -238,15 +239,22 @@ mod tests {
             &[],
             |_| Some("minecraft:stone".into()),
         ));
-        // Pushing Homestead Core inside same slot blocked
-        assert!(piston_action_is_illegal(
-            DIM_ISLANDS,
-            [1, 65, 0],
-            [-1, 0, 0],
-            &[[0, 65, 0]],
-            &[],
-            |_| Some("baf2:homestead_core".into()),
-        ));
+        // Pushing Homestead Core or any of its monument blocks inside same slot blocked
+        for core_blk in [
+            "baf2:homestead_core",
+            "baf2:core_plinth",
+            "baf2:core_pylon",
+            "baf2:core_spire",
+        ] {
+            assert!(piston_action_is_illegal(
+                DIM_ISLANDS,
+                [1, 65, 0],
+                [-1, 0, 0],
+                &[[0, 65, 0]],
+                &[],
+                |_| Some(core_blk.into()),
+            ));
+        }
         // Normal stone push inside same slot allowed
         assert!(!piston_action_is_illegal(
             DIM_ISLANDS,

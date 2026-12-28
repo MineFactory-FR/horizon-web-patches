@@ -96,7 +96,7 @@ fn make_stack(host: &dyn Host, id: &str, count: u32) -> Option<ItemStack> {
     let ident = crate::parse_id(id)?;
     let key = host.item_key(&ident)?;
     let limit = host.max_stack_size(key).unwrap_or(64).clamp(1, 64);
-    ItemStack::new(key, count.min(limit))
+    (count <= limit).then(|| ItemStack::new(key, count)).flatten()
 }
 
 pub fn be_at(host: &dyn Host, level: LevelRef, pos: [i32; 3]) -> Option<BlockEntityRef> {
@@ -181,17 +181,60 @@ pub fn write_slot(
             None => return false,
         },
     };
-    // P0-18: Propagate `be.set_item_slot(...)` errors instead of swallowing them with `let _ = ...`!
+    write_stack(host, be, slot, stack)
+}
+
+/// A recipe only consumes part of an input. Keep the original component patch
+/// on the remainder, including custom names, enchantments and container data.
+pub(crate) fn write_stack(
+    host: &mut dyn ServerHost,
+    be: BlockEntityRef,
+    slot: u32,
+    stack: Option<ItemStack>,
+) -> bool {
     let ok = host
         .transaction(|host, tx| {
-            be.set_item_slot(host, tx, slot, stack.clone())
-                .map_err(|_| ())
+            be.set_item_slot(host, tx, slot, stack)
+                .map_err(|_| ())?
+                .then_some(())
+                .ok_or(())
         })
         .is_ok();
     if ok {
         let _ = be.set_changed(host);
     }
     ok
+}
+
+/// Only plain stacks may be routed to a destination that stores just an item ID.
+pub(crate) fn plain_slot(host: &dyn Host, level: LevelRef, pos: [i32; 3], slot: u32) -> Option<(String, u32)> {
+    let stack = be_at(host, level, pos)?.item_slot(host, slot).ok()??;
+    crate::belts::can_transport(&stack).then(|| (stack.item().id(host), stack.count()))
+}
+
+/// Return whole stacks through the engine, which also handles inventory overflow.
+/// Both slot writes and player credits share the caller's storage transaction.
+pub(crate) fn refund_slots(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    player: mod_api::PlayerRef,
+    pos: [i32; 3],
+    slots: Range<u32>,
+) -> Result<(), ()> {
+    let be = be_at(&*host, level, pos).ok_or(())?;
+    host.transaction(|host, tx| {
+        for slot in slots {
+            if let Some(stack) = be.item_slot(&*host, slot).map_err(|_| ())? {
+                if !be.set_item_slot(host, tx, slot, None).map_err(|_| ())? {
+                    return Err(());
+                }
+                player.give_stack(host, stack).map_err(|_| ())?;
+            }
+        }
+        Ok(())
+    })?;
+    let _ = be.set_changed(host);
+    Ok(())
 }
 
 /// Inserts up to `count` of `item_id` across a range of slots, merging matching stacks first.
@@ -218,6 +261,7 @@ pub fn push_into_range(
             break;
         }
         if let Ok(Some(cur)) = be.item_slot(&*host, s)
+            && crate::belts::can_transport(&cur)
             && cur.item().id(&*host) == item_id
             && cur.count() < max_stack
         {
@@ -264,6 +308,37 @@ pub fn try_push_output(
     push_into_range(host, level, pos, lay.outputs, item_id, count)
 }
 
+/// Native slot writes journal into the enclosing Horizon transaction. Demand the exact
+/// counts, including the bonus, before committing any changes to the block entity.
+pub(crate) fn finish_cycle(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    block_id: &str,
+    takes: &[(String, u32)],
+    product: (&str, u32),
+    bonus: Option<&str>,
+) -> bool {
+    host.transaction(|host, _| {
+        for (item, count) in takes {
+            if !consume_from_inputs(host, level, pos, block_id, item, *count) {
+                return Err(());
+            }
+        }
+        let (item, count) = product;
+        if count == 0 || try_push_output(host, level, pos, block_id, item, count) != count {
+            return Err(());
+        }
+        if let Some(extra) = bonus
+            && try_push_output(host, level, pos, block_id, extra, 1) != 1
+        {
+            return Err(());
+        }
+        Ok(())
+    })
+    .is_ok()
+}
+
 /// Checks if the machine's output slots can accept at least `count` of `item_id`.
 pub fn outputs_can_accept(
     host: &dyn Host,
@@ -287,7 +362,7 @@ pub fn outputs_can_accept(
     for s in lay.outputs {
         match be.item_slot(host, s) {
             Ok(None) => room += max_stack,
-            Ok(Some(st)) if st.item().id(host) == item_id => {
+            Ok(Some(st)) if crate::belts::can_transport(&st) && st.item().id(host) == item_id => {
                 room += max_stack.saturating_sub(st.count())
             }
             _ => {}
@@ -312,6 +387,9 @@ pub fn try_pull_one_output(
         if let Ok(Some(st)) = be.item_slot(&*host, s)
             && st.count() > 0
         {
+            if !crate::belts::can_transport(&st) {
+                return None;
+            }
             let iid = st.item().id(&*host);
             let next = st.count() - 1;
             let ok = if next == 0 {
@@ -319,9 +397,7 @@ pub fn try_pull_one_output(
             } else {
                 write_slot(host, level, pos, s, Some((&iid, next)))
             };
-            if ok {
-                return Some(iid);
-            }
+            return ok.then_some(iid);
         }
     }
     None
@@ -414,6 +490,10 @@ pub fn try_insert_belt_item(
         }
         return false;
     }
+    if block_id == "baf2:coolant_mixer" {
+        return water_connected && item_id == "baf2:biomass"
+            && push_into_range(host, level, pos, lay.inputs, item_id, 1) > 0;
+    }
     // 5b. Generic recipe input routing
     if !lay.inputs.is_empty()
         && crate::recipes::processor_recipe(block_id, item_id, target, water_connected, tier)
@@ -492,16 +572,20 @@ pub fn consume_from_inputs(
     let Some(lay) = slot_layout(block_id) else {
         return false;
     };
+    let Some(be) = be_at(&*host, level, pos) else {
+        return false;
+    };
     for s in lay.inputs {
         if needed == 0 {
             break;
         }
-        if let Some((cur_id, cur_cnt)) = read_slot(&*host, level, pos, s)
-            && cur_id == item_id
+        if let Ok(Some(stack)) = be.item_slot(&*host, s)
+            && stack.item().id(&*host) == item_id
         {
-            let take = cur_cnt.min(needed);
-            let rem = cur_cnt - take;
-            write_slot(host, level, pos, s, (rem > 0).then_some((&cur_id, rem)));
+            let take = stack.count().min(needed);
+            if !write_stack(host, be, s, stack.shrink(take)) {
+                return false;
+            }
             needed -= take;
         }
     }
@@ -518,11 +602,14 @@ pub fn consume_one_fuel(
 ) -> Option<(String, u32, f64)> {
     let lay = slot_layout(block_id)?;
     let fs = lay.fuel?;
-    let (fid, cnt) = read_slot(&*host, level, pos, fs)?;
+    let be = be_at(&*host, level, pos)?;
+    let stack = be.item_slot(&*host, fs).ok()??;
+    let fid = stack.item().id(&*host);
     let ticks = crate::recipes::machine_fuel_ticks(block_id, &fid)?;
     let pwr = crate::recipes::fuel_ticks_for_item(&fid).map_or(0.0, |(_, p)| p);
-    let rem = cnt.saturating_sub(1);
-    write_slot(host, level, pos, fs, (rem > 0).then_some((&fid, rem)));
+    if !write_stack(host, be, fs, stack.shrink(1)) {
+        return None;
+    }
     Some((fid, ticks, pwr))
 }
 

@@ -33,10 +33,13 @@ use mod_api::{
 };
 
 /// Builds `Option<StaffHudState>` for `HudSync` (`None` for regular players -> zero info leak).
+/// Caches SQLite reads in `rt.staff_hud_cache` (`P0-17`): skips heavy DB lists completely when
+/// `panel_open` is false (zero sync SQLite at 2 Hz during normal play!) and caches for 2s when open.
 pub(crate) fn build_staff_hud_for_player(
     host: &dyn Host,
-    rt: &FactoryRuntime,
+    rt: &mut FactoryRuntime,
     uuid: u128,
+    panel_open: bool,
 ) -> Option<StaffHudState> {
     let host_perm = host
         .player(uuid)
@@ -46,6 +49,13 @@ pub(crate) fn build_staff_hud_for_player(
     let role = staff.effective_role(uuid, host_perm);
     if !role.is_staff() {
         return None;
+    }
+    let ttl = if panel_open { 40 } else { 100 };
+    if let Some((cached_tick, cached_open, cached_state)) = rt.staff_hud_cache.get(&uuid)
+        && *cached_open == panel_open
+        && rt.tick.saturating_sub(*cached_tick) < ttl
+    {
+        return Some(cached_state.clone());
     }
     let now = unix_now();
     let current_dim = rt
@@ -133,16 +143,24 @@ pub(crate) fn build_staff_hud_for_player(
         None
     };
 
-    let reports_inbox = shared_world_db()
-        .and_then(|db| db.list_staff_report_entries(16).ok())
-        .unwrap_or_default();
+    let reports_inbox = if panel_open {
+        shared_world_db()
+            .and_then(|db| db.list_staff_report_entries(16).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let online_uuids: std::collections::HashSet<String> = online_map
         .keys()
         .map(|&uid| format_uuid_dashed(uid))
         .collect();
-    let admin_rows = shared_world_db()
-        .and_then(|db| db.list_islands_for_admin(None, 32).ok())
-        .unwrap_or_default();
+    let admin_rows = if panel_open {
+        shared_world_db()
+            .and_then(|db| db.list_islands_for_admin(None, 32).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let islands_list: Vec<StaffIslandEntry> = admin_rows
         .iter()
         .map(|r| StaffIslandEntry {
@@ -163,7 +181,8 @@ pub(crate) fn build_staff_hud_for_player(
         .collect();
 
     let effective_selected = selected_island_id.or_else(|| current_island_id.clone());
-    let selected_island_detail: Option<horizon_baf2_proto::StaffIslandDetail> = if role.is_admin()
+    let selected_island_detail: Option<horizon_baf2_proto::StaffIslandDetail> = if panel_open
+        && role.is_admin()
         && let Some(ref sel_id) = effective_selected
         && let Some(db) = shared_world_db()
         && let Ok(Some(isl_row)) = db.find_island_by_id(sel_id)
@@ -226,7 +245,8 @@ pub(crate) fn build_staff_hud_for_player(
         None
     };
 
-    let selected_island_snapshots: Vec<StaffSnapshotEntry> = if role.is_admin()
+    let selected_island_snapshots: Vec<StaffSnapshotEntry> = if panel_open
+        && role.is_admin()
         && let Some(ref sel_id) = effective_selected
         && let Some(hist) = shared_history()
     {
@@ -254,7 +274,7 @@ pub(crate) fn build_staff_hud_for_player(
     let lab_guests = lab.snapshot_lab_guests(&online_map, now);
     let open_reports = staff.open_reports_cached();
 
-    staff.build_hud_state(
+    let res = staff.build_hud_state(
         uuid,
         host_perm,
         current_dim,
@@ -274,7 +294,11 @@ pub(crate) fn build_staff_hud_for_player(
         lab_slots,
         lab_guests,
         now,
-    )
+    );
+    if let Some(ref s) = res {
+        rt.staff_hud_cache.insert(uuid, (rt.tick, panel_open, s.clone()));
+    }
+    res
 }
 
 fn relay_ingame_audit(
@@ -491,6 +515,11 @@ impl Baf2Engine {
                     _ => String::new(),
                 };
                 if let Some(tp) = find_online_player_by_name(&*host, &target_name) {
+                    let target_role = self.staff.effective_role(tp.uuid(), tp.permission_level(&*host).unwrap_or(0));
+                    if target_role.is_staff() && !role.is_admin() {
+                        let _ = player.tell(host, Text::literal("[Staff] Un Modérateur ne peut pas cibler un membre du Staff."));
+                        return Flow::Cancel;
+                    }
                     self.unstuck_target_player(host, level, player, tp);
                 } else {
                     let _ = player.tell(
@@ -510,10 +539,16 @@ impl Baf2Engine {
                     _ => "Vérification Staff".to_owned(),
                 };
                 if let Some(tp) = find_online_player_by_name(&*host, &target_name) {
+                    let target_role = self.staff.effective_role(tp.uuid(), tp.permission_level(&*host).unwrap_or(0));
+                    if target_role.is_staff() && !role.is_admin() {
+                        let _ = player.tell(host, Text::literal("[Staff] Un Modérateur ne peut pas geler un membre du Staff."));
+                        return Flow::Cancel;
+                    }
                     self.staff.set_player_frozen(host, tp, true, &pname, &reason);
                     let _ = player.tell(host, Text::literal(format!("[Staff] {target_name} a été GELÉ ({reason}).")));
                     relay_ingame_audit(uuid, &pname, role, "moderation", "warn", "PLAYER_FROZEN", Some(tp.uuid()), Some(&target_name), &reason, serde_json::json!({"freeze": true}));
                     let mut rt = self.runtime.lock().unwrap();
+                    rt.staff_hud_cache.clear();
                     push_hud_sync(host, level, &mut rt, tp);
                     push_hud_sync(host, level, &mut rt, player);
                 } else {
@@ -527,10 +562,16 @@ impl Baf2Engine {
                     _ => String::new(),
                 };
                 if let Some(tp) = find_online_player_by_name(&*host, &target_name) {
+                    let target_role = self.staff.effective_role(tp.uuid(), tp.permission_level(&*host).unwrap_or(0));
+                    if target_role.is_staff() && !role.is_admin() {
+                        let _ = player.tell(host, Text::literal("[Staff] Un Modérateur ne peut pas dégeler un membre du Staff."));
+                        return Flow::Cancel;
+                    }
                     self.staff.set_player_frozen(host, tp, false, &pname, "Fin de vérification");
                     let _ = player.tell(host, Text::literal(format!("[Staff] {target_name} a été DÉGELÉ.")));
                     relay_ingame_audit(uuid, &pname, role, "moderation", "info", "PLAYER_UNFROZEN", Some(tp.uuid()), Some(&target_name), "Fin de vérification", serde_json::json!({"freeze": false}));
                     let mut rt = self.runtime.lock().unwrap();
+                    rt.staff_hud_cache.clear();
                     push_hud_sync(host, level, &mut rt, tp);
                     push_hud_sync(host, level, &mut rt, player);
                 } else {
@@ -2559,7 +2600,13 @@ impl Baf2Engine {
                     prog.expanded_tier = target_t;
                     rt.dirty = true;
                     if let Some(slot) = rt.slots.slot_for_island(&island_id) {
-                        crate::world_gen::evolve_homestead_core_at(host, level, slot.anchor(), target_t);
+                        crate::evolve_homestead_core_with_relocation(
+                            host,
+                            level,
+                            rt,
+                            slot.anchor(),
+                            target_t,
+                        );
                         let from_r = island_radius_for_tier(cur_exp);
                         let to_r = island_radius_for_tier(target_t);
                         if to_r > from_r {
@@ -3489,8 +3536,11 @@ impl Baf2Engine {
                 }
                 StaffRpcAction::DisconnectForMerge { player_uuid } => {
                     if let Some(p) = host.player(player_uuid) {
-                        // P0-03: Capture live carried inventory AND flush active Guest island state to SQLite
-                        // BEFORE disconnecting so `merge_guest_into` never loses silos, belts, or inventory!
+                        // P0-15 + P0-13 + P0-03: Return any mouse-cursor `carried` stack first,
+                        // checkpoint the live profile inventory to `player_island_inventories`
+                        // (so `AdoptAsNewSlot` preserves 100% of carried items!), AND flush active
+                        // Guest island state to SQLite BEFORE disconnecting!
+                        host.close_menu(player_uuid);
                         let mut totals: std::collections::BTreeMap<String, u32> =
                             std::collections::BTreeMap::new();
                         for (_, st) in p.inventory_slots(&*host).unwrap_or_default() {
@@ -3508,6 +3558,7 @@ impl Baf2Engine {
                         }
                         let guest_island_slot = {
                             let mut rt = self.runtime.lock().unwrap();
+                            let _ = self.checkpoint_player_profile_inventory(&*host, &rt, p);
                             crate::wilds_runtime::save_wilds_harvest(&mut rt);
                             rt.player_home_island.get(&player_uuid).cloned().and_then(|isl_id| {
                                 rt.slots.slot_for_island(&isl_id).map(|slot| (isl_id, slot))
@@ -3804,7 +3855,13 @@ impl Baf2Engine {
                                 prog.expanded_tier = target_t;
                                 rt.dirty = true;
                                 if let Some(slot) = rt.slots.slot_for_island(&island_id) {
-                                    crate::world_gen::evolve_homestead_core_at(host, level, slot.anchor(), target_t);
+                                    crate::evolve_homestead_core_with_relocation(
+                                        host,
+                                        level,
+                                        &mut rt,
+                                        slot.anchor(),
+                                        target_t,
+                                    );
                                     let from_r = island_radius_for_tier(cur_exp);
                                     let to_r = island_radius_for_tier(target_t);
                                     if to_r > from_r {

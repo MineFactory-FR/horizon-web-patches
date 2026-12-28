@@ -16,6 +16,7 @@ impl Baf2Engine {
         world_gen::configure_global_gamerules(host);
         host.commands().run_command("kill @e[type=minecraft:text_display]");
         host.commands().run_command("kill @e[type=minecraft:item_display]");
+        host.commands().run_command("kill @e[type=minecraft:block_display]");
 
         // Open permanent runtime dimensions: Map Hub (`baf2_engine:hub`, procedural HubChunkGenerator)
         // and Cosmic Transit (`baf2_engine:wilds_transit`).
@@ -281,6 +282,15 @@ impl Baf2Engine {
         let uuid = player.uuid();
         let p_level = EntityRef::from(player).level(&*host)?;
         let dim_id = level_dim_id(&*host, p_level);
+        if self.staff.is_quarantined_staff(uuid) || dim_id == horizon_baf2_proto::DIM_ADMIN_LAB {
+            set_toast(
+                rt,
+                uuid,
+                "[Staff] Interaction Homestead Core bloquée en mode /staff ou Admin Lab.",
+            );
+            push_hud_sync(host, level, rt, player);
+            return None;
+        }
         let ppos = EntityRef::from(player).position(&*host)?;
         let home_slot = rt.try_slot_for_player(uuid)?;
         if !rt.slots.is_slot_strictly_active(home_slot) {
@@ -291,7 +301,7 @@ impl Baf2Engine {
         if dim_id == DIM_HUB {
             let is_core = p_level
                 .block(&*host, pos)
-                .is_some_and(|k| k.id(&*host) == "baf2:homestead_core");
+                .is_some_and(|k| horizon_baf2_proto::is_core_monument_block(&k.id(&*host)));
             if is_core && security::pos_within_dist(ppos, pos, 100.0) {
                 return Some(home_slot);
             }
@@ -300,7 +310,7 @@ impl Baf2Engine {
             return None;
         }
         if let Some(bid) = self.authorize_world_pos(host, level, rt, player, pos, 100.0)
-            && bid == "baf2:homestead_core"
+            && horizon_baf2_proto::is_core_monument_block(&bid)
         {
             return Some(SlotCoord::from_world_xz(pos[0], pos[2]));
         }
@@ -332,7 +342,20 @@ impl Baf2Engine {
                 let noun = if given > 1 { "objets livrés" } else { "objet livré" };
                 set_toast(rt, uuid, format!("Cœur : {given} {noun}."));
             }
-            play_oneshot(host, level, rt, player, "baf2:core_deliver", 0.8, 1.05);
+            // The final deposit already has a tier (or charge) cue. Only reveal the
+            // transformation to the person who just completed it at their own core.
+            if prog.core_tier > tier {
+                if player_dim_id(&*host, player) == DIM_ISLANDS
+                    && rt.open_modals.get(&uuid).is_some_and(|m| {
+                        m.kind == ModalKind::HomesteadCore && slot.contains_xz(m.pos)
+                    })
+                {
+                    host.close_menu(uuid);
+                    rt.open_modals.remove(&uuid);
+                }
+            } else if !prog.core_charge_active {
+                core_cue(host, rt, player, "baf2:core_deliver", 0.42);
+            }
         }
         push_hud_sync(host, level, rt, player);
     }
@@ -349,6 +372,17 @@ impl Baf2Engine {
         allow_in_combat: bool,
     ) -> Option<SlotCoord> {
         let uuid = player.uuid();
+        if self.staff.is_quarantined_staff(uuid)
+            || player_dim_id(&*host, player) == horizon_baf2_proto::DIM_ADMIN_LAB
+        {
+            set_toast(
+                rt,
+                uuid,
+                "[Staff] Terminal bloqué en mode /staff ou Admin Lab.",
+            );
+            push_hud_sync(host, level, rt, player);
+            return None;
+        }
         if !allow_in_combat && check_pvp_combat_locked(host, level, rt, player) {
             return None;
         }
@@ -548,15 +582,31 @@ impl Baf2Engine {
                     return;
                 };
                 if !block_id.starts_with("baf2:")
-                    || block_id == "baf2:homestead_core"
+                    || horizon_baf2_proto::is_core_monument_block(&block_id)
                     || recipes::is_deposit_block(&block_id)
                     || reactor::is_shell_block(&block_id)
                 {
                     return;
                 }
-                if let Some(cur) = level.block_property(&*host, pos, "facing") {
+                if block_id == "baf2:star_forge" {
+                    let fr = rt.player_is_french.get(&uuid).copied().unwrap_or(true);
+                    set_toast(
+                        rt,
+                        uuid,
+                        if fr {
+                            "Forge fixe · Alimentez-la de n’importe quel côté."
+                        } else {
+                            "Fixed forge · Feed it from any side."
+                        },
+                    );
+                } else if let Some(cur) = level.block_property(&*host, pos, "facing") {
                     let next = next_facing(&cur);
                     if turn_block(host, level, pos, &block_id, next) {
+                        if level_dim_id(&*host, level) == horizon_baf2_proto::DIM_ADMIN_LAB {
+                            self.admin_lab.clear_lab_belt_entry_facing(pos);
+                        } else {
+                            rt.belts.clear_tile_entry_facing(pos);
+                        }
                         play_oneshot(host, level, rt, player, "baf2:wrench_click", 0.75, 1.05);
                         set_toast(rt, uuid, format!("{} -> {next}", short_name(&block_id)));
                     }
@@ -607,11 +657,23 @@ impl Baf2Engine {
                             slot_power_set(rt, slot, next_p);
                             rt.dirty = true;
                             set_toast(rt, uuid, "Dusk Moss absorbé : +500 E !");
-                            play_oneshot(host, level, rt, player, "baf2:core_deliver", 0.85, 1.2);
+                            core_cue(host, rt, player, "baf2:core_deliver", 0.42);
                         }
                     }
                 } else {
                     set_toast(rt, uuid, "Récoltez la Dusk Moss dans le Marais des Forges, dans le Wild !");
+                }
+                push_hud_sync(host, level, rt, player);
+            }
+            UiAction::CoreDismissMoves { pos } => {
+                let Some(slot) = self.authorize_core_access(host, level, rt, player, pos) else {
+                    return;
+                };
+                if let Some(prog) = rt.slot_progress_mut(slot)
+                    && prog.core_moves.is_some()
+                {
+                    prog.core_moves = None;
+                    rt.dirty = true;
                 }
                 push_hud_sync(host, level, rt, player);
             }
@@ -855,6 +917,7 @@ impl Baf2Engine {
                         .block_property(&*host, pos, "facing")
                         .unwrap_or_else(|| "north".to_owned());
                     reactor::apply_port_visual_state(host, level, pos, &facing, next_mode);
+                    refresh_belt_shapes(host, level, pos, None);
                     if !in_admin_lab {
                         recompute_fluid_networks(host, level, rt, 0.0);
                         rt.dirty = true;
@@ -1232,38 +1295,51 @@ impl Baf2Engine {
                         .map(|s| s.fuel_pellets)
                         .unwrap_or(0);
                     let room = fuel_cap.saturating_sub(cur_fuel);
+                    let fr = rt.player_is_french.get(&uuid).copied().unwrap_or(true);
                     if room == 0 {
-                        set_toast(rt, uuid, format!("Stock Carburant plein ({cur_fuel}/{fuel_cap})."));
+                        let label = if fr { "Combustible au maximum" } else { "Fuel full" };
+                        set_toast(rt, uuid, format!("{label} ({cur_fuel}/{fuel_cap})."));
                     } else {
-                        let have_pellets = count_item_in_inventory(&*host, player, "baf2:uranium_pellet");
-                        let have_rods = count_item_in_inventory(&*host, player, "baf2:uranium_fuel_rod");
-                        let mut added_pellets = 0u32;
-                        if have_pellets > 0 {
-                            let want = have_pellets.min(16).min(room);
-                            if want > 0 {
-                                let used = consume_items_from_inventory(host, player, "baf2:uranium_pellet", want);
-                                added_pellets += used;
-                            }
-                        } else if have_rods > 0 {
-                            let max_rods = room.div_ceil(4).min(4);
-                            let want = have_rods.min(max_rods);
-                            if want > 0 {
-                                let used = consume_items_from_inventory(host, player, "baf2:uranium_fuel_rod", want);
-                                added_pellets += (used * 4).min(room);
-                            }
-                        }
-                        if added_pellets > 0 {
-                            let st = rt.persisted.reactors.entry(det.min_pos).or_default();
-                            st.fuel_pellets = st.fuel_pellets.saturating_add(added_pellets).min(fuel_cap);
-                            rt.dirty = true;
-                            play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.78, 1.12);
-                            set_toast(rt, uuid, format!("+{added_pellets} Fuel Pellets"));
+                        let pellets = "baf2:uranium_pellet";
+                        let rods = "baf2:uranium_fuel_rod";
+                        let have = count_item_in_inventory(&*host, player, pellets);
+                        let (id, available) = if have > 0 {
+                            (pellets, have.min(16))
                         } else {
+                            (rods, count_item_in_inventory(&*host, player, rods).min(4))
+                        };
+                        let want = reactor::fitting_fuel(room, available, id);
+                        if available == 0 {
                             set_toast(
                                 rt,
                                 uuid,
-                                "Requiert Uranium Pellet ou Uranium Fuel Rod en inventaire.",
+                                if fr {
+                                    "Il vous faut des pastilles ou des barres de combustible."
+                                } else {
+                                    "You need uranium pellets or fuel rods."
+                                },
                             );
+                        } else if want == 0 {
+                            set_toast(
+                                rt,
+                                uuid,
+                                if fr {
+                                    "Une barre nécessite 4 places libres. Utilisez des pastilles."
+                                } else {
+                                    "A rod needs 4 free spaces. Use pellets instead."
+                                },
+                            );
+                        } else {
+                            let used = consume_items_from_inventory(host, player, id, want);
+                            if used > 0 {
+                                let added = used * reactor::pellets_per_item(id);
+                                let st = rt.persisted.reactors.entry(det.min_pos).or_default();
+                                st.fuel_pellets += added;
+                                rt.dirty = true;
+                                play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.78, 1.12);
+                                let label = if fr { "Combustible" } else { "Fuel" };
+                                set_toast(rt, uuid, format!("{label} +{added} ({}/{fuel_cap})", cur_fuel + added));
+                            }
                         }
                     }
                 }
@@ -1970,22 +2046,34 @@ impl Baf2Engine {
                 if let Some(citem) = chosen_cage
                     && let Some(mname) = recipes::mob_name_for_cage_item(&citem)
                 {
-                    if consume_items_from_inventory(host, player, &citem, 1) > 0 {
-                        if let Some((old_id, old_cnt)) = existing
-                            && old_cnt > 0
-                        {
-                            give_item(host, player, &old_id, old_cnt);
+                    // Swap actual stacks. Neither the old cage nor its replacement is
+                    // credited twice if the machine refuses the write.
+                    let swapped = host.transaction(|host, _| {
+                        let be = native_slots::be_at(&*host, level, pos).ok_or(())?;
+                        let old = be.item_slot(&*host, 0).map_err(|_| ())?;
+                        let (slot, stack) = player
+                            .inventory_slots(&*host)
+                            .ok_or(())?
+                            .into_iter()
+                            .find(|(_, stack)| stack.item().id(&*host) == citem)
+                            .ok_or(())?;
+                        let split = stack.split(1);
+                        player.set_inventory_slot(host, slot, split.remainder).map_err(|_| ())?;
+                        if !native_slots::write_stack(host, be, 0, split.taken) {
+                            return Err(());
                         }
-                        if native_slots::write_slot(host, level, pos, 0, Some((&citem, 1))) {
-                            rt.persisted.mob_farm_mobs.insert(pos, mname.to_owned());
-                            rt.dirty = true;
-                            play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.72, 1.1);
-                            set_toast(rt, uuid, format!("Mob Farm chargé : {mname}."));
-                        } else {
-                            // Refund if slot write failed
-                            give_item(host, player, &citem, 1);
-                            set_toast(rt, uuid, "Impossible de charger la Mob Cage.");
+                        if let Some(previous) = old {
+                            player.give_stack(host, previous).map_err(|_| ())?;
                         }
+                        Ok(())
+                    });
+                    if swapped.is_ok() {
+                        rt.persisted.mob_farm_mobs.insert(pos, mname.to_owned());
+                        rt.dirty = true;
+                        play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.72, 1.1);
+                        set_toast(rt, uuid, format!("Mob Farm chargé : {mname}."));
+                    } else {
+                        set_toast(rt, uuid, "Impossible de charger la Mob Cage.");
                     }
                 } else {
                     set_toast(
@@ -2279,18 +2367,18 @@ impl Baf2Engine {
                 if !reactor::is_nuclear_block(&bid) {
                     return;
                 }
-                let anchor = {
+                let (anchor, observed) = {
                     let reader = reactor::WorldBlockReader {
                         host: &*host,
                         level,
                         port_modes: &rt.persisted.reactor_port_modes,
                     };
                     reactor::detect_multiblock(&reader, pos)
-                        .map(|d| d.min_pos)
-                        .unwrap_or(pos)
+                        .map(|d| (d.min_pos, d.dims))
+                        .unwrap_or((pos, [4; 3]))
                 };
                 let ax = (axis as usize).min(2);
-                let plan = rt.persisted.reactor_plans.entry(anchor).or_default();
+                let plan = rt.persisted.reactor_plans.entry(anchor).or_insert_with(|| reactor::ReactorPlan::from_bounds(observed));
                 let next = (plan.dims[ax] as i32 + delta as i32).clamp(4, 12) as u32;
                 plan.dims[ax] = next;
                 plan.plan_mode = true;
@@ -2306,17 +2394,17 @@ impl Baf2Engine {
                 if !reactor::is_nuclear_block(&bid) {
                     return;
                 }
-                let anchor = {
+                let (anchor, observed) = {
                     let reader = reactor::WorldBlockReader {
                         host: &*host,
                         level,
                         port_modes: &rt.persisted.reactor_port_modes,
                     };
                     reactor::detect_multiblock(&reader, pos)
-                        .map(|d| d.min_pos)
-                        .unwrap_or(pos)
+                        .map(|d| (d.min_pos, d.dims))
+                        .unwrap_or((pos, [4; 3]))
                 };
-                let plan = rt.persisted.reactor_plans.entry(anchor).or_default();
+                let plan = rt.persisted.reactor_plans.entry(anchor).or_insert_with(|| reactor::ReactorPlan::from_bounds(observed));
                 plan.guide_on = !plan.guide_on;
                 let on = plan.guide_on;
                 rt.dirty = true;
@@ -2332,17 +2420,17 @@ impl Baf2Engine {
                 if !reactor::is_nuclear_block(&bid) {
                     return;
                 }
-                let anchor = {
+                let (anchor, observed) = {
                     let reader = reactor::WorldBlockReader {
                         host: &*host,
                         level,
                         port_modes: &rt.persisted.reactor_port_modes,
                     };
                     reactor::detect_multiblock(&reader, pos)
-                        .map(|d| d.min_pos)
-                        .unwrap_or(pos)
+                        .map(|d| (d.min_pos, d.dims))
+                        .unwrap_or((pos, [4; 3]))
                 };
-                let plan = rt.persisted.reactor_plans.entry(anchor).or_default();
+                let plan = rt.persisted.reactor_plans.entry(anchor).or_insert_with(|| reactor::ReactorPlan::from_bounds(observed));
                 plan.use_glass = !plan.use_glass;
                 rt.dirty = true;
                 push_hud_sync(host, level, rt, player);
@@ -2356,16 +2444,17 @@ impl Baf2Engine {
                 if !reactor::is_nuclear_block(&bid) {
                     return;
                 }
-                let anchor = {
+                let (anchor, observed) = {
                     let reader = reactor::WorldBlockReader {
                         host: &*host,
                         level,
                         port_modes: &rt.persisted.reactor_port_modes,
                     };
                     reactor::detect_multiblock(&reader, pos)
-                        .map(|d| d.min_pos)
-                        .unwrap_or(pos)
+                        .map(|d| (d.min_pos, d.dims))
+                        .unwrap_or((pos, [4; 3]))
                 };
+                rt.persisted.reactor_plans.entry(anchor).or_insert_with(|| reactor::ReactorPlan::from_bounds(observed));
                 let (pf, pg) = v5_systems::fill_reactor_shell(host, level, rt, player, anchor);
                 if pf + pg > 0 {
                     play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.85, 1.15);

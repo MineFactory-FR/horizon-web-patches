@@ -6,14 +6,15 @@ Ce dépôt contient du code original (MIT, sauf mention contraire) ainsi qu'une 
 
 - **Licence upstream** : `LGPL-3.0-or-later` (<https://www.gnu.org/licenses/lgpl-3.0.txt>)
 - **Dépôt upstream** : `https://github.com/nobuildersnotools/horizon-web` (branche `web`)
-- **Commit épinglé** : `fa6cf5b`
-- **Dépôt public de *Corresponding Source* (LGPL-3.0 §4(d))** : `https://github.com/MineFactory-FR/horizon-web-patches` (généré de manière reproductible via [`ops/export_lgpl_source.sh`](ops/export_lgpl_source.sh)).
+- **Commit épinglé** : `fa6cf5bea3e05e04cb47564cb4894162a5980e2a` (`fa6cf5b`)
+- **Chaîne de compilation épinglée** : Rust `nightly-2026-10-14` (`rust-src`, `wasm32-unknown-unknown`), `wasm-bindgen-cli 0.2.130`, `binaryen version_134.a` (`wasm-opt`)
+- **Dépôt public de *Corresponding Source* (LGPL-3.0 §4(d))** : `https://github.com/MineFactory-FR/horizon-web-patches` (généré de manière reproductible via [`ops/export_lgpl_source.sh`](ops/export_lgpl_source.sh), incluant `LICENSE`, `COPYING`, `ops/patches/`, `baf2-{proto,server,ui}/`, `packs/skins/default/` et `ops/check_wasm_tables.py`).
 - **Modifications locales** : intégralement consignées dans la série thématique [`ops/patches/`](ops/patches/) (gérée via [`ops/horizon_patches.py`](ops/horizon_patches.py)) et les crates natives [`baf2-proto/`](baf2-proto/), [`baf2-server/`](baf2-server/), [`baf2-ui/`](baf2-ui/).
 - **Reproductibilité & relinkabilité (LGPL-3.0 §4)** : toute personne recevant le binaire client WebAssembly (`horizon-client_bg.wasm`) dispose via `MineFactory-FR/horizon-web-patches` (et ce dépôt) des sources correspondantes et de la procédure complète pour recompiler/relinker le client :
   ```bash
   ./ops/bootstrap_horizon.sh
   ./ops/sync_crates.sh --sync
-  cd horizon && PROFILE=fast BUNDLE=0 DIST=../dist/web/engine ./web/build.sh
+  cd horizon && PROFILE=release BUNDLE=0 DIST=../dist/web/engine ./web/build.sh
   ```
 
 ## 2. Dépendances majeures

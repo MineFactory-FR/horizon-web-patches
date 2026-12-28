@@ -10,6 +10,7 @@
 
 mod admin_handlers;
 mod admin_lab;
+mod admin_lab_qa;
 mod admin_rpc;
 mod arc_caster;
 mod chat_mod;
@@ -19,12 +20,14 @@ mod island_history;
 mod islands_hub;
 mod staff;
 mod belts;
+mod core_links;
 mod border_guard;
 mod community;
 mod forge;
 mod holograms;
 mod island_store;
 mod gear;
+mod machine_anim;
 mod machine_ops;
 mod machine_visuals;
 mod multiplayer;
@@ -331,6 +334,9 @@ pub(crate) struct MachineSlots {
     pub reactor_temp: u32,
     #[serde(default)]
     pub reactor_coolant: u32,
+    /// Retained across unloading and restarts until the paid cycle commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_seed: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -539,6 +545,48 @@ struct ExtractionChannel {
 
 const PVP_EXTRACTION_TICKS: u64 = 60;
 
+/// Returns true ONLY when `BILLING_ENABLED` is explicitly enabled (`DL-01`).
+pub(crate) fn is_billing_enabled() -> bool {
+    std::env::var("BILLING_ENABLED")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
+/// Returns true when `LIFECYCLE_PHASE=live` (fail-closed guard on destructive world wipes `P1-10`).
+pub(crate) fn is_lifecycle_live() -> bool {
+    std::env::var("LIFECYCLE_PHASE")
+        .map(|v| v.trim().eq_ignore_ascii_case("live"))
+        .unwrap_or(false)
+}
+
+/// Configured maximum concurrent players exposed to `factory-gateway` for the FIFO play queue (`DL-03`).
+pub(crate) fn configured_max_players() -> Option<u64> {
+    std::env::var("HORIZON_MAX_PLAYERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+}
+
+#[derive(Clone)]
+struct CachedQuestGuideEntry {
+    cached_tick: u64,
+    island_id: String,
+    tier: u32,
+    q_hash: u64,
+    inv_hash: u64,
+    machine_count: usize,
+    player_block_xz: [i32; 2],
+    at_home: bool,
+    main_card: Option<horizon_baf2_proto::ActiveQuestCard>,
+    side_card: Option<horizon_baf2_proto::ActiveQuestCard>,
+    highlights: Vec<String>,
+    waypoint: Option<horizon_baf2_proto::QuestWaypoint3D>,
+    forge_order_num: u32,
+    forge_is_matter: bool,
+    forge_reward_hint: String,
+    forge_chips: Vec<horizon_baf2_proto::QuestChip>,
+}
+
 struct FactoryRuntime {
     initialized: bool,
     hub_provisioned: bool,
@@ -584,6 +632,7 @@ struct FactoryRuntime {
     player_dims: HashMap<u128, String>,
     machines: HashMap<[i32; 3], String>,
     belts: BeltNetwork,
+    machine_anim: machine_anim::MachineAnimController,
     holograms: HologramManager,
     hub_holograms: HubHologramManager,
     hub_leaderboard_cache: Vec<world_db::LeaderboardRow>,
@@ -615,6 +664,9 @@ struct FactoryRuntime {
     /// Tick from which each player hears "new mission": set when a mission is accomplished or a
     /// tier opens, so the call comes once that sound has rung out, not over it.
     quest_new_due: HashMap<u128, u64>,
+    core_pulses: HashMap<SlotCoord, CorePulse>,
+    core_shape: HashMap<SlotCoord, u32>,
+    pending_core_deliveries: HashSet<SlotCoord>,
     /// Players who muted local Minefactory quest cues in Options -> Horizon Settings.
     quest_sounds_muted: HashSet<u128>,
     /// The banner of the quest each player just completed, and the tick it stops being sent.
@@ -728,6 +780,14 @@ struct FactoryRuntime {
     recovery_count_cache: HashMap<u128, (u32, u64)>,
     /// Dirty-hashed cache of serialized 89-quest `HudSync` lists per `island_id`.
     quest_hud_cache: HashMap<String, (u64, Vec<QuestProgress>, u32, u32, Option<String>)>,
+    /// Per-player cached recursive quest guide + 3D waypoint (TTL 3s, invalidated on edits/inv/move `P0-17`).
+    quest_guide_cache: HashMap<u128, CachedQuestGuideEntry>,
+    /// Per-player cached Wilds nearby ore outcrops (`seed, block_xz, outcrops`; refreshed on >=8 block move `P0-17`).
+    wilds_ore_cache: HashMap<u128, (i64, [i32; 2], Vec<([i32; 3], &'static str, u8)>)>,
+    /// Per-staff cached `StaffHudState` `(cached_tick, panel_open, state)` eliminating 2 Hz sync SQLite (`P0-17`).
+    staff_hud_cache: HashMap<u128, (u64, bool, horizon_baf2_proto::StaffHudState)>,
+    /// Last `(island_id, q_hash)` whose full 89-quest list was sent to each player (`P0-17` delta HUD).
+    player_last_quest_hash: HashMap<u128, (String, u64)>,
     /// Per-anchor `reactor::detect_multiblock` cache `(cached_tick, Option<DetectedReactor>)` (TTL 2s, invalidated on edits).
     reactor_detect_cache: HashMap<[i32; 3], (u64, Option<reactor::DetectedReactor>)>,
     dirty_fluid_recompute: bool,
@@ -904,6 +964,7 @@ impl Default for FactoryRuntime {
             player_dims: HashMap::new(),
             machines: HashMap::new(),
             belts: BeltNetwork::default(),
+            machine_anim: machine_anim::MachineAnimController::default(),
             holograms: HologramManager::default(),
             hub_holograms: HubHologramManager::default(),
             hub_leaderboard_cache: Vec::new(),
@@ -930,6 +991,9 @@ impl Default for FactoryRuntime {
             last_click_tick: HashMap::new(),
             last_sound_tick: HashMap::new(),
             quest_new_due: HashMap::new(),
+            core_pulses: HashMap::new(),
+            core_shape: HashMap::new(),
+            pending_core_deliveries: HashSet::new(),
             quest_sounds_muted: HashSet::new(),
             quest_banners: HashMap::new(),
             quest_banner_seq: 0,
@@ -988,6 +1052,10 @@ impl Default for FactoryRuntime {
             island_name_cache: HashMap::new(),
             recovery_count_cache: HashMap::new(),
             quest_hud_cache: HashMap::new(),
+            quest_guide_cache: HashMap::new(),
+            wilds_ore_cache: HashMap::new(),
+            staff_hud_cache: HashMap::new(),
+            player_last_quest_hash: HashMap::new(),
             reactor_detect_cache: HashMap::new(),
             dirty_fluid_recompute: false,
             dirty: false,
@@ -1229,9 +1297,18 @@ fn clear_slot_logic_state(
 ) -> Vec<island_store::SavedBeltItem> {
     if remove_progress {
         rt.island_progress.remove(island_id);
+        rt.island_name_cache.remove(island_id);
+        rt.quest_hud_cache.remove(island_id);
+        rt.relevant_data_marked.remove(island_id);
     }
     rt.core_charge_frac.retain(|(id, _), _| id != island_id);
+    rt.core_charge_belted.retain(|(id, _), _| id != island_id);
+    rt.quest_guide_cache.retain(|_, e| e.island_id != island_id);
     let drained_belts = rt.belts.drain_slot_for_unload(host, slot);
+    rt.machine_anim.clear_slot(host, slot);
+    rt.core_pulses.remove(&slot);
+    rt.core_shape.remove(&slot);
+    rt.pending_core_deliveries.remove(&slot);
     rt.holograms.clear_slot(host, slot);
     rt.trees.clear_slot(slot);
     rt.machines.retain(|&p, _| !slot.contains_xz(p));
@@ -1873,15 +1950,11 @@ fn take_from_inventory(
         if stack.item().id(&*host) != target_id || !takes(&stack) {
             continue;
         }
-        let cnt = stack.count();
-        if cnt <= need {
-            let _ = player.set_inventory_slot(host, slot, None);
-            need -= cnt;
-        } else {
-            let next = stack.shrink(need);
-            let _ = player.set_inventory_slot(host, slot, next);
-            need = 0;
+        let take = stack.count().min(need);
+        if player.set_inventory_slot(host, slot, stack.shrink(take)).is_err() {
+            break;
         }
+        need -= take;
     }
     initial - need
 }
@@ -1920,6 +1993,48 @@ fn room_in_inventory(host: &dyn Host, player: PlayerRef, item_id: &str) -> u32 {
     room + MAIN_SLOTS.saturating_sub(taken) * max_stack
 }
 
+/// Checks whether a player's 36 main inventory slots can accept ALL items in `needed` simultaneously
+/// without any partial drop or overflow (`P0-16` atomic recovery-chest pre-validation).
+fn has_inventory_room_for_batch(
+    host: &dyn Host,
+    player: PlayerRef,
+    needed: &BTreeMap<&str, u32>,
+) -> bool {
+    const MAIN_SLOTS: u32 = 36;
+    let Some(slots) = player.inventory_slots(host) else {
+        return false;
+    };
+    let mut taken_slots = 0u32;
+    let mut partial_room: HashMap<String, u32> = HashMap::new();
+    for (_, stack) in slots.iter().filter(|(slot, _)| *slot < MAIN_SLOTS) {
+        taken_slots += 1;
+        let id = stack.item().id(host);
+        let max_stack = native_slots::item_max_stack_size(host, &id).max(1);
+        let rem = max_stack.saturating_sub(stack.count());
+        if rem > 0 {
+            *partial_room.entry(id).or_insert(0) += rem;
+        }
+    }
+    let mut free_slots = MAIN_SLOTS.saturating_sub(taken_slots);
+    for (&item_id, &qty) in needed {
+        if qty == 0 {
+            continue;
+        }
+        let existing_room = partial_room.get(item_id).copied().unwrap_or(0);
+        if qty <= existing_room {
+            continue;
+        }
+        let leftover = qty - existing_room;
+        let max_stack = native_slots::item_max_stack_size(host, item_id).max(1);
+        let slots_needed = leftover.div_ceil(max_stack);
+        if slots_needed > free_slots {
+            return false;
+        }
+        free_slots -= slots_needed;
+    }
+    true
+}
+
 /// The item a player holds on the cursor of the window they have open.
 fn cursor_item(host: &dyn Host, player: PlayerRef) -> Option<String> {
     let carried = player.container_menu(host)?.carried(host)??;
@@ -1949,8 +2064,7 @@ fn consume_one_from_selected_slot(host: &mut dyn ServerHost, player: PlayerRef) 
     for (slot, stack) in slots {
         if slot as usize == sel {
             let next = stack.shrink(1);
-            let _ = player.set_inventory_slot(host, slot, next);
-            return true;
+            return player.set_inventory_slot(host, slot, next).is_ok();
         }
     }
     false
@@ -1974,12 +2088,17 @@ fn give_item(host: &mut dyn ServerHost, player: PlayerRef, item_id: &str, mut co
                     });
                 if !dropped {
                     if let Some(db) = shared_world_db() {
+                        let active_island = SHARED_ONLINE_PLAYERS
+                            .get()
+                            .and_then(|m| m.lock().ok())
+                            .and_then(|m| m.get(&player.uuid()).map(|(_, iid)| iid.clone()))
+                            .filter(|s| !s.is_empty());
                         let _ = db.insert_recovery_item(
                             &format_uuid_dashed(player.uuid()),
                             "overflow_refund",
                             item_id,
                             chunk,
-                            None,
+                            active_island.as_deref(),
                         );
                     } else {
                         ok = false;
@@ -2016,6 +2135,287 @@ fn close_block_viewers_at(host: &mut dyn ServerHost, rt: &mut FactoryRuntime, po
     }
 }
 
+// Runtime-only feedback. Scheduling replaces an older pulse on this island.
+// No persistence, ambient sound, forced particles or recurring timer at rest.
+struct CorePulse {
+    island: String,
+    start: u64,
+    tier: u32,
+}
+
+/// Keep the physical and logical changes in the same server tick. A failed
+/// physical commit must not transfer runtime ownership or publish a report.
+pub(crate) fn evolve_homestead_core_with_relocation(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    origin: [i32; 3],
+    tier: u32,
+) -> usize {
+    let slot = SlotCoord::from_world_xz(origin[0], origin[2]);
+    let Some(growth) = world_gen::plan_growth(host, level, origin, tier, |p| {
+        core_links::occupied(rt, p)
+    }) else {
+        log::warn!("Core geometry update deferred at {origin:?}");
+        return 0;
+    };
+    let links = core_links::capture(host, level, &growth.moved);
+    if !growth.commit(host, level) {
+        log::warn!("Core relocation cancelled at {origin:?} after failed readback");
+        return 0;
+    }
+    let shape = growth.shape;
+    let moved = growth.moved;
+    rt.core_shape.insert(slot, shape);
+    if shape < tier {
+        log::info!("Core decorative growth limited to {shape}/{tier} by un-relocatable blocks");
+    }
+    if moved.is_empty() {
+        return 0;
+    }
+
+    let mut had_nuclear = false;
+    let mut moved_silos: Vec<[i32; 3]> = Vec::new();
+
+    for entry in &moved {
+        let src = entry.src;
+        let dst = entry.dst;
+        close_block_viewers_at(host, rt, src);
+
+        if let Some(bid) = rt.machines.remove(&src) {
+            rt.machines.insert(dst, bid);
+        }
+        if rt.persisted.electrified.remove(&src) {
+            rt.persisted.electrified.insert(dst);
+        }
+        if let Some(s) = rt.persisted.silos.remove(&src) {
+            rt.persisted.silos.insert(dst, s);
+            moved_silos.push(dst);
+        }
+        if let Some(v) = rt.persisted.sorting_filters.remove(&src) {
+            rt.persisted.sorting_filters.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.assembler_targets.remove(&src) {
+            rt.persisted.assembler_targets.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.splitter_modes.remove(&src) {
+            rt.persisted.splitter_modes.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.reactor_port_modes.remove(&src) {
+            rt.persisted.reactor_port_modes.insert(dst, v);
+            had_nuclear = true;
+        }
+        if let Some(v) = rt.persisted.reactors.remove(&src) {
+            rt.persisted.reactors.insert(dst, v);
+            had_nuclear = true;
+        }
+        if let Some(v) = rt.persisted.machine_slots.remove(&src) {
+            rt.persisted.machine_slots.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.fluid_tank_stored.remove(&src) {
+            rt.persisted.fluid_tank_stored.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.coupler_levels.remove(&src) {
+            rt.persisted.coupler_levels.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.colliders.remove(&src) {
+            rt.persisted.colliders.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.mob_farm_mobs.remove(&src) {
+            rt.persisted.mob_farm_mobs.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.mob_farm_void.remove(&src) {
+            rt.persisted.mob_farm_void.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.synth_plants.remove(&src) {
+            rt.persisted.synth_plants.insert(dst, v);
+        }
+        if let Some(v) = rt.persisted.reactor_plans.remove(&src) {
+            rt.persisted.reactor_plans.insert(dst, v);
+            had_nuclear = true;
+        }
+        if let Some(v) = rt.persisted.battery_plans.remove(&src) {
+            rt.persisted.battery_plans.insert(dst, v);
+        }
+
+        // Preserve live transient machine state (active burner fuel, pending outputs, seeds, etc.)
+        if let Some(v) = rt.live.burning.remove(&src) {
+            rt.live.burning.insert(dst, v);
+        }
+        if let Some(v) = rt.live.seeds.remove(&src) {
+            rt.live.seeds.insert(dst, v);
+        }
+        if let Some(v) = rt.live.loader_credit.remove(&src) {
+            rt.live.loader_credit.insert(dst, v);
+        }
+        if rt.live.pending_outputs.remove(&src) {
+            rt.live.pending_outputs.insert(dst);
+        }
+        if rt.live.coil_due.remove(&src) {
+            rt.live.coil_due.insert(dst);
+        }
+        rt.live.visuals.remove(&src);
+        rt.live.draw_per_s.remove(&src);
+        rt.live.forge_deliveries.remove(&src);
+        rt.live.water_want.remove(&src);
+        rt.live.water_short.remove(&src);
+        rt.live.makers_busy.remove(&src);
+        rt.live.makers_unpowered.remove(&src);
+        rt.live.mixers_running.remove(&src);
+        rt.live.mixers_blocked.remove(&src);
+        rt.live.mixers_full_reactor.remove(&src);
+
+        rt.belts.relocate_tile(host, src, dst);
+        rt.trees.relocate(src, dst);
+        if reactor::is_nuclear_block(&entry.block_id) {
+            had_nuclear = true;
+        }
+
+        rt.holograms.remove(host, src);
+        rt.watered.remove(&src);
+        rt.fluid_state.remove(&src);
+        rt.last_pipe_visual.remove(&src);
+        rt.last_tank_visual.remove(&src);
+        rt.last_silo_visual.remove(&src);
+        if let Some(rr) = rt.splitter_rr.remove(&src) {
+            rt.splitter_rr.insert(dst, rr);
+        }
+    }
+
+    if had_nuclear {
+        rt.reactor_detect_cache.clear();
+    }
+    for silo_pos in moved_silos {
+        sync_silo_visual(host, level, rt, silo_pos);
+    }
+    for entry in &moved {
+        // Relocation is not a new placement. Never pivot the player's output
+        // or auto-connect an unrelated belt at its new location.
+        refresh_belt_shapes(host, level, entry.src, None);
+        refresh_belt_shapes(host, level, entry.dst, None);
+    }
+    recompute_fluid_networks(host, level, rt, 0.0);
+    rt.slot_stats_tick = 0;
+    rt.dirty = true;
+
+    let count = moved.len();
+    let report = core_links::report(host, level, origin, tier, &moved, links);
+    let broken = report.links.len();
+    if let Some(progress) = rt.slot_progress_mut(slot) {
+        progress.core_moves = Some(report.into());
+    }
+    for p in host.players().server_players() {
+        if rt.try_slot_for_player(p.uuid()) == Some(slot) {
+            let msg = if rt.player_is_french.get(&p.uuid()).copied().unwrap_or(true) {
+                format!("Cœur · Blocs déplacés {count} · Raccords à refaire {broken}. Ouvrez le Cœur puis Raccords.")
+            } else {
+                format!("Core · Blocks moved {count} · Links to reconnect {broken}. Open the Core and select Connections.")
+            };
+            let _ = p.tell(host, Text::literal(msg));
+        }
+    }
+    count
+}
+
+fn start_core_pulse(rt: &mut FactoryRuntime, slot: SlotCoord, tier: u32) {
+    if let Some(island) = rt.slots.island_at_slot(slot) {
+        rt.core_pulses.insert(
+            slot,
+            CorePulse {
+                island: island.to_owned(),
+                // advance_core_pulses runs just after incrementing the tick.
+                start: rt.tick.saturating_add(1),
+                tier: rt.core_shape.get(&slot).copied().unwrap_or(tier),
+            },
+        );
+    }
+}
+
+// One wave in 25 ticks, ending on the seed. Always below the tier's top.
+fn core_light_step(tier: u32, elapsed: u64) -> Option<(f64, f64, bool)> {
+    if elapsed > 24 || !elapsed.is_multiple_of(3) {
+        return None;
+    }
+    let s = elapsed as f64 / 24.;
+    let peak = match tier {
+        1..=2 => 1.9,
+        3 => 3.0,
+        4..=5 => 3.45,
+        6..=7 => 3.8,
+        8..=10 => 4.06,
+        11..=13 => 4.3,
+        _ => 4.5,
+    };
+    let height = 1.12 + (peak - 1.12) * (s * s * (3. - 2. * s));
+    let radius = (1.03 - 0.44 * s) + 0.20 * (s * std::f64::consts::PI).sin();
+    Some((height, radius, elapsed == 24))
+}
+
+fn advance_core_pulses(host: &mut dyn ServerHost, level: LevelRef, rt: &mut FactoryRuntime) {
+    if rt.core_pulses.is_empty() {
+        return;
+    }
+    let now = rt.tick;
+    let slots = &rt.slots;
+    rt.core_pulses.retain(|slot, event| {
+        let elapsed = now.saturating_sub(event.start);
+        if elapsed > 24
+            || slots.island_at_slot(*slot) != Some(event.island.as_str())
+            || !slots.is_slot_strictly_active(*slot)
+        {
+            return false;
+        }
+        if let Some((height, radius, finish)) = core_light_step(event.tier, elapsed) {
+            let [x, y, z] = slot.anchor();
+            let at = [x as f64 + 0.5, y as f64 + height, z as f64 + 0.5];
+            for sign in [-1., 1.] {
+                let phase =
+                    elapsed as f64 * std::f64::consts::PI / 24. + std::f64::consts::FRAC_PI_4;
+                let (s, c) = phase.sin_cos();
+                spawn_particle(
+                    host,
+                    level,
+                    |p| p.electric_spark,
+                    [at[0] + radius * sign * c, at[1], at[2] + radius * sign * s],
+                    [0.035, 0.06, 0.035],
+                    0.01,
+                    2,
+                );
+            }
+            if finish {
+                spawn_particle(host, level, |p| p.flame, at, [0.39, 0.23, 0.39], 0.008, 6);
+                return false;
+            }
+        }
+        true
+    });
+}
+
+// Personal sound instead of a broadcast per member. Co-op must not multiply
+// the volume or leak a cue to a player who has muted their missions.
+fn core_cue(
+    host: &mut dyn ServerHost,
+    rt: &mut FactoryRuntime,
+    player: PlayerRef,
+    cue: &str,
+    volume: f32,
+) {
+    let uid = player.uuid();
+    if rt.quest_sounds_muted.contains(&uid) {
+        return;
+    }
+    let key = (uid, cue.to_owned());
+    if rt
+        .last_sound_tick
+        .get(&key)
+        .is_some_and(|&last| rt.tick.saturating_sub(last) < 20)
+    {
+        return;
+    }
+    rt.last_sound_tick.insert(key, rt.tick);
+    let _ = player.play_sound(host, cue, SoundSource::Players, volume, 1.0);
+}
+
 /// Closes open modals/menus for EVERY player viewing any block inside `[min_pos..=max_pos]` (`P1-20`).
 fn close_block_viewers_in_box(
     host: &mut dyn ServerHost,
@@ -2044,33 +2444,6 @@ fn close_block_viewers_in_box(
         host.close_menu(uid);
         rt.open_modals.remove(&uid);
         rt.open_machine_pos.remove(&uid);
-    }
-}
-
-/// Drains every native BlockEntity slot of a machine block and returns its contents to `player` (`P1-20`).
-fn drain_native_slots_to_player(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    player: PlayerRef,
-    pos: [i32; 3],
-    block_id: &str,
-) {
-    let Some(lay) = native_slots::slot_layout(block_id) else {
-        return;
-    };
-    for s in 0..lay.total {
-        if let Some((iid, cnt)) = native_slots::read_slot(&*host, level, pos, s)
-            && cnt > 0
-        {
-            // A worn tool comes back as it went in.
-            let worn = native_slots::be_at(&*host, level, pos)
-                .and_then(|be| be.item_slot(&*host, s).ok().flatten())
-                .filter(gear::is_worn);
-            let _ = native_slots::write_slot(host, level, pos, s, None);
-            if !worn.is_some_and(|stack| player.give_stack(host, stack).is_ok()) {
-                give_item(host, player, &iid, cnt);
-            }
-        }
     }
 }
 
@@ -2224,41 +2597,15 @@ fn block_feeds_into(
     if !border_guard::same_slot_xz(neighbor_pos, target_pos) {
         return false;
     }
-    if ignore_pos != Some(neighbor_pos)
-        && let Some(key) = level.block(host, neighbor_pos)
-    {
-        let bid = key.id(host);
-        if bid.starts_with("baf2:")
-            && bid != "baf2:belt_lift"
-            && let Some(nf) = level.block_property(host, neighbor_pos, "facing")
-        {
-            let d = facing_delta(&nf);
-            if neighbor_pos[0] + d[0] == target_pos[0]
-                && neighbor_pos[1] == target_pos[1]
-                && neighbor_pos[2] + d[2] == target_pos[2]
-            {
-                return true;
-            }
-        }
-    }
-    // Also detect a `baf2:belt_lift` one block lower (`y - 1`) rising smoothly into `target_pos`!
-    let lift_pos = [neighbor_pos[0], neighbor_pos[1] - 1, neighbor_pos[2]];
-    if ignore_pos != Some(lift_pos)
-        && let Some(key) = level.block(host, lift_pos)
-        && key.id(host) == "baf2:belt_lift"
-        && let Some(lf) = level.block_property(host, lift_pos, "facing")
-    {
-        let d = facing_delta(&lf);
-        if lift_pos[0] + d[0] == target_pos[0] && lift_pos[2] + d[2] == target_pos[2] {
-            return true;
-        }
-    }
-    false
+    let [x, y, z] = neighbor_pos;
+    [neighbor_pos, [x, y - 1, z], [x, y + 1, z]].into_iter().any(|from| {
+        Some(from) != ignore_pos && core_links::feeds(host, level, from, target_pos)
+    })
 }
 
-/// Recomputes the `turn` property (`straight | left | right`) of a single conveyor belt tile
+/// Recomputes the `turn` property (`straight | left | right` + connected `_run`) of a single conveyor belt tile
 /// based on its `facing` and adjacent feeder blocks (same plane + rising `belt_lift` below).
-fn sync_belt_shape(
+pub(crate) fn sync_belt_shape(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: [i32; 3],
@@ -2301,6 +2648,18 @@ fn sync_belt_shape(
         "right"
     } else {
         "straight"
+    };
+
+    let output = belts::next_belt_pos(&*host, level, pos, &bid, &facing);
+    let connected = (back_feeds || left_feeds || right_feeds)
+        && Some(output) != ignore_pos
+        && border_guard::same_slot_xz(pos, output)
+        && core_links::accepts(host, level, output, &facing);
+    let desired_turn = match (connected, desired_turn) {
+        (true, "right") => "right_run",
+        (true, "left") => "left_run",
+        (true, _) => "straight_run",
+        _ => desired_turn,
     };
 
     if desired_turn != cur_turn {
@@ -2450,13 +2809,24 @@ fn sync_belt_and_neighbors(
         auto_curve_dead_end_behind(host, level, pos);
         auto_bridge_corner_at(host, level, pos);
     }
+    refresh_belt_shapes(host, level, pos, ignore_pos);
+}
+
+fn refresh_belt_shapes(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    ignore_pos: Option<[i32; 3]>,
+) {
     sync_belt_shape(host, level, pos, ignore_pos);
     for d in [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]] {
         let n_same = [pos[0] + d[0], pos[1], pos[2] + d[2]];
         if border_guard::same_slot_xz(pos, n_same) {
             sync_belt_shape(host, level, n_same, ignore_pos);
-            // Also update upper-level belts fed by a `belt_lift` at `pos`
-            sync_belt_shape(host, level, [pos[0] + d[0], pos[1] + 1, pos[2] + d[2]], ignore_pos);
+            // A lift can feed the floor above and a drop the one below.
+            for dy in [-1, 1] {
+                sync_belt_shape(host, level, [n_same[0], pos[1] + dy, n_same[2]], ignore_pos);
+            }
         }
     }
 }
@@ -2699,6 +3069,7 @@ fn try_complete_core_tier(
             }
             rt.dirty = true;
             if let Some(p) = player_opt {
+                core_cue(host, rt, p, "baf2:power_pulse", 0.32);
                 set_toast(
                     rt,
                     p.uuid(),
@@ -2724,8 +3095,10 @@ fn try_complete_core_tier(
     rt.core_charge_frac.retain(|(id, _), _| id != &island_id);
     rt.dirty = true;
 
-    // The monument changes at once for whoever is there; the expansion sets it again when it ends.
-    world_gen::evolve_homestead_core_at(host, level, slot.anchor(), next.tier);
+    // The monument changes at once for whoever is there; any player blocks in its growth envelope
+    // are shifted losslessly to the nearest free tile outside the Core 3x3!
+    evolve_homestead_core_with_relocation(host, level, rt, slot.anchor(), next.tier);
+    start_core_pulse(rt, slot, next.tier);
 
     let diam = island_diameter_for_tier(next.tier);
     // Grant modded tier milestone achievements to all online members of this island (`ADR-0012`)
@@ -2754,10 +3127,6 @@ fn try_complete_core_tier(
             }
         }
     }
-    let msg = format!(
-        "CORE EVOLUE -> {} ! Ile agrandie ({diam}x{diam}) + nouveaux gisements & seeds !",
-        next.name
-    );
     if let Some(db) = shared_world_db() {
         let _ = db.update_island_metrics(&island_id, next.tier, deliveries_now, power_now, true);
     }
@@ -2775,21 +3144,15 @@ fn try_complete_core_tier(
     let mut granted_shared = false;
     for uid in member_uuids {
         if let Some(p) = host.player(uid) {
+            let msg = if rt.player_is_french.get(&uid).copied().unwrap_or(true) {
+                format!("Cœur au palier {} · Île de {diam} × {diam}", next.tier)
+            } else {
+                format!("Core tier {} · {diam} × {diam} island", next.tier)
+            };
             let _ = p.tell(host, Text::literal(format!("* {msg}")));
-            play_quest_cue(host, level, rt, p, "baf2:tier_up");
+            core_cue(host, rt, p, "baf2:tier_up", 1.0);
             // The new tier opens missions: announce the first once the five seconds have rung out.
             announce_next_mission(rt, uid, 110);
-            if let Some(ppos) = EntityRef::from(p).position(&*host) {
-                spawn_particle(
-                    host,
-                    level,
-                    |pal| pal.happy_villager,
-                    [ppos[0], ppos[1] + 1.5, ppos[2]],
-                    [0.9, 0.6, 0.9],
-                    0.06,
-                    22,
-                );
-            }
             for &(rid, rqty) in next.reward_items {
                 if !granted_shared || recipes::is_personal_gear_reward(rid) {
                     give_item(host, p, rid, rqty);
@@ -2837,7 +3200,12 @@ fn try_deliver_to_core(
         };
         if accept > 0 {
             rt.dirty = true;
-            try_complete_core_tier(host, level, rt, slot, player_opt);
+            if player_opt.is_some() {
+                try_complete_core_tier(host, level, rt, slot, player_opt);
+            } else {
+                // A loader may still owe its debit and belts.step owns the live lanes.
+                rt.pending_core_deliveries.insert(slot);
+            }
             return accept;
         }
     }
@@ -2943,7 +3311,7 @@ fn insert_into_machine_slot(
 }
 
 /// Puts up to `count` of `item_id` in a chest, a trapped chest or a barrel. Returns how many went in.
-fn insert_into_chest(
+pub(crate) fn insert_into_chest(
     host: &mut dyn ServerHost,
     level: LevelRef,
     pos: [i32; 3],
@@ -2965,42 +3333,6 @@ fn insert_into_chest(
 /// belt it falls on.
 const OFF_BELT_TAG: &str = "baf2_off_belt";
 
-/// Drops the items just taken off the belt at `pos` on the side the player stands on.
-fn drop_off_belt(
-    host: &mut dyn ServerHost,
-    level: LevelRef,
-    player: PlayerRef,
-    pos: [i32; 3],
-    items: &[String],
-) {
-    let from = pos.map(|c| f64::from(c) + 0.5);
-    let to = EntityRef::from(player).position(&*host).unwrap_or(from);
-    let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
-    let far = dx.hypot(dz).max(0.01);
-    let toward = [dx / far, dz / far];
-    let mut stacks: BTreeMap<&str, u32> = BTreeMap::new();
-    for item in items {
-        *stacks.entry(item).or_default() += 1;
-    }
-    for (item, count) in stacks {
-        let Some(stack) = make_stack(&*host, item, count) else {
-            continue;
-        };
-        let dropped = level.spawn_item_with_motion(
-            host,
-            from[0] + toward[0] * 0.3,
-            from[1] + 0.2,
-            from[2] + toward[1] * 0.3,
-            stack,
-            [toward[0] * 0.12, 0.18, toward[1] * 0.12],
-            10,
-        );
-        if let Ok(Some(entity)) = dropped {
-            entity.add_tag(host, OFF_BELT_TAG);
-        }
-    }
-}
-
 /// Turns a block to `facing`, straightening a belt that was a corner, and has the belts around it
 /// take their new shape. False when it has no such state.
 fn turn_block(
@@ -3020,12 +3352,10 @@ fn turn_block(
     let Some(state) = host.block_state_id(&state) else {
         return false;
     };
-    let _ = level.set_block(
-        host,
-        pos,
-        state,
-        BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE,
-    );
+    let flags = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE;
+    if !matches!(level.set_block(host, pos, state, flags), Ok(true)) {
+        return false;
+    }
     sync_belt_and_neighbors(host, level, pos, None);
     true
 }
@@ -3110,10 +3440,11 @@ fn emit_from_machine(
             };
             if let Some(det) = reactor::detect_multiblock(&reader, out_pos) {
                 let fuel_cap = det.fuel_cap();
-                let add_pellets = if item_id == "baf2:uranium_fuel_rod" { 4 } else { 1 };
                 let st = rt.persisted.reactors.entry(det.min_pos).or_default();
-                if st.fuel_pellets < fuel_cap {
-                    st.fuel_pellets = st.fuel_pellets.saturating_add(add_pellets).min(fuel_cap);
+                let room = fuel_cap.saturating_sub(st.fuel_pellets);
+                let units = reactor::pellets_per_item(item_id);
+                if reactor::fitting_fuel(room, 1, item_id) == 1 {
+                    st.fuel_pellets += units;
                     rt.dirty = true;
                     return true;
                 }
@@ -3319,6 +3650,13 @@ impl Hooks for Baf2Engine {
 
     fn living_death(&self, host: &mut dyn ServerHost, event: &mut LivingDeathEvent<'_>) -> Flow {
         self.hook_living_death(host, event)
+    }
+
+    // The guest is already absent from host.player() in player_logged_out.
+    // Run ALL pre-save hooks (promo position, cursor close, inventory checkpoint, last location,
+    // founder badge cleanup, Lab guest eviction & `/staff` exit) while the entity is still live (`P0-13`).
+    fn player_leaving(&self, host: &mut dyn ServerHost, event: &mut mod_api::PlayerLeavingEvent<'_>) {
+        self.hook_player_leaving(host, event);
     }
 
     fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {

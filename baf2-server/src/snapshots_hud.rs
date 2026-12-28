@@ -140,17 +140,17 @@ fn refund_fuel(
     player: PlayerRef,
     pos: [i32; 3],
     block_id: &str,
-) {
+) -> bool {
     let Some(slot) = fuel_slot_of(block_id).and_then(|slot| u32::try_from(slot).ok()) else {
-        return;
+        return true;
     };
-    if let Some((fuel, count)) = native_slots::read_slot(&*host, level, pos, slot) {
-        let _ = native_slots::write_slot(host, level, pos, slot, None);
-        give_item(host, player, &fuel, count);
+    if native_slots::refund_slots(host, level, player, pos, slot..slot + 1).is_err() {
+        return false;
     }
     if let Some(fuel) = machine_ops::put_out_fire(rt, pos) {
         give_item(host, player, &fuel, 1);
     }
+    true
 }
 
 /// Fits the Coupler `coupler_id`, already taken from the player, on the machine at `pos`. The one it
@@ -172,10 +172,13 @@ pub(crate) fn fit_coupler(
         "baf2:coolant_mixer" => recipes::MIXER_POWER_PER_S * f64::from(speed),
         _ => watts,
     };
+    if !refund_fuel(host, level, rt, player, pos, block_id) {
+        give_item(host, player, coupler_id, 1);
+        return;
+    }
     if let Some(previous) = recipes::coupler_item_for_level(machine_ops::coupler_level_at(rt, pos)) {
         give_item(host, player, previous, 1);
     }
-    refund_fuel(host, level, rt, player, pos, block_id);
     rt.persisted.coupler_levels.insert(pos, new_level);
     rt.persisted.electrified.insert(pos);
     rt.dirty = true;
@@ -688,7 +691,10 @@ pub(crate) fn build_block_snapshot(
     let isl_diam = island_diameter_for_tier(isl_tier);
 
     let hint = match block_id.as_str() {
-        "baf2:homestead_core" => {
+        "baf2:homestead_core"
+        | "baf2:core_plinth"
+        | "baf2:core_pylon"
+        | "baf2:core_spire" => {
             format!(
                 "{} · {isl_diam}x{isl_diam} · {}",
                 horizon_baf2_proto::tier_display_name(isl_tier),
@@ -771,6 +777,14 @@ pub(crate) fn build_block_snapshot(
         Some("Needs adjacent water".into())
     } else if matches!(block_id.as_str(), "baf2:centrifuge" | "baf2:synthesizer" | "baf2:coolant_mixer") && !water_connected {
         Some("Needs Water pipe".into())
+    } else if block_id == "baf2:coolant_mixer" && rt.live.mixers_blocked.contains(&pos) {
+        Some(if rt.live.mixers_full_reactor.contains(&pos) {
+            "Cryo buffer full"
+        } else if cryo_out_cap > 0 && cryo_out_stored >= cryo_out_cap {
+            "Cryo tank full"
+        } else {
+            "Connect a Cryo outlet"
+        }.into())
     } else if rt.live.water_short.contains(&pos) {
         Some("Not enough Water".into())
     } else if let Some(why) = (block_id == "baf2:sky_tap")
@@ -832,6 +846,7 @@ pub(crate) fn build_block_snapshot(
     };
     let stalled_reason = match activity {
         Some(Activity::NoPower) => Some("No Island Power".into()),
+        Some(Activity::OutputFull) if block_id == "baf2:coolant_mixer" && stalled_reason.is_some() => stalled_reason,
         Some(Activity::OutputFull) => Some("Output full".into()),
         Some(Activity::NoInput) => stalled_reason.or_else(|| Some("Missing input".into())),
         Some(Activity::Paused) => Some("Paused".into()),
@@ -1172,7 +1187,8 @@ pub(crate) fn build_hud_sync(
         .max()
         .unwrap_or(0);
 
-    let modal_sess = rt.open_modals.get(&uuid);
+    let modal_sess = rt.open_modals.get(&uuid).cloned();
+    let modal_sess = modal_sess.as_ref();
     let open_modal = modal_sess.map(|s| s.kind).unwrap_or(ModalKind::None);
     let open_modal_seq = modal_sess.map(|s| s.seq).unwrap_or(0);
     let open_bench_id = modal_sess.map(|s| s.bench_id.clone()).unwrap_or_default();
@@ -1204,13 +1220,14 @@ pub(crate) fn build_hud_sync(
                 .reactor_plans
                 .get(&anchor)
                 .or_else(|| rt.persisted.reactor_plans.get(&sess.pos));
+            let observed = det_snap.as_ref().map_or([4; 3], |s| s.dims);
             if let Some(snap) = det_snap
                 && snap.valid
                 && !plan_opt.is_some_and(|p| p.plan_mode)
             {
                 snap
             } else {
-                let plan = plan_opt.cloned().unwrap_or_default();
+                let plan = plan_opt.cloned().unwrap_or_else(|| reactor::ReactorPlan::from_bounds(observed));
                 let isl_slot = SlotCoord::from_world_xz(anchor[0], anchor[2]);
                 let frame_have = player_opt
                     .map(|p| v5_systems::count_item_inv_and_silos(host, rt, p, isl_slot, "baf2:reactor_frame"))
@@ -1317,6 +1334,18 @@ pub(crate) fn build_hud_sync(
     let player_pos = player_opt
         .and_then(|p| EntityRef::from(p).position(host))
         .unwrap_or_else(|| home_slot.spawn_pos());
+    let quest_guide_enabled = !rt.persisted.quest_guide_disabled.contains(&uuid);
+    let inv_hash: u64 = inventory_counts.iter().fold(0xcbf2_9ce4_8422_2325u64, |mut acc, (k, v)| {
+        acc ^= u64::from(*v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for b in k.as_bytes() {
+            acc ^= u64::from(*b);
+            acc = acc.wrapping_mul(0x0100_0000_01b3);
+        }
+        acc
+    });
+    let p_xz = [player_pos[0].floor() as i32, player_pos[2].floor() as i32];
+    let at_home = dim_id == DIM_ISLANDS;
+    let m_len = rt.machines.len();
     let (
         active_main_card,
         active_side_card,
@@ -1326,17 +1355,61 @@ pub(crate) fn build_hud_sync(
         forge_is_matter,
         forge_reward_hint,
         forge_chips,
-    ) = v5_systems::build_quest_hud_and_waypoint(
-        host,
-        level,
-        rt,
-        home_slot,
-        tier,
-        is_sandbox_island,
-        &inventory_counts,
-        player_pos,
-        dim_id == DIM_ISLANDS,
-    );
+    ) = if let Some(cached) = rt.quest_guide_cache.get(&uuid)
+        && rt.tick.saturating_sub(cached.cached_tick) < 60
+        && cached.island_id == active_island_id
+        && cached.tier == tier
+        && cached.q_hash == q_hash
+        && cached.inv_hash == inv_hash
+        && cached.machine_count == m_len
+        && cached.at_home == at_home
+        && (cached.player_block_xz[0] - p_xz[0]).pow(2) + (cached.player_block_xz[1] - p_xz[1]).pow(2) < 36
+    {
+        (
+            cached.main_card.clone(),
+            cached.side_card.clone(),
+            cached.highlights.clone(),
+            cached.waypoint.clone(),
+            cached.forge_order_num,
+            cached.forge_is_matter,
+            cached.forge_reward_hint.clone(),
+            cached.forge_chips.clone(),
+        )
+    } else {
+        let computed = v5_systems::build_quest_hud_and_waypoint(
+            host,
+            level,
+            rt,
+            home_slot,
+            tier,
+            is_sandbox_island,
+            &inventory_counts,
+            player_pos,
+            at_home,
+        );
+        rt.quest_guide_cache.insert(
+            uuid,
+            CachedQuestGuideEntry {
+                cached_tick: rt.tick,
+                island_id: active_island_id.clone(),
+                tier,
+                q_hash,
+                inv_hash,
+                machine_count: m_len,
+                player_block_xz: p_xz,
+                at_home,
+                main_card: computed.0.clone(),
+                side_card: computed.1.clone(),
+                highlights: computed.2.clone(),
+                waypoint: computed.3.clone(),
+                forge_order_num: computed.4,
+                forge_is_matter: computed.5,
+                forge_reward_hint: computed.6.clone(),
+                forge_chips: computed.7.clone(),
+            },
+        );
+        computed
+    };
     // The hotbar slot that holds what the step needs in hand, for the marker on the hotbar.
     let mut active_main_card = active_main_card;
     if let Some(card) = active_main_card.as_mut()
@@ -1368,7 +1441,6 @@ pub(crate) fn build_hud_sync(
         .map(|(banner, _)| banner.clone());
     // The banner says a quest is complete: the status line that says it too stays out.
     let status_toast = status_toast.filter(|text| quest_banner.is_none() || !is_quest_complete_toast(text));
-    let quest_guide_enabled = !rt.persisted.quest_guide_disabled.contains(&uuid);
     let world_overlay = if dim_id == DIM_ISLANDS {
         v5_systems::build_world_overlay(host, level, rt, uuid, home_slot, quest_waypoint)
     } else {
@@ -1451,7 +1523,8 @@ pub(crate) fn build_hud_sync(
             .and_then(|p| p.permission_level(host))
             .unwrap_or(0);
         let viewer_is_staff = staff.effective_role(uuid, viewer_perm).is_staff();
-        rt.wilds.as_ref().map(|w| {
+        let mut new_ore_cache: Option<(i64, [i32; 2], Vec<([i32; 3], &'static str, u8)>)> = None;
+        let built = rt.wilds.as_ref().map(|w| {
             let seed = w.active_seed;
             let mut snap = w.build_hud_snapshot(uuid, bpos, now_unix);
             let wilds_uid = islands_hub::wilds_profile_uid(rt, uuid);
@@ -1684,8 +1757,17 @@ pub(crate) fn build_hud_sync(
                 });
             }
 
-            // 7. Nearby non-emptied harvestable ore outcrops (local <= 96 blocks, sorted by rarity)
-            let mut ores = wilds_compose::nearby_ore_outcrops(&plan, [bpos[0], bpos[2]], 96);
+            // 7. Nearby non-emptied harvestable ore outcrops (cached while player moved < 8 blocks `P0-17`)
+            let mut ores = if let Some((c_seed, c_xz, cached_ores)) = rt.wilds_ore_cache.get(&uuid)
+                && *c_seed == seed
+                && (c_xz[0] - bpos[0]).pow(2) + (c_xz[1] - bpos[2]).pow(2) < 64
+            {
+                cached_ores.clone()
+            } else {
+                let scanned = wilds_compose::nearby_ore_outcrops(&plan, [bpos[0], bpos[2]], 96);
+                new_ore_cache = Some((seed, [bpos[0], bpos[2]], scanned.clone()));
+                scanned
+            };
             let wilds_uid = islands_hub::wilds_profile_uid(rt, uuid);
             ores.retain(|(pos, _, _)| rt.wilds_harvest.emptied_look(wilds_uid, *pos).is_none());
             ores.sort_by(|a, b| {
@@ -1714,7 +1796,11 @@ pub(crate) fn build_hud_sync(
                 .filter(|(wseed, _)| *wseed == seed)
                 .map(|(_, wp)| wp.clone());
             snap
-        })
+        });
+        if let Some(entry) = new_ore_cache {
+            rt.wilds_ore_cache.insert(uuid, entry);
+        }
+        built
     } else {
         None
     };
@@ -1745,6 +1831,16 @@ pub(crate) fn build_hud_sync(
         is_sandbox_island,
         core_tier_name: cur_spec.name.to_owned(),
         core_reqs,
+        core_moves: if open_modal == ModalKind::HomesteadCore
+            && dim_id == DIM_ISLANDS
+            && rt.try_slot_for_player(uuid).is_some_and(|s| open_pos.is_some_and(|p| s.contains_xz(p)))
+        {
+            prog.core_moves
+                .as_deref()
+                .map(|r| core_links::for_display_live(host, level, r, home_slot.anchor()))
+        } else {
+            None
+        },
         starwright_stage: prog.starwright_stage.max(1),
         core_mission: mission_the_core_waits_for(&prog).map_or("", |mission| mission.title).to_owned(),
         core_mission_fr: mission_the_core_waits_for(&prog)
@@ -1842,7 +1938,12 @@ pub(crate) fn build_hud_sync(
         // `send_patch_notes_once`, never re-serialized on periodic 2 Hz `build_hud_sync` ticks!
         patch_notes: Vec::new(),
         patch_notes_epoch: String::new(),
-        staff: admin_handlers::build_staff_hud_for_player(host, rt, uuid),
+        staff: admin_handlers::build_staff_hud_for_player(
+            host,
+            rt,
+            uuid,
+            open_modal == ModalKind::AdminPanel,
+        ),
         open_profile: modal_sess
             .filter(|s| s.kind == ModalKind::PlayerProfile)
             .map(|s| build_player_profile_snapshot(host, rt, uuid, &s.bench_id)),
@@ -2593,14 +2694,35 @@ pub(crate) fn give_carried_item(host: &mut dyn ServerHost, player: PlayerRef, ca
 pub(crate) fn push_hud_sync(host: &mut dyn ServerHost, level: LevelRef, rt: &mut FactoryRuntime, player: PlayerRef) {
     let uuid = player.uuid();
     let sync = build_hud_sync(&*host, level, rt, uuid);
+    let q_sig = compute_quest_sig_for_sync(&sync);
+    if !sync.quests.is_empty() {
+        rt.player_last_quest_hash
+            .insert(uuid, (sync.active_island_id.clone(), q_sig));
+    }
     if let Ok(bytes) = serde_json::to_vec(&sync) {
         rt.last_hud_sent.insert(uuid, (bytes.clone(), rt.tick));
         let _ = host.send_payload_to_players(&[player], &sync_payload_id(), PayloadBytes(bytes));
     }
 }
 
+fn compute_quest_sig_for_sync(sync: &HudSync) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(sync.core_tier)
+        ^ ((u64::from(sync.main_quests_done)) << 16)
+        ^ ((u64::from(sync.side_quests_done)) << 32);
+    for q in &sync.quests {
+        h ^= u64::from(q.current).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (if q.completed { 0x517c_c1b7_2722_0a95 } else { 0 });
+        for b in q.id.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// Diff-cached HUD sync used in periodic ticks so AFK / steady states emit 0 redundant packets
 /// (re-syncs automatically when state changes or every 200 ticks = 10s heartbeat).
+/// Omits the 89-quest list when already synced for this `(island_id, quest_sig)` (`P0-17`).
 pub(crate) fn push_hud_sync_if_changed(
     host: &mut dyn ServerHost,
     level: LevelRef,
@@ -2608,7 +2730,18 @@ pub(crate) fn push_hud_sync_if_changed(
     player: PlayerRef,
 ) {
     let uuid = player.uuid();
-    let sync = build_hud_sync(&*host, level, rt, uuid);
+    let mut sync = build_hud_sync(&*host, level, rt, uuid);
+    let q_sig = compute_quest_sig_for_sync(&sync);
+    let already_synced_quests = rt
+        .player_last_quest_hash
+        .get(&uuid)
+        .is_some_and(|(isl, h)| *isl == sync.active_island_id && *h == q_sig);
+    if already_synced_quests && sync.open_modal != ModalKind::Quests {
+        sync.quests.clear();
+    } else if !sync.quests.is_empty() {
+        rt.player_last_quest_hash
+            .insert(uuid, (sync.active_island_id.clone(), q_sig));
+    }
     if let Ok(bytes) = serde_json::to_vec(&sync) {
         let should_send = match rt.last_hud_sent.get(&uuid) {
             Some((prev, last_tick)) => *prev != bytes || rt.tick.saturating_sub(*last_tick) >= 200,
@@ -2746,18 +2879,28 @@ pub(crate) fn open_block_ui(
 
 
 
+/// Server displays are shared between languages. Keep a single icon and compact
+/// quantities above a machine. The local HUD supplies the name and any fault.
 pub(crate) fn build_machine_holograms(
     host: &dyn Host,
     level: LevelRef,
     rt: &FactoryRuntime,
+    players: &[[f64; 3]],
 ) -> HashMap<[i32; 3], HologramSpec> {
-    let mut out: HashMap<[i32; 3], HologramSpec> = HashMap::new();
+    use horizon_baf2_proto::MachineActivity as Activity;
 
+    let mut out = HashMap::new();
     for (&pos, block_id) in &rt.machines {
-        let on_sandbox = false;
+        if !crate::holograms::is_near_any_player(pos, players) {
+            continue;
+        }
+        let icon = |item: String| HologramSpec {
+            item_id: Some(item),
+            text: String::new(),
+            y_offset: 13,
+        };
         match block_id.as_str() {
             "baf2:storage_silo" | "baf2:dense_silo" => {
-                let prefix = if block_id == "baf2:dense_silo" { "Dense Silo" } else { "Silo" };
                 if let Some(s) = rt.persisted.silos.get(&pos)
                     && !s.item.is_empty()
                     && s.count > 0
@@ -2765,40 +2908,28 @@ pub(crate) fn build_machine_holograms(
                     out.insert(
                         pos,
                         HologramSpec {
-                            item_id: Some(s.item.clone()),
-                            text: format!("{} in {prefix} ({})", s.count, short_name(&s.item)),
-                            y_offset: 13,
-                        },
-                    );
-                } else {
-                    out.insert(
-                        pos,
-                        HologramSpec {
-                            item_id: None,
-                            text: format!("{prefix} Empty · 0"),
-                            y_offset: 12,
+                            text: format!("×{}", s.count),
+                            ..icon(s.item.clone())
                         },
                     );
                 }
             }
             "baf2:condenser" | "baf2:water_pump" => {
-                let pump = block_id == "baf2:water_pump";
-                let label = if pump { "Pump" } else { "Condenser" };
                 let rate = horizon_baf2_proto::water_maker_rate(
-                    block_id, rt.watered.contains(&pos), machine_ops::coupler_level_at(rt, pos),
+                    block_id,
+                    rt.watered.contains(&pos),
+                    machine_ops::coupler_level_at(rt, pos),
                 );
+                let text = if rate == 0 || rt.live.makers_unpowered.contains(&pos) {
+                    "0/s".into()
+                } else {
+                    format!("≤{rate}/s")
+                };
                 out.insert(
                     pos,
                     HologramSpec {
-                        item_id: Some("minecraft:water_bucket".into()),
-                        text: if rate == 0 {
-                            "Pump · Needs adjacent water".into()
-                        } else if rt.live.makers_unpowered.contains(&pos) {
-                            format!("{label} · No Power")
-                        } else {
-                            format!("{label} · Max {rate}/s Water")
-                        },
-                        y_offset: 13,
+                        text,
+                        ..icon("minecraft:water_bucket".into())
                     },
                 );
             }
@@ -2807,88 +2938,51 @@ pub(crate) fn build_machine_holograms(
                     .persisted
                     .synth_plants
                     .get(&pos)
-                    .cloned()
-                    .unwrap_or_else(|| "baf2:dusk_moss".into());
-                out.insert(
-                    pos,
-                    HologramSpec {
-                        item_id: Some(plant.clone()),
-                        text: format!("Synth: {}", short_name(&plant)),
-                        y_offset: 13,
-                    },
-                );
+                    .map_or("baf2:dusk_moss", String::as_str);
+                out.insert(pos, icon(plant.to_owned()));
             }
             "baf2:mob_farm" => {
-                let mob = rt
-                    .persisted
-                    .mob_farm_mobs
-                    .get(&pos)
-                    .map(String::as_str)
-                    .unwrap_or("zombie");
-                out.insert(
-                    pos,
-                    HologramSpec {
-                        item_id: Some("baf2:mob_cage".into()),
-                        text: format!("Mob Farm · {mob}"),
-                        y_offset: 13,
-                    },
-                );
+                // An empty slot has no resident. In particular it is not a zombie.
+                if let Some((cage, _)) = native_slots::read_slot(host, level, pos, 0)
+                    && recipes::mob_name_for_cage_item(&cage).is_some()
+                {
+                    out.insert(pos, icon(cage));
+                }
             }
             "baf2:collider" => {
-                let st = rt.persisted.colliders.get(&pos).cloned().unwrap_or_default();
-                let (_, _, ready_lasers) = scan_collider_lasers(host, level, pos);
-                let active_now = is_collider_actively_running(rt, pos, ready_lasers);
-                let pct = ((st.focus as f64 / 480_000.0) * 100.0).min(100.0) as u32;
-                let text = if active_now {
-                    format!("Collider {pct}% · {ready_lasers}/4 ACTIVE")
-                } else if st.hold {
-                    format!("Collider Paused (Hold) · {ready_lasers}/4")
+                let (_, _, ready) = scan_collider_lasers(host, level, pos);
+                let text = if is_collider_actively_running(rt, pos, ready) {
+                    let focus = rt.persisted.colliders.get(&pos).map_or(0, |st| st.focus);
+                    format!("{}%", ((focus as f64 / 480_000.0) * 100.0).min(100.0) as u32)
+                } else if rt.persisted.colliders.get(&pos).is_some_and(|st| st.hold) {
+                    format!("II · {ready}/4")
                 } else {
-                    format!("Collider Idle · {ready_lasers}/4 Lasers")
+                    format!("{ready}/4")
                 };
                 out.insert(
                     pos,
                     HologramSpec {
-                        item_id: Some("baf2:nova_matter".into()),
                         text,
                         y_offset: 14,
+                        ..icon("baf2:nova_matter".into())
                     },
                 );
             }
-            "baf2:wireless_terminal" => {
-                out.insert(
-                    pos,
-                    HologramSpec {
-                        item_id: Some("baf2:wireless_terminal".into()),
-                        text: "Wireless Terminal".into(),
-                        y_offset: 13,
-                    },
-                );
-            }
-            "baf2:generator" => {
-                let m = rt.persisted.machine_slots.get(&pos);
-                let active = m.is_some_and(|s| s.burn_ticks > 0);
-                let icon = native_slots::read_fuel_slot(host, level, pos, block_id)
+            "baf2:generator" | "baf2:volt_engine" => {
+                let volt = block_id == "baf2:volt_engine";
+                let fuel = native_slots::read_fuel_slot(host, level, pos, block_id)
                     .map(|(id, _)| id)
-                    .unwrap_or_else(|| "minecraft:coal".into());
+                    .unwrap_or_else(|| (if volt { "baf2:voltite_cell" } else { "minecraft:coal" }).to_owned());
+                let rate = match (rt.live.visuals.get(&pos), volt) {
+                    (Some(Activity::Running), true) => 100,
+                    (Some(Activity::Running), false) => 20,
+                    _ => 0,
+                };
                 out.insert(
                     pos,
                     HologramSpec {
-                        item_id: Some(icon),
-                        text: if active { "+20/s · Running".into() } else { "Generator · Needs Coal".into() },
-                        y_offset: 13,
-                    },
-                );
-            }
-            "baf2:volt_engine" => {
-                let m = rt.persisted.machine_slots.get(&pos);
-                let active = m.is_some_and(|s| s.burn_ticks > 0);
-                out.insert(
-                    pos,
-                    HologramSpec {
-                        item_id: Some("baf2:voltite_cell".into()),
-                        text: if active { "+100/s · Running".into() } else { "Volt Engine · Needs Cell".into() },
-                        y_offset: 13,
+                        text: format!("+{rate}/s"),
+                        ..icon(fuel)
                     },
                 );
             }
@@ -2902,73 +2996,34 @@ pub(crate) fn build_machine_holograms(
                     },
                 );
             }
-            "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill" | "baf2:sky_tap" => {
-                let ore = if block_id == "baf2:sky_tap" {
-                    Some("baf2:raw_voltite".to_owned())
-                } else {
-                    level
-                        .block(host, [pos[0], pos[1] - 1, pos[2]])
-                        .and_then(|k| recipes::deposit_to_raw_ore(&k.id(host)))
-                        .map(str::to_owned)
-                };
-                let misplaced = (block_id == "baf2:sky_tap")
-                    .then(|| machine_ops::sky_tap_misplaced(host, level, pos))
-                    .flatten();
-                if let Some(why) = misplaced {
-                    out.insert(
-                        pos,
-                        HologramSpec {
-                            item_id: None,
-                            text: why.to_owned(),
-                            y_offset: 13,
-                        },
-                    );
-                } else if let Some(ore_id) = ore {
-                    let running = block_id != "baf2:burner_drill"
-                        || machine_ops::coupler_level_at(rt, pos) > 0
-                        || rt
-                            .persisted
-                            .machine_slots
-                            .get(&pos)
-                            .is_some_and(|m| m.burn_ticks > 0);
-                    out.insert(
-                        pos,
-                        HologramSpec {
-                            item_id: Some(ore_id.clone()),
-                            text: if running {
-                                short_name(&ore_id)
-                            } else {
-                                format!("{} · Fuel?", short_name(&ore_id))
-                            },
-                            y_offset: 13,
-                        },
-                    );
+            "baf2:burner_drill" | "baf2:electric_drill" | "baf2:deep_drill" => {
+                if let Some(ore) = level
+                    .block(host, [pos[0], pos[1] - 1, pos[2]])
+                    .and_then(|k| recipes::deposit_to_raw_ore(&k.id(host)))
+                {
+                    out.insert(pos, icon(ore.to_owned()));
+                }
+            }
+            "baf2:sky_tap" => {
+                if let Some((product, _)) = native_slots::peek_first_output(host, level, pos, block_id) {
+                    out.insert(pos, icon(product));
                 }
             }
             "baf2:assembler" => {
-                let tgt = rt
+                let target = rt
                     .persisted
                     .assembler_targets
                     .get(&pos)
-                    .cloned()
-                    .unwrap_or_else(|| ASSEMBLER_TARGETS[0].to_owned());
-                out.insert(
-                    pos,
-                    HologramSpec {
-                        item_id: Some(tgt.clone()),
-                        text: format!("Asm: {}", short_name(&tgt)),
-                        y_offset: 13,
-                    },
-                );
+                    .map_or(ASSEMBLER_TARGETS[0], String::as_str);
+                out.insert(pos, icon(target.to_owned()));
             }
             "baf2:sorting_gate" => {
-                if let Some(fid) = rt.persisted.sorting_filters.get(&pos) {
+                if let Some(id) = rt.persisted.sorting_filters.get(&pos) {
                     out.insert(
                         pos,
                         HologramSpec {
-                            item_id: Some(fid.clone()),
-                            text: format!("Sort: {}", short_name(fid)),
                             y_offset: 12,
+                            ..icon(id.clone())
                         },
                     );
                 }
@@ -2977,13 +3032,9 @@ pub(crate) fn build_machine_holograms(
                 let slot = SlotCoord::from_world_xz(pos[0], pos[2]);
                 let t = rt.slot_progress(slot).core_tier.clamp(1, MAX_CORE_TIER);
                 let d = island_diameter_for_tier(t);
-                let label = if on_sandbox {
-                    "A5 NOVA CORE (15/15) · ALL".into()
-                } else {
-                    format!("CORE {} ({t}/{MAX_CORE_TIER}) · {d}x{d}", tier_short_code(t))
-                };
-                let t_eff = if on_sandbox { MAX_CORE_TIER } else { t };
-                let y_off = (14 + t_eff as i32 * 4).min(76);
+                let label = format!("{} · {t}/{MAX_CORE_TIER} · {d}×{d}", tier_short_code(t));
+                let t_eff = rt.core_shape.get(&slot).copied().unwrap_or(t);
+                let y_off = (world_gen::core_monument_top_dy(t_eff) * 10 + 14).min(78);
                 out.insert(
                     pos,
                     HologramSpec {

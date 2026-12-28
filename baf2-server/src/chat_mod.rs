@@ -119,7 +119,36 @@ impl ChatModerationState {
         }
 
         self.last_message_at.insert(player_uuid, now_unix);
+        // Prune stale chat evidence entries (> 1 hour) and cap distinct players to bound RAM.
+        const EVIDENCE_TTL_SECS: i64 = 3600;
+        const MAX_EVIDENCE_PLAYERS: usize = 512;
+        if self.evidence_ring.len() >= MAX_EVIDENCE_PLAYERS
+            && !self.evidence_ring.contains_key(&player_uuid)
+        {
+            self.evidence_ring.retain(|_, r| {
+                r.back()
+                    .is_some_and(|(ts, _)| now_unix.saturating_sub(*ts) < EVIDENCE_TTL_SECS)
+            });
+            while self.evidence_ring.len() >= MAX_EVIDENCE_PLAYERS {
+                if let Some(oldest) = self
+                    .evidence_ring
+                    .iter()
+                    .min_by_key(|(_, r)| r.back().map_or(0, |(ts, _)| *ts))
+                    .map(|(&u, _)| u)
+                {
+                    self.evidence_ring.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
         let ring = self.evidence_ring.entry(player_uuid).or_default();
+        while ring
+            .front()
+            .is_some_and(|(ts, _)| now_unix.saturating_sub(*ts) >= EVIDENCE_TTL_SECS)
+        {
+            ring.pop_front();
+        }
         if ring.len() >= EVIDENCE_RING_LEN {
             ring.pop_front();
         }
@@ -156,6 +185,11 @@ impl ChatModerationState {
     pub fn clear_player(&mut self, player_uuid: u128) {
         self.recent_timestamps.remove(&player_uuid);
         self.last_message_at.remove(&player_uuid);
+        let now = crate::world_db::unix_now();
+        self.evidence_ring.retain(|_, r| {
+            r.back()
+                .is_some_and(|(ts, _)| now.saturating_sub(*ts) < 3600)
+        });
     }
 }
 

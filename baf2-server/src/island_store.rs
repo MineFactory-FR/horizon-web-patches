@@ -218,6 +218,8 @@ pub struct SavedBeltItem {
 /// Per-island authoritative progression & energy state (100% isolated by `island_id`, zero shared globals!).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IslandProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_moves: Option<std::sync::Arc<horizon_baf2_proto::CoreMoves>>,
     pub core_tier: u32,
     #[serde(default)]
     pub core_delivered: BTreeMap<String, u32>,
@@ -266,6 +268,7 @@ fn default_one() -> u32 {
 impl Default for IslandProgress {
     fn default() -> Self {
         Self {
+            core_moves: None,
             core_tier: 1,
             core_delivered: BTreeMap::new(),
             starwright_stage: 1,
@@ -396,6 +399,35 @@ pub fn purge_slot_non_player_entities(
         }
     }
     removed
+}
+
+/// Bulk voxel placement can defer creation of the mod container. The later
+/// registration pass is too late to apply the saved payload. Only repair
+/// the matching machine type; vanilla containers use the normal path.
+fn restore_block_entity(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    pos: [i32; 3],
+    saved: &SavedBlockEntity,
+) {
+    let Ok((Tag::Compound(data), _)) = Tag::from_network_bytes(&saved.nbt_bytes, None) else {
+        return;
+    };
+    let entity = if saved.block_id == "baf2_machines:machine" {
+        let Some(block) = level.block(&*host, pos) else { return };
+        let id = block.id(&*host);
+        if crate::native_slots::slot_layout(&id).is_none() {
+            return;
+        }
+        host.block_entity(level, pos).or_else(|| {
+            crate::native_slots::ensure_machine_block_entity_ready(host, level, pos, &id)
+        })
+    } else {
+        host.block_entity(level, pos)
+    };
+    if let Some(be) = entity {
+        let _ = be.replace_data(host, data);
+    }
 }
 
 fn is_air_state(state_str: &str) -> bool {
@@ -779,6 +811,37 @@ pub fn capture_chunks_wipe_runs(
     wipe_runs
 }
 
+/// Before these two machines were rotatable their output was always east.
+/// Only migrate missing facings. A later rotation must survive every restore.
+fn restore_state(state: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let id = state.split('[').next().unwrap_or(state);
+    if !matches!(id, "baf2:sky_tap" | "baf2:crystal_vat") || state.contains("facing=") {
+        return Cow::Borrowed(state);
+    }
+    if let Some(prefix) = state.strip_suffix(']') {
+        Cow::Owned(format!("{prefix},facing=east]"))
+    } else {
+        Cow::Owned(format!("{id}[activity=idle,facing=east]"))
+    }
+}
+
+#[test]
+fn directional_migration_preserves_old_outputs_and_new_rotations() {
+    for id in ["baf2:sky_tap", "baf2:crystal_vat"] {
+        assert_eq!(restore_state(id), format!("{id}[activity=idle,facing=east]"));
+        let old = format!("{id}[activity=running]");
+        let fixed = restore_state(&old);
+        assert_eq!(fixed, format!("{id}[activity=running,facing=east]"));
+        assert_eq!(restore_state(&fixed), fixed);
+        for side in ["north", "east", "south", "west"] {
+            let state = format!("{id}[activity=idle,facing={side}]");
+            assert_eq!(restore_state(&state), state);
+        }
+    }
+    assert_eq!(restore_state("baf2:star_forge"), "baf2:star_forge");
+}
+
 /// Converts a slice of relative `VoxelRun`s into a `BlockEdit` translated to `slot`.
 pub fn build_restore_block_edit(
     host: &dyn ServerHost,
@@ -797,7 +860,7 @@ pub fn build_restore_block_edit(
         };
         let mapped_idx = if let Some(&idx) = remap.get(&r.block_idx) {
             idx
-        } else if let Some(state) = host.block_state_id(state_str) {
+        } else if let Some(state) = host.block_state_id(&restore_state(state_str)) {
             let idx = palette.len() as u32;
             palette.push(state);
             remap.insert(r.block_idx, idx);
@@ -862,21 +925,24 @@ pub fn build_fresh_starter_snapshot() -> IslandVoxelSnapshot {
     const STARTER_TREE_HEIGHT: i32 = 4;
 
     let mut palette: Vec<String> = Vec::new();
-    let mut pal_idx: HashMap<&'static str, u16> = HashMap::new();
+    let mut pal_idx: HashMap<String, u16> = HashMap::new();
     let mut blocks: BTreeMap<(i16, i16, i16), u16> = BTreeMap::new();
 
-    let mut set = |dx: i32, y: i32, dz: i32, state: &'static str| {
+    let mut set = |dx: i32, y: i32, dz: i32, state: &str| {
         if !(ISLAND_CELL_MIN_OFFSET..=ISLAND_CELL_MAX_OFFSET).contains(&dx)
             || !(ISLAND_CELL_MIN_OFFSET..=ISLAND_CELL_MAX_OFFSET).contains(&dz)
             || !(ISLAND_BUILD_MIN_Y..=ISLAND_BUILD_MAX_Y).contains(&y)
         {
             return;
         }
-        let pi = *pal_idx.entry(state).or_insert_with(|| {
+        let pi = if let Some(&idx) = pal_idx.get(state) {
+            idx
+        } else {
             let idx = palette.len() as u16;
             palette.push(state.to_owned());
+            pal_idx.insert(state.to_owned(), idx);
             idx
-        });
+        };
         blocks.insert((dx as i16, dz as i16, y as i16), pi);
     };
 
@@ -931,11 +997,13 @@ pub fn build_fresh_starter_snapshot() -> IslandVoxelSnapshot {
         set(x, oy + 2, z, "minecraft:lantern");
     }
 
-    // Authentic 0% starter elements (zero pre-built machines!)
-    set(0, oy + 1, 0, "baf2:homestead_core");
-    set(-2, oy + 1, -2, "minecraft:crafting_table");
-    set(-1, oy + 1, -2, "minecraft:chest");
-    set(2, oy + 1, -2, "baf2:drop_pad");
+    // Authentic 0% starter elements (zero pre-built machines!) + dedicated T1 Core inlaid 3x3 plinth
+    for ([dx, dy, dz], state) in crate::world_gen::core_monument_layout(1) {
+        set(dx, oy + dy, dz, &state);
+    }
+    set(-4, oy + 1, -5, "minecraft:crafting_table");
+    set(-3, oy + 1, -5, "minecraft:chest[facing=south,type=single,waterlogged=false]");
+    set(7, oy + 1, 0, "baf2:drop_pad");
 
     // 3 starter infinite deposits: Stone, Coal and Iron. Copper arrives with Core T2.
     set(-5, oy, 2, "baf2:stone_deposit");
@@ -1355,12 +1423,7 @@ impl IslandLoadJob {
                     i32::from(saved.y),
                     az + i32::from(saved.dz),
                 ];
-                if let Some(be) = host.block_entity(level, pos)
-                    && let Ok((Tag::Compound(compound), _)) =
-                        Tag::from_network_bytes(&saved.nbt_bytes, None)
-                {
-                    let _ = be.replace_data(host, compound);
-                }
+                restore_block_entity(host, level, pos, saved);
                 self.spawn_be_cursor += 1;
                 if start.elapsed() >= IO_TICK_BUDGET {
                     return false;
@@ -1499,12 +1562,7 @@ impl IslandLoadJob {
                     i32::from(saved.y),
                     az + i32::from(saved.dz),
                 ];
-                if let Some(be) = host.block_entity(level, pos)
-                    && let Ok((Tag::Compound(compound), _)) =
-                        Tag::from_network_bytes(&saved.nbt_bytes, None)
-                {
-                    let _ = be.replace_data(host, compound);
-                }
+                restore_block_entity(host, level, pos, saved);
                 self.outer_be_cursor += 1;
                 if start.elapsed() >= IO_TICK_BUDGET {
                     return false;
@@ -1825,6 +1883,19 @@ mod tests {
         for deposit in ["baf2:stone_deposit", "baf2:coal_deposit", "baf2:iron_deposit"] {
             assert_eq!(count(&|s| s == deposit), 1, "{deposit}");
         }
+        // Starter workbench, chest (facing south) and Drop Pad stand cleanly on the plaza rim away from the Core 3x3
+        let block_at = |dx: i16, y: i16, dz: i16| -> Option<&str> {
+            snap.runs
+                .iter()
+                .find(|r| r.dx == dx && r.dz == dz && y >= r.y && y < r.y + r.height as i16)
+                .map(|r| snap.palette[usize::from(r.block_idx)].as_str())
+        };
+        assert_eq!(block_at(-4, 65, -5), Some("minecraft:crafting_table"));
+        assert_eq!(
+            block_at(-3, 65, -5),
+            Some("minecraft:chest[facing=south,type=single,waterlogged=false]")
+        );
+        assert_eq!(block_at(7, 65, 0), Some("baf2:drop_pad"));
         // Copper comes with Core T2; wheat grows wild in the Wilds.
         assert_eq!(count(&|s| s.ends_with("_deposit")), 3);
         for absent in ["wheat", "farmland", "minecraft:water", "copper"] {

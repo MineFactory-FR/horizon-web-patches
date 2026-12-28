@@ -222,29 +222,18 @@ impl Baf2Engine {
             return Flow::Continue;
         };
         if event.kind.contains("ender_chest") {
-            if self.staff.is_quarantined_staff(event.player) {
-                event.cancelled = true;
-                let _ = player.tell(
-                    host,
-                    Text::literal("[Staff] Ender Chest désactivé en mode /staff ou Admin Lab."),
-                );
-                return Flow::Cancel;
-            }
-            let in_combat = self
-                .runtime
-                .lock()
-                .map(|rt| rt.pvp_combat_remaining_secs(event.player) > 0)
-                .unwrap_or(false);
-            if in_combat {
-                event.cancelled = true;
-                if let Some(level) = host.level(DIM_ISLANDS) {
-                    let mut rt = self.runtime.lock().unwrap();
-                    set_toast(&mut rt, event.player, "Ender Chest verrouillé en combat PvP !");
-                    push_hud_sync(host, level, &mut rt, player);
-                }
-                return Flow::Cancel;
-            }
-            return Flow::Continue;
+            // P1-10: Ender Chests share a single per-player vanilla inventory across all island
+            // profiles, allowing cross-profile item smuggling. Block fail-closed in survival!
+            event.cancelled = true;
+            let _ = player.tell(
+                host,
+                Text::literal(if self.staff.is_quarantined_staff(event.player) {
+                    "[Staff] Ender Chest désactivé en mode /staff ou Admin Lab."
+                } else {
+                    "[Minefactory] L'Ender Chest est désactivé pour préserver l'isolation entre profils d'îles — utilisez les Silos de stockage ou le Pocket Terminal."
+                }),
+            );
+            return Flow::Cancel;
         }
         if let Some(pos) = event.pos
             && let Some(level) = EntityRef::from(player).level(&*host)

@@ -2,6 +2,25 @@
 
 use super::*;
 
+fn reactor_has_room(st: &reactor::ReactorState, capacity: u32, waste_cap: u32) -> bool {
+    st.complete && (st.water_stored < capacity
+        || (st.running && st.power_pct > 0 && st.fuel_pellets > 0 && st.waste_stored < waste_cap))
+}
+
+/// A receiving reactor can take cryo directly or via a line without a tank.
+fn has_cryo_outlet(
+    direct_port: bool,
+    lines: &[u32],
+    info: &HashMap<u32, FluidNodeInfo>,
+    reactor_lines: &HashSet<u32>,
+) -> bool {
+    direct_port || lines.iter().any(|id| {
+        info.get(id).is_some_and(|line| {
+            line.fluid_kind == 2 && (line.stored < line.cap || reactor_lines.contains(id))
+        })
+    })
+}
+
 pub(crate) fn is_fluid_conduit(block_id: &str) -> bool {
     matches!(block_id, "baf2:fluid_pipe" | "baf2:fluid_tank")
 }
@@ -108,6 +127,8 @@ pub(crate) fn recompute_fluid_networks(
     rt.watered.clear();
     rt.fluid_state.clear();
     rt.fluid_networks.clear();
+    rt.live.mixers_blocked.clear();
+    rt.live.mixers_full_reactor.clear();
     {
         let machines = &rt.machines;
         rt.live.retain(|p| machines.contains_key(p));
@@ -137,26 +158,48 @@ pub(crate) fn recompute_fluid_networks(
         let powered = !rt.live.makers_unpowered.contains(&pos);
         maker_rate.insert(pos, if powered { rate } else { 0 });
     }
-    // P0-09: Only a coolant port belonging to an actually FORMED reactor (`det.valid`) counts as
-    // a reactor coolant line — an isolated `reactor_port` placed next to a pump can NEVER turn a
-    // water network into 0 W/s free power!
+    // P0-09 + P0-17: Only a coolant port belonging to an actually FORMED reactor (`det.valid`)
+    // counts as a reactor coolant line, reusing `rt.reactor_detect_cache` (TTL 2s) instead of
+    // rescanning every reactor multiblock from scratch at 1 Hz.
+    let mut receiving_ports = HashSet::new();
+    let mut receiving_lines = HashSet::new();
     let mut formed_coolant_ports: HashSet<[i32; 3]> = HashSet::new();
     {
-        let reader = reactor::WorldBlockReader {
-            host: &*host,
-            level,
-            port_modes: &rt.persisted.reactor_port_modes,
-        };
-        for (&anchor, st) in &rt.persisted.reactors {
-            if !st.complete {
-                continue;
-            }
-            if let Some(det) = reactor::detect_multiblock(&reader, anchor)
-                && det.valid
+        let tick = rt.tick;
+        let reactor_anchors: Vec<([i32; 3], bool, u32, u32)> = rt
+            .persisted
+            .reactors
+            .iter()
+            .filter(|(_, st)| st.complete)
+            .map(|(&anchor, st)| (anchor, st.complete, st.water_stored, st.waste_stored))
+            .collect();
+        for (anchor, _, _, _) in reactor_anchors {
+            let det_opt = if let Some((cached_tick, cached_det)) =
+                rt.reactor_detect_cache.get(&anchor)
+                && tick.saturating_sub(*cached_tick) < 40
             {
-                for port in det.ports {
+                cached_det.clone()
+            } else {
+                let reader = reactor::WorldBlockReader {
+                    host: &*host,
+                    level,
+                    port_modes: &rt.persisted.reactor_port_modes,
+                };
+                let d = reactor::detect_multiblock(&reader, anchor);
+                rt.reactor_detect_cache.insert(anchor, (tick, d.clone()));
+                d
+            };
+            if let Some(det) = det_opt
+                && det.valid
+                && let Some(st) = rt.persisted.reactors.get(&anchor)
+            {
+                let accepting = reactor_has_room(st, det.internal_water_cap(), det.waste_cap());
+                for port in &det.ports {
                     if port.mode % 4 == 2 {
                         formed_coolant_ports.insert(port.pos);
+                        if accepting {
+                            receiving_ports.insert(port.pos);
+                        }
                     }
                 }
             }
@@ -202,6 +245,9 @@ pub(crate) fn recompute_fluid_networks(
                         maker_net.entry(n).or_insert(cid);
                     } else if is_coolant_port(n) {
                         reactor_lines.insert(cid);
+                        if receiving_ports.contains(&n) {
+                            receiving_lines.insert(cid);
+                        }
                     }
                 }
             }
@@ -224,6 +270,7 @@ pub(crate) fn recompute_fluid_networks(
     // 3. Coolant Mixers with water at hand turn the line in front of them to Cryo, as long as that
     // line has no water maker of its own (blue Water lines stay apart from cyan Cryo ones).
     let mut comp_cryo_mixers: HashMap<u32, u32> = HashMap::new();
+    let mut mixer_outlets = HashMap::new();
     let mut mixer_active: HashMap<[i32; 3], bool> = HashMap::new();
     let mixer_positions: Vec<[i32; 3]> = rt
         .machines
@@ -261,9 +308,10 @@ pub(crate) fn recompute_fluid_networks(
         // P0-09: Deduplicate network IDs per Coolant Mixer so wrapping 5 pipes around 1 mixer
         // NEVER multiplies its Cryo output by 5x!
         dedup_network_ids(&mut lines);
-        for cid in lines {
+        for &cid in &lines {
             *comp_cryo_mixers.entry(cid).or_insert(0) += flow;
         }
+        mixer_outlets.insert(mpos, lines);
     }
 
     // 4. Fluid, supply and stock of each component, before anyone draws from it
@@ -413,16 +461,24 @@ pub(crate) fn recompute_fluid_networks(
                     rt.watered.insert(pos);
                 }
                 let mult = recipes::coupler_divisor_and_power(machine_ops::coupler_level_at(rt, pos)).0;
-                let facing = level
-                    .block_property(&*host, pos, "facing")
-                    .unwrap_or_else(|| "north".to_owned());
-                let fwd = facing_delta(&facing);
-                let front_pos = [pos[0] + fwd[0], pos[1] + fwd[1], pos[2] + fwd[2]];
-                let line = border_guard::same_slot_xz(pos, front_pos)
-                    .then(|| comp_of.get(&front_pos).and_then(|cid| comp_info.get(cid)).copied())
-                    .flatten()
-                    .filter(|i| i.fluid_kind == 2)
-                    .unwrap_or_default();
+                // Use exactly the connections which received production above,
+                // including the lateral fallback when the front is not connected.
+                let lines = mixer_outlets.get(&pos).map(Vec::as_slice).unwrap_or_default();
+                let direct = same_island_sides(pos).any(|p| receiving_ports.contains(&p));
+                if active && !has_cryo_outlet(direct, lines, &comp_info, &receiving_lines) {
+                    rt.live.mixers_blocked.insert(pos);
+                    if same_island_sides(pos).any(is_coolant_port)
+                        || lines.iter().any(|id| rt.live.reactor_lines.contains(id))
+                    {
+                        rt.live.mixers_full_reactor.insert(pos);
+                    }
+                }
+                // A single outlet is unambiguous. Multiple independent networks
+                // keep separate balances and must not be assigned a shared id.
+                let line = match lines {
+                    [id] => comp_info.get(id).copied().unwrap_or_default(),
+                    _ => FluidNodeInfo::default(),
+                };
                 let running = active && rt.live.mixers_running.contains(&pos);
                 rt.fluid_state.insert(pos, FluidNodeInfo {
                     fluid_kind: if active { 2 } else { 0 },
@@ -702,6 +758,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reactor_only_accepts_cryo_with_room_or_actual_demand() {
+        let mut st = reactor::ReactorState::default();
+        assert!(!reactor_has_room(&st, 45500, 17));
+        st.complete = true;
+        assert!(reactor_has_room(&st, 45500, 17));
+        st.water_stored = 45500;
+        assert!(!reactor_has_room(&st, 45500, 17));
+        st.running = true;
+        assert!(!reactor_has_room(&st, 45500, 17));
+        st.fuel_pellets = 2;
+        assert!(reactor_has_room(&st, 45500, 17));
+        st.power_pct = 0;
+        assert!(!reactor_has_room(&st, 45500, 17));
+        st.power_pct = 30;
+        st.waste_stored = 17;
+        assert!(!reactor_has_room(&st, 45500, 17));
+    }
+
+    #[test]
+    fn cryo_needs_storage_or_a_formed_reactor() {
+        let water = FluidNodeInfo { fluid_kind: 1, cap: 2000, ..Default::default() };
+        let full = FluidNodeInfo { fluid_kind: 2, stored: 2000, cap: 2000, ..Default::default() };
+        let open = FluidNodeInfo { stored: 1999, ..full };
+        let pipe = FluidNodeInfo { fluid_kind: 2, ..Default::default() };
+        let lines = HashMap::from([(1, water), (2, full), (3, open), (4, pipe)]);
+        let no_ports = HashSet::new();
+        for ids in [&[][..], &[1], &[2], &[4], &[99], &[2, 4], &[4, 2]] {
+            assert!(!has_cryo_outlet(false, ids, &lines, &no_ports));
+        }
+        for ids in [&[3][..], &[2, 3], &[3, 2]] {
+            assert!(has_cryo_outlet(false, ids, &lines, &no_ports));
+        }
+        assert!(has_cryo_outlet(true, &[], &lines, &no_ports));
+        let reactors = HashSet::from([2, 4]);
+        assert!(has_cryo_outlet(false, &[2], &lines, &reactors));
+        assert!(has_cryo_outlet(false, &[4], &lines, &reactors));
+        assert!(!has_cryo_outlet(false, &[1], &lines, &reactors));
+    }
+
+    #[test]
     fn dedup_network_ids_prevents_five_pipe_cryo_multiplier_exploit() {
         // One Coolant Mixer surrounded by 5 pipes of the same network id=7 must count network 7 ONCE.
         let mut lines = vec![7, 7, 7, 7, 7];
@@ -714,4 +810,3 @@ mod tests {
         assert_eq!(multi, vec![4, 9]);
     }
 }
-

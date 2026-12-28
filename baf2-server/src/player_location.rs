@@ -53,6 +53,13 @@ const CHECKPOINT_MIN_ROT_DEG: f32 = 5.0;
 /// Deferred login restore queued when the target island or Wilds dimension is still opening/loading.
 #[derive(Clone, Debug)]
 pub enum PendingPlayerRestore {
+    ActiveHome {
+        island_id: String,
+        slot: SlotCoord,
+        target: [f64; 3],
+        rot: [f32; 2],
+        queued_tick: u64,
+    },
     HomeIsland {
         island_id: String,
         rel_x: f64,
@@ -229,6 +236,21 @@ pub fn location_changed_meaningfully(prev: &PlayerLastLocation, next: &PlayerLas
     let dyaw = (next.rot[0] - prev.rot[0]).abs();
     let dpitch = (next.rot[1] - prev.rot[1]).abs();
     dyaw >= CHECKPOINT_MIN_ROT_DEG || dpitch >= CHECKPOINT_MIN_ROT_DEG
+}
+
+/// Do not move a player who has already walked away from the fallback spawn.
+pub fn still_at_home_spawn(pos: [f64; 3], spawn: [f64; 3]) -> bool {
+    pos.iter().zip(spawn).all(|(&x, y)| (x - y).abs() <= 0.25)
+}
+
+#[test]
+fn active_home_restore_stops_after_player_movement() {
+    let origin = [0.5, 65.0, 4.5];
+    assert!(still_at_home_spawn(origin, origin));
+    assert!(still_at_home_spawn([0.49, 65.0, 4.5], origin));
+    assert!(!still_at_home_spawn([0.5, 65.0, 4.8], origin));
+    assert!(!still_at_home_spawn([0.5, 66.0, 4.5], origin));
+    assert!(!still_at_home_spawn([f64::NAN, 65.0, 4.5], origin));
 }
 
 /// Returns whether `block_id` can harm or trap a player if spawned inside or directly atop it.

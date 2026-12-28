@@ -8,7 +8,7 @@ use crate::{
     FactoryRuntime, border_guard, emit_from_machine, native_slots, recipes, record_quest_event_at,
 };
 use horizon_baf2_proto::{BlockCategory, QuestEvent, classify_block};
-use mod_api::{Host, LevelRef, ServerHost};
+use mod_api::{Host, HostTransaction, LevelRef, ServerHost};
 use std::collections::{HashMap, HashSet};
 
 /// Ticks between two runs of the machine loop.
@@ -51,6 +51,10 @@ pub(crate) struct MachineLive {
     pub makers_unpowered: HashSet<[i32; 3]>,
     /// Coolant Mixers making Cryo.
     pub mixers_running: HashSet<[i32; 3]>,
+    /// Water-fed mixers for which no outlet can receive Cryo.
+    pub mixers_blocked: HashSet<[i32; 3]>,
+    /// Blocked because every connected reactor has a full, idle internal buffer.
+    pub mixers_full_reactor: HashSet<[i32; 3]>,
     /// Fluid networks that touch a Reactor Port.
     pub reactor_lines: HashSet<u32>,
     /// Night on the islands: Solar Panels give half.
@@ -73,6 +77,8 @@ impl MachineLive {
         self.makers_busy.retain(|p| keep(p));
         self.makers_unpowered.retain(|p| keep(p));
         self.mixers_running.retain(|p| keep(p));
+        self.mixers_blocked.retain(|p| keep(p));
+        self.mixers_full_reactor.retain(|p| keep(p));
     }
 }
 
@@ -140,24 +146,56 @@ pub(crate) fn flush_output(
     block_id: &str,
     out: Option<[i32; 3]>,
 ) {
-    let into_storage = out
-        .and_then(|out| level.block(&*host, out))
-        .is_some_and(|block| recipes::is_storage_block(&block.id(&*host)));
-    for _ in 0..if into_storage { STORAGE_FLUSH } else { 1 } {
-        let waiting = native_slots::peek_first_output(&*host, level, pos, block_id);
-        let (Some(out), Some((item, _))) = (out, waiting) else {
-            break;
+    send_stock(host, level, rt, pos, block_id, out, None);
+}
+
+/// Check the lane before writing anything on a jammed line. Other destinations
+/// can reject the transfer, in which case the host rolls back the source debit.
+fn send_stock(
+    host: &mut dyn ServerHost,
+    level: LevelRef,
+    rt: &mut FactoryRuntime,
+    pos: [i32; 3],
+    block_id: &str,
+    out: Option<[i32; 3]>,
+    produced: Option<u32>,
+) {
+    rt.live.pending_outputs.remove(&pos);
+    let Some(dst) = out else { return };
+    let Some((first, _)) = native_slots::peek_first_output(&*host, level, pos, block_id) else {
+        return;
+    };
+    let Some(block) = level.block(&*host, dst) else { return };
+    let id = block.id(&*host);
+    if recipes::is_belt_block(&id) {
+        let Some(facing) = level.block_property(&*host, dst, "facing") else {
+            return;
         };
-        if !emit_from_machine(host, level, rt, out, &item)
-            || native_slots::try_pull_one_output(host, level, pos, block_id).is_none()
-        {
-            break;
+        // One normal insertion uses the entry gap. A second item must wait for movement.
+        rt.belts.insert_after(dst, &first, &facing, || {
+            native_slots::try_pull_one_output(host, level, pos, block_id).is_some()
+        });
+    } else {
+        if !recipes::is_storage_block(&id) && !id.starts_with("baf2:") {
+            return;
+        }
+        let limit = produced.unwrap_or(if recipes::is_storage_block(&id) {
+            STORAGE_FLUSH
+        } else {
+            1
+        });
+        for _ in 0..limit {
+            let sent = host.transaction(|host, _| {
+                let item = native_slots::try_pull_one_output(host, level, pos, block_id).ok_or(())?;
+                emit_from_machine(host, level, rt, dst, &item).then_some(()).ok_or(())
+            });
+            if sent.is_err() {
+                break;
+            }
         }
     }
-    if out.is_some() && native_slots::peek_first_output(&*host, level, pos, block_id).is_some() {
+    if native_slots::peek_first_output(&*host, level, pos, block_id).is_some() {
         rt.live.pending_outputs.insert(pos);
-    } else {
-        rt.live.pending_outputs.remove(&pos);
     }
 }
 
@@ -183,18 +221,10 @@ fn takes_from_loader(host: &dyn Host, level: LevelRef, pos: [i32; 3], from: [i32
             .block_property(host, pos, "facing")
             .is_none_or(|facing| front_of(pos, &facing) != Some(from));
     }
-    let is_fed = native_slots::slot_layout(&id)
-        .is_some_and(|slots| !slots.inputs.is_empty() || slots.fuel.is_some());
-    recipes::is_storage_block(&id)
-        || matches!(
-            id.as_str(),
-            "baf2:homestead_core"
-                | "baf2:star_forge"
-                | "baf2:forge_hopper"
-                | "baf2:collider"
-                | "baf2:reactor_port"
-        )
-        || (is_fed && !unloads_into(host, level, pos, from))
+    let Some(dir) = crate::dir_between(from, pos) else {
+        return false;
+    };
+    crate::core_links::accepts(host, level, pos, dir) && !unloads_into(host, level, pos, from)
 }
 
 /// The way a Loader against the output of a machine must face to carry its products away, or `None`
@@ -366,7 +396,7 @@ pub(crate) fn pass_spare_fuel(
     let Some(fuel_slot) = native_slots::slot_layout(block_id).and_then(|lay| lay.fuel) else {
         return;
     };
-    let Some((fuel, count)) = native_slots::read_slot(&*host, level, pos, fuel_slot) else {
+    let Some((fuel, count)) = native_slots::plain_slot(&*host, level, pos, fuel_slot) else {
         return;
     };
     if count <= recipes::FUEL_KEEP {
@@ -381,8 +411,13 @@ pub(crate) fn pass_spare_fuel(
         && recipes::processor_recipe(&next_id, &fuel, None, false, tier_at(rt, next)).is_none()
         && native_slots::read_fuel_slot(&*host, level, next, &next_id)
             .is_none_or(|(held, held_count)| held == fuel && held_count < recipes::FUEL_KEEP);
-    if wanted && emit_from_machine(host, level, rt, out, &fuel) {
-        native_slots::write_slot(host, level, pos, fuel_slot, Some((&fuel, count - 1)));
+    if wanted {
+        let _ = host.transaction(|host, _| {
+            if !native_slots::write_slot(host, level, pos, fuel_slot, Some((&fuel, count - 1))) {
+                return Err(());
+            }
+            emit_from_machine(host, level, rt, out, &fuel).then_some(()).ok_or(())
+        });
     }
 }
 
@@ -428,6 +463,12 @@ pub(crate) fn idle_reason(
     if classify_block(block_id) != BlockCategory::Processor {
         return None;
     }
+    if block_id == "baf2:coolant_mixer" {
+        if input != "baf2:biomass" {
+            return Some("Needs Biomass. Cryo flows through pipes.".into());
+        }
+        return (island_power < 1.0).then(|| "No Island Power".into());
+    }
     let Some((out, count, _, power_per_op)) = product_of(rt, pos, block_id, input, true, rt.tick) else {
         return Some("Can't process this item".into());
     };
@@ -435,8 +476,7 @@ pub(crate) fn idle_reason(
     if held < need {
         return Some(format!("Needs {need} of this item"));
     }
-    // A Coolant Mixer has no product slot: what it makes goes into the pipes.
-    if block_id != "baf2:coolant_mixer" && !has_room(out, count) {
+    if !has_room(out, count) {
         return Some("Output full".into());
     }
     (power_per_op > 0 && island_power < 1.0).then(|| "No Island Power".into())
@@ -480,6 +520,17 @@ fn next_op(
     native_slots::outputs_can_accept(host, level, pos, block_id, &op.out.0, op.out.1).then_some(op).ok_or(Activity::OutputFull)
 }
 
+/// Only a recipe with a possible bonus needs a draw. Reuse it even on a miss.
+fn cycle_bonus(
+    seed: &mut Option<u64>,
+    block_id: &str,
+    input: &str,
+    draw: impl FnOnce() -> u64,
+) -> Option<&'static str> {
+    let (id, percent) = recipes::processor_bonus_drop(block_id, input)?;
+    (recipes::percent_roll(*seed.get_or_insert_with(draw)) < percent).then_some(id)
+}
+
 /// Runs a processor (Crusher, Smelter, Press, Assembler, Recycler...) for one step. Returns the
 /// power it drew, `island_power` being what the island holds.
 #[allow(clippy::too_many_arguments)]
@@ -501,14 +552,16 @@ pub(crate) fn run_processor(
 
     // Coal Shift-clicked into the input slot of a burner slides over to its fuel slot.
     if burns
-        && let Some((item, count)) = native_slots::read_slot(&*host, level, pos, 0)
+        && let Some((item, count)) = native_slots::plain_slot(&*host, level, pos, 0)
         && matches!(item.as_str(), "minecraft:coal" | "minecraft:charcoal")
     {
-        let moved = native_slots::push_into_range(host, level, pos, 1..2, &item, count);
-        if moved > 0 {
+        let _ = host.transaction(|host, _| {
+            let moved = native_slots::push_into_range(host, level, pos, 1..2, &item, count);
             let left = count - moved;
-            native_slots::write_slot(host, level, pos, 0, (left > 0).then_some((&item, left)));
-        }
+            (moved > 0 && native_slots::write_slot(host, level, pos, 0, (left > 0).then_some((&item, left))))
+                .then_some(())
+                .ok_or(())
+        });
     }
 
     // A draw is made once per operation, not once per step.
@@ -529,12 +582,17 @@ pub(crate) fn run_processor(
         }
     }
 
+    let paid = rt
+        .persisted
+        .machine_slots
+        .get(&pos)
+        .is_some_and(|m| m.progress >= first.base_ticks);
     let mut drawn = 0.0;
-    if burns {
+    if !paid && burns {
         if !burn_step(host, level, rt, pos, block_id) {
             return (0.0, Activity::NoInput);
         }
-    } else {
+    } else if !paid {
         drawn = if coupler > 0 {
             coupler_power * 0.5
         } else {
@@ -545,7 +603,7 @@ pub(crate) fn run_processor(
         }
     }
 
-    {
+    if !paid {
         let m = rt.persisted.machine_slots.entry(pos).or_default();
         m.max_progress = first.base_ticks;
         m.progress += STEP_TICKS * speed;
@@ -553,25 +611,33 @@ pub(crate) fn run_processor(
     // A Nova Coupler finishes two bars in one step.
     let mut op = Some(first);
     let mut rank = 0u32;
+    let mut final_activity = Activity::Running;
     while let Some(cur) = op.take() {
         let m = rt.persisted.machine_slots.entry(pos).or_default();
         if m.progress < cur.base_ticks {
             break;
         }
+        let input = cur.takes.first().map_or("", |(item, _)| item.as_str());
+        let bonus = cycle_bonus(&mut m.cycle_seed, block_id, input, || draw_seed(tick, pos, rank + 1));
+        if !native_slots::finish_cycle(host, level, pos, block_id, &cur.takes, (&cur.out.0, cur.out.1), bonus) {
+            // Keep the paid progress and the draw. Retry without charging or rolling again.
+            rt.dirty = true;
+            return (drawn, Activity::OutputFull);
+        }
+        m.cycle_seed = None;
         m.progress -= cur.base_ticks;
         rank += 1;
-        for (item, need) in &cur.takes {
-            let _ = native_slots::consume_from_inputs(host, level, pos, block_id, item, *need);
-        }
-        give_output(host, level, rt, pos, block_id, out, (&cur.out.0, cur.out.1));
+        send_stock(
+            host,
+            level,
+            rt,
+            pos,
+            block_id,
+            out,
+            Some(cur.out.1 + u32::from(bonus.is_some())),
+        );
         if block_id == "baf2:synthesizer" {
             record_quest_event_at(rt, pos, QuestEvent::PlantSynthesized);
-        }
-        let input = cur.takes.first().map_or("", |(item, _)| item.as_str());
-        if let Some((bonus, percent)) = recipes::processor_bonus_drop(block_id, input)
-            && recipes::percent_roll(draw_seed(tick, pos, rank)) < percent
-        {
-            give_output(host, level, rt, pos, block_id, out, (bonus, 1));
         }
         if block_id == "baf2:recycler" {
             rt.live.seeds.insert(pos, draw_seed(tick, pos, rank));
@@ -584,12 +650,15 @@ pub(crate) fn run_processor(
             }
         }
         rt.dirty = true;
-        op = next_op(&*host, level, rt, pos, block_id, tick).ok();
-        if op.is_none() {
-            rt.persisted.machine_slots.entry(pos).or_default().progress = 0;
+        match next_op(&*host, level, rt, pos, block_id, tick) {
+            Ok(next) => op = Some(next),
+            Err(reason) => {
+                rt.persisted.machine_slots.entry(pos).or_default().progress = 0;
+                final_activity = reason;
+            }
         }
     }
-    (drawn, Activity::Running)
+    (drawn, final_activity)
 }
 
 /// Runs a drill for one step and returns the power it drew. A drill with a full output spends
@@ -772,16 +841,14 @@ pub(crate) fn run_coolant_mixer(
 ) -> (f64, Activity) {
     const ID: &str = "baf2:coolant_mixer";
     let (speed, _) = recipes::coupler_divisor_and_power(coupler_level_at(rt, pos));
-    let line = rt.fluid_state.get(&pos).copied().unwrap_or_default();
-    let tanks_full =
-        line.cap > 0 && line.stored >= line.cap && !rt.live.reactor_lines.contains(&line.network_id);
-    let ready = !tanks_full
+    let output_blocked = rt.live.mixers_blocked.contains(&pos);
+    let ready = !output_blocked
         && rt.watered.contains(&pos)
         && native_slots::count_in_inputs(&*host, level, pos, ID, "baf2:biomass") > 0;
     if !ready {
         rt.live.water_want.remove(&pos);
         rt.live.mixers_running.remove(&pos);
-        return (0.0, if tanks_full { Activity::OutputFull } else { Activity::NoInput });
+        return (0.0, if output_blocked { Activity::OutputFull } else { Activity::NoInput });
     }
     rt.live.water_want.insert(pos, recipes::MIXER_WATER_PER_S * speed);
     let drawn = recipes::MIXER_POWER_PER_S * 0.5 * f64::from(speed);
@@ -791,7 +858,15 @@ pub(crate) fn run_coolant_mixer(
     }
     rt.live.mixers_running.insert(pos);
     if advance(rt, pos, recipes::MIXER_OP_TICKS, STEP_TICKS * speed) {
-        let _ = native_slots::consume_from_inputs(host, level, pos, ID, "baf2:biomass", 1);
+        if !native_slots::consume_from_inputs(host, level, pos, ID, "baf2:biomass", 1) {
+            rt.live.mixers_running.remove(&pos);
+            let m = rt.persisted.machine_slots.entry(pos).or_default();
+            m.progress = m
+                .progress
+                .saturating_add(recipes::MIXER_OP_TICKS)
+                .saturating_sub(STEP_TICKS * speed);
+            return (0.0, Activity::NoInput);
+        }
         rt.dirty = true;
     }
     (drawn, Activity::Running)
@@ -807,6 +882,33 @@ pub(crate) fn front_of(pos: [i32; 3], facing: &str) -> Option<[i32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_machines_load_and_blocked_bonus_draws_survive_reload() {
+        let old = serde_json::to_string(&crate::MachineSlots::default()).unwrap();
+        assert!(!old.contains("cycle_seed"));
+        for machine in ["baf2:crusher", "baf2:shatter_mill"] {
+            for input in ["minecraft:raw_copper", "minecraft:raw_iron"] {
+                let (extra, percent) = recipes::processor_bonus_drop(machine, input).unwrap();
+                for wins in [true, false] {
+                    let mut slots: crate::MachineSlots = serde_json::from_str(&old).unwrap();
+                    let seed = (0..10000)
+                        .find(|&n| (recipes::percent_roll(n) < percent) == wins)
+                        .unwrap();
+                    let bonus = cycle_bonus(&mut slots.cycle_seed, machine, input, || seed);
+                    assert_eq!(bonus, wins.then_some(extra));
+                    slots.progress = 120;
+                    let encoded = serde_json::to_vec(&slots).unwrap();
+                    let mut restored: crate::MachineSlots = serde_json::from_slice(&encoded).unwrap();
+                    assert_eq!(restored.progress, 120);
+                    assert_eq!(
+                        cycle_bonus(&mut restored.cycle_seed, machine, input, || panic!("reroll")),
+                        bonus
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn water_source_demand_power_and_reactor_drive_the_same_visual_as_the_draw() {
@@ -909,6 +1011,8 @@ mod tests {
             assert_eq!(why(machine, input, 50.0, true), "", "{machine} {input}");
         }
         assert_eq!(why("baf2:coolant_mixer", "baf2:biomass", 50.0, false), "", "makes no item");
+        assert_eq!(why("baf2:coolant_mixer", "baf2:cryo_cell", 50.0, false), "Needs Biomass. Cryo flows through pipes.");
+        assert_eq!(why("baf2:coolant_mixer", "baf2:biomass", 0.0, false), "No Island Power");
         // Not processors: their slots hold a cage, a product's parts, stock.
         for (block, item) in [
             ("baf2:mob_farm", "baf2:caged_cow"),

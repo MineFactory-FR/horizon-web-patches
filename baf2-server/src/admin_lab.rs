@@ -158,6 +158,9 @@ pub const QA_SHOWROOM_BLOCKS: &[&str] = &[
     "baf2:workshop_pillar",
     "baf2:workshop_stripes",
     "baf2:workshop_vent",
+    "baf2:core_plinth",
+    "baf2:core_pylon",
+    "baf2:core_spire",
 ];
 
 /// Pre-resolved `BlockKey` palette for `AdminLabChunkGenerator`.
@@ -171,7 +174,6 @@ struct AdminLabBlockKeys {
     dirt: BlockKey,
     cyan_concrete: BlockKey,
     red_concrete: BlockKey,
-    gold_block: BlockKey,
     emerald_block: BlockKey,
     diorite_wall: BlockKey,
     deepslate_brick_wall: BlockKey,
@@ -189,15 +191,10 @@ struct AdminLabBlockKeys {
     stone_deposit: BlockKey,
     coal_deposit: BlockKey,
     iron_deposit: BlockKey,
-    showroom_blocks: Vec<BlockKey>,
 }
 
 impl AdminLabBlockKeys {
     fn from_registrar(r: &mut dyn Registrar) -> Self {
-        let showroom_blocks = QA_SHOWROOM_BLOCKS
-            .iter()
-            .map(|id| r.block_key(id))
-            .collect();
         Self {
             quartz_block: r.block_key("minecraft:quartz_block"),
             polished_deepslate: r.block_key("minecraft:polished_deepslate"),
@@ -207,7 +204,6 @@ impl AdminLabBlockKeys {
             dirt: r.block_key("minecraft:dirt"),
             cyan_concrete: r.block_key("minecraft:cyan_concrete"),
             red_concrete: r.block_key("minecraft:red_concrete"),
-            gold_block: r.block_key("minecraft:gold_block"),
             emerald_block: r.block_key("minecraft:emerald_block"),
             diorite_wall: r.block_key("minecraft:diorite_wall"),
             deepslate_brick_wall: r.block_key("minecraft:deepslate_brick_wall"),
@@ -225,7 +221,6 @@ impl AdminLabBlockKeys {
             stone_deposit: r.block_key("baf2:stone_deposit"),
             coal_deposit: r.block_key("baf2:coal_deposit"),
             iron_deposit: r.block_key("baf2:iron_deposit"),
-            showroom_blocks,
         }
     }
 }
@@ -362,20 +357,25 @@ impl ChunkGenerator for AdminLabChunkGenerator {
             }
         }
 
-        // 5. Zone 4 QA Showroom `(-256, 64, 0)` — radius 24 + all BAF2 blocks natively on quartz pedestals
-        if chunk_overlaps_rect(base_x, base_z, -280, -232, -24, 24) {
-            let gold = chunk.state(k.gold_block);
-            fill_pad_in_chunk(chunk, base_x, base_z, -256, oy, 0, 24, smooth, gold, deepslate);
-            let cols = 10i32;
-            for (idx, &bk) in k.showroom_blocks.iter().enumerate() {
-                let row = (idx as i32) / cols;
-                let col = (idx as i32) % cols;
-                let bx = -256 - 18 + col * 4;
-                let bz = -18 + row * 4;
-                if bx >= base_x && bx <= base_x + 15 && bz >= base_z && bz <= base_z + 15 {
-                    chunk.set_block([bx, oy, bz], quartz);
-                    let st = chunk.state(bk);
-                    chunk.set_block([bx, oy + 1, bz], st);
+        // 5. Zone 4 QA Complex `(-256, 64, 0)` — solid floor across the full Galerie (`39×47`) +
+        //    Nef Industrielle (`41×38`) footprint (`x ∈ [-276..-236], z ∈ [-23..+62]`) so players
+        //    never drop into void while `PendingQaComplexJob` stamps the full Émail Essentiel complex.
+        if chunk_overlaps_rect(
+            base_x,
+            base_z,
+            crate::admin_lab_qa::QA_MIN_X,
+            crate::admin_lab_qa::QA_MAX_X,
+            crate::admin_lab_qa::QA_MIN_Z,
+            crate::admin_lab_qa::QA_MAX_Z,
+        ) {
+            let min_x = crate::admin_lab_qa::QA_MIN_X.max(base_x);
+            let max_x = crate::admin_lab_qa::QA_MAX_X.min(base_x + 15);
+            let min_z = crate::admin_lab_qa::QA_MIN_Z.max(base_z);
+            let max_z = crate::admin_lab_qa::QA_MAX_Z.min(base_z + 15);
+            for x in min_x..=max_x {
+                for z in min_z..=max_z {
+                    chunk.set_block([x, oy, z], smooth);
+                    chunk.set_block([x, oy - 1, z], deepslate);
                 }
             }
         }
@@ -514,6 +514,14 @@ struct PendingCloneJob {
     requested: bool,
 }
 
+/// Ticket-backed async Zone 4 QA Complex stamping job (24 chunks around `[-256, 64, 0]`).
+struct PendingQaComplexJob {
+    notify_player: Option<u128>,
+    teleport_on_done: bool,
+    tickets: Vec<ChunkRequestTicket>,
+    requested: bool,
+}
+
 /// Queued arrival waiting for lazy-opened `baf2_engine:admin_lab` to report `is_open`.
 pub struct PendingLabArrival {
     pub uuid: u128,
@@ -522,7 +530,6 @@ pub struct PendingLabArrival {
     pub resumed: bool,
 }
 
-#[derive(Default)]
 pub struct AdminLabInner {
     pub open_requested: bool,
     pub empty_since_tick: Option<u64>,
@@ -539,9 +546,46 @@ pub struct AdminLabInner {
     pub pending_arrivals: Vec<PendingLabArrival>,
     pending_presets: Vec<PendingPresetJob>,
     pending_clones: Vec<PendingCloneJob>,
+    qa_complex_stamped: bool,
+    pending_qa_entity_purge: bool,
+    pending_qa_complex: Option<PendingQaComplexJob>,
+    pending_qa_refill: Option<u128>,
+    lab_sim: crate::admin_lab_qa::AdminLabSim,
     pub active_clones: HashMap<usize, BugCloneSlot>,
     pub guest_invites: HashMap<u128, LabGuestInvite>,
     pub eco_bench: EconomyTestBench,
+}
+
+impl Default for AdminLabInner {
+    fn default() -> Self {
+        Self {
+            open_requested: false,
+            empty_since_tick: None,
+            low_tps_streak: 0,
+            sim_paused: false,
+            sim_step_budget: 0,
+            // Zone 4 Nef showroom runs continuously day & night unless Staff toggles `/admin lab power`.
+            infinite_power: true,
+            arena_pvp_enabled: false,
+            dummy_entity_id: None,
+            dummy_damage_total: 0.0,
+            dummy_hits: 0,
+            dummy_first_hit_at: None,
+            pending_dummy_msgs: VecDeque::new(),
+            pending_arrivals: Vec::new(),
+            pending_presets: Vec::new(),
+            pending_clones: Vec::new(),
+            qa_complex_stamped: false,
+            // Purge any persisted `item_display` entities from disk on first active Lab tick.
+            pending_qa_entity_purge: true,
+            pending_qa_complex: None,
+            pending_qa_refill: None,
+            lab_sim: crate::admin_lab_qa::AdminLabSim::default(),
+            active_clones: HashMap::new(),
+            guest_invites: HashMap::new(),
+            eco_bench: EconomyTestBench::default(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -613,8 +657,90 @@ impl AdminLabRuntime {
         if let Ok(mut g) = self.inner.lock() {
             g.open_requested = true;
             g.empty_since_tick = None;
+            g.pending_qa_entity_purge = true;
         }
         false
+    }
+
+    /// Removes all belt items on `pos` inside `AdminLabSim` (interactive break/click in Zone 4).
+    pub fn clear_lab_belt_tile(&self, host: &mut dyn ServerHost, pos: [i32; 3]) -> Vec<String> {
+        let mut sim = {
+            let Ok(mut g) = self.inner.lock() else {
+                return Vec::new();
+            };
+            std::mem::take(&mut g.lab_sim)
+        };
+        let recovered = sim.belts.clear_tile(host, pos);
+        sim.machine_anim.remove(host, pos);
+        if let Ok(mut g) = self.inner.lock() {
+            g.lab_sim = sim;
+        }
+        recovered
+    }
+
+    pub fn collect_lab_belt_tile(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        player: PlayerRef,
+        pos: [i32; 3],
+    ) -> Option<usize> {
+        let mut sim = {
+            let Ok(mut g) = self.inner.lock() else {
+                return Some(0);
+            };
+            std::mem::take(&mut g.lab_sim)
+        };
+        let collected = sim.belts.collect_tile(host, level, player, pos);
+        if let Ok(mut g) = self.inner.lock() {
+            g.lab_sim = sim;
+        }
+        collected
+    }
+
+    /// Inserts an item by hand onto a belt tile inside `AdminLabSim`.
+    pub fn try_insert_lab_belt_item(
+        &self,
+        host: &mut dyn ServerHost,
+        pos: [i32; 3],
+        item_id: &str,
+        facing: &str,
+    ) -> bool {
+        let mut sim = {
+            let Ok(mut g) = self.inner.lock() else {
+                return false;
+            };
+            std::mem::take(&mut g.lab_sim)
+        };
+        let ok = sim.belts.try_insert(host, pos, item_id, facing);
+        if let Ok(mut g) = self.inner.lock() {
+            g.lab_sim = sim;
+        }
+        ok
+    }
+
+    /// Clears stale `entry_facing` curve tangents on `pos` inside `AdminLabSim` after rotation.
+    pub fn clear_lab_belt_entry_facing(&self, pos: [i32; 3]) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.lab_sim.belts.clear_tile_entry_facing(pos);
+        }
+    }
+
+    /// Purges all `minecraft:item_display` and `minecraft:block_display` entities inside `DIM_ADMIN_LAB`
+    /// before clean shutdown so no transient belt/machine displays are persisted into region files on disk.
+    pub fn purge_displays_on_shutdown(&self, host: &mut dyn ServerHost) {
+        if host.runtime_levels().is_open(DIM_ADMIN_LAB) {
+            let _ = host.commands().run_command(&format!(
+                "execute in {DIM_ADMIN_LAB} run kill @e[type=minecraft:item_display]"
+            ));
+            let _ = host.commands().run_command(&format!(
+                "execute in {DIM_ADMIN_LAB} run kill @e[type=minecraft:block_display]"
+            ));
+        }
+        if let Ok(mut g) = self.inner.lock() {
+            g.lab_sim = crate::admin_lab_qa::AdminLabSim::default();
+            g.pending_qa_entity_purge = true;
+        }
     }
 
     /// Queues lazy opening of `baf2_engine:admin_lab` and entry of `player` into `zone`.
@@ -1050,15 +1176,33 @@ impl AdminLabRuntime {
         for p in in_lab {
             let _ = self.leave_lab(host, db, staff, p);
         }
-        if let Ok(mut g) = self.inner.lock() {
+        let mut old_sim = {
+            let mut g = self.inner.lock().unwrap();
             g.guest_invites.clear();
             g.pending_arrivals.clear();
             g.pending_presets.clear();
             g.pending_clones.clear();
+            if let Some(mut job) = g.pending_qa_complex.take() {
+                for t in job.tickets.drain(..) {
+                    let _ = t.release(host);
+                }
+            }
+            g.qa_complex_stamped = false;
+            g.pending_qa_entity_purge = true;
             g.dummy_entity_id = None;
             g.open_requested = false;
             g.empty_since_tick = None;
+            std::mem::take(&mut g.lab_sim)
+        };
+        if host.runtime_levels().is_open(DIM_ADMIN_LAB) {
+            let _ = host.commands().run_command(&format!(
+                "execute in {DIM_ADMIN_LAB} run kill @e[type=minecraft:item_display]"
+            ));
+            let _ = host.commands().run_command(&format!(
+                "execute in {DIM_ADMIN_LAB} run kill @e[type=minecraft:block_display]"
+            ));
         }
+        old_sim.clear(host);
         let unloaded = if host.runtime_levels().is_open(DIM_ADMIN_LAB) {
             host.runtime_levels().unload(DIM_ADMIN_LAB).is_ok()
         } else {
@@ -1081,12 +1225,16 @@ impl AdminLabRuntime {
         let _ = host.commands().run_command(&format!(
             "execute in {DIM_ADMIN_LAB} run kill @e[type=!minecraft:player]"
         ));
-        if let Ok(mut g) = self.inner.lock() {
+        let mut old_sim = {
+            let mut g = self.inner.lock().unwrap();
             g.dummy_entity_id = None;
             g.dummy_damage_total = 0.0;
             g.dummy_hits = 0;
             g.dummy_first_hit_at = None;
-        }
+            g.pending_qa_entity_purge = true;
+            std::mem::take(&mut g.lab_sim)
+        };
+        old_sim.clear(host);
         Ok("Entités non-joueurs purgées dans l'Admin Lab.".into())
     }
 
@@ -1168,8 +1316,27 @@ impl AdminLabRuntime {
                 crate::player_location::sanitize_admin_lab_pos(pos, zone),
                 crate::player_location::sanitize_rot(rot),
             ),
-            None => (zone.spawn_pos(), [180.0, 0.0]),
+            None => (
+                zone.spawn_pos(),
+                if zone == AdminLabZone::QaShowroom {
+                    [0.0, 8.0]
+                } else {
+                    [180.0, 0.0]
+                },
+            ),
         };
+        if zone == AdminLabZone::QaShowroom
+            && let Ok(mut g) = self.inner.lock()
+            && !g.qa_complex_stamped
+            && g.pending_qa_complex.is_none()
+        {
+            g.pending_qa_complex = Some(PendingQaComplexJob {
+                notify_player: Some(player.uuid()),
+                teleport_on_done: false,
+                tickets: Vec::new(),
+                requested: false,
+            });
+        }
         let _ = EntityRef::from(player).teleport_to_level(
             host,
             DIM_ADMIN_LAB,
@@ -1458,25 +1625,38 @@ impl AdminLabRuntime {
 
         if !staff.is_in_admin_lab(player.uuid()) || crate::player_dim_id(&*host, player) != DIM_ADMIN_LAB {
             self.request_enter(host, db, staff, player, AdminLabZone::QaShowroom)?;
-            return Ok("Téléportation vers le Showroom QA (tous les blocs BAF2 sont déjà générés sur leurs piédestaux).".into());
+            return Ok("Téléportation vers le Complexe QA Zone 4 (Galerie 104 blocs + 92 items + Graine T15 + Nef 4 lignes)…".into());
         }
-        let Some(level) = host.level(DIM_ADMIN_LAB) else {
+        if host.level(DIM_ADMIN_LAB).is_none() {
             return Err("Entrez d'abord dans l'Admin Lab (/admin lab showroom).".into());
-        };
+        }
 
         match cmd.as_str() {
             "rebuild" | "build" | "" => {
-                let count = provision_qa_showroom(host, level);
-                let _ = EntityRef::from(player).teleport_to_level(
-                    host,
-                    DIM_ADMIN_LAB,
-                    AdminLabZone::QaShowroom.spawn_pos(),
-                    Some([180.0, 0.0]),
-                );
-                staff.enforce_staff_abilities(host, player);
-                Ok(format!("Showroom QA régénéré ({count} blocs BAF2 exposés)."))
+                if let Ok(mut g) = self.inner.lock() {
+                    g.empty_since_tick = None;
+                    if let Some(mut old) = g.pending_qa_complex.take() {
+                        for t in old.tickets.drain(..) {
+                            let _ = t.release(host);
+                        }
+                    }
+                    g.pending_qa_complex = Some(PendingQaComplexJob {
+                        notify_player: Some(player.uuid()),
+                        teleport_on_done: true,
+                        tickets: Vec::new(),
+                        requested: false,
+                    });
+                }
+                Ok("Régénération du Complexe QA (Galerie 104 blocs + 92 items + Graine T15 + Nef 4 lignes) en cours…".into())
             }
-            _ => Err("Actions Showroom : rebuild · sky <0..5>".into()),
+            "refill" | "restock" | "recharger" => {
+                if let Ok(mut g) = self.inner.lock() {
+                    g.empty_since_tick = None;
+                    g.pending_qa_refill = Some(player.uuid());
+                }
+                Ok("Rechargement des 4 lignes Nef et des 4 coffres catalogue (92 items) en cours…".into())
+            }
+            _ => Err("Actions Showroom : rebuild · refill · sky <0..5>".into()),
         }
     }
 
@@ -1734,7 +1914,8 @@ impl AdminLabRuntime {
         if let Ok(mut g) = self.inner.lock() {
             let busy = !g.pending_arrivals.is_empty()
                 || !g.pending_presets.is_empty()
-                || !g.pending_clones.is_empty();
+                || !g.pending_clones.is_empty()
+                || g.pending_qa_complex.is_some();
             if lab_count > 0 || busy {
                 g.empty_since_tick = None;
                 if lab_count > 0 && server_tps < ADMIN_LAB_LOW_TPS_THRESHOLD && !g.sim_paused {
@@ -1768,6 +1949,20 @@ impl AdminLabRuntime {
 
         // 6. Auto-unload after 5 min at 0 players (`0` CPU/RAM cost at rest!)
         if should_unload {
+            let _ = host.commands().run_command(&format!(
+                "execute in {DIM_ADMIN_LAB} run kill @e[type=minecraft:item_display]"
+            ));
+            let _ = host.commands().run_command(&format!(
+                "execute in {DIM_ADMIN_LAB} run kill @e[type=minecraft:block_display]"
+            ));
+            let mut old_sim = self
+                .inner
+                .lock()
+                .ok()
+                .map(|mut g| std::mem::take(&mut g.lab_sim));
+            if let Some(ref mut sim) = old_sim {
+                sim.clear(host);
+            }
             match host.runtime_levels().unload(DIM_ADMIN_LAB) {
                 Ok(()) => {
                     log::info!("baf2_engine: auto-unloaded empty Admin Lab dimension '{DIM_ADMIN_LAB}' after 5m idle");
@@ -1775,6 +1970,8 @@ impl AdminLabRuntime {
                         g.open_requested = false;
                         g.empty_since_tick = None;
                         g.dummy_entity_id = None;
+                        g.qa_complex_stamped = false;
+                        g.pending_qa_entity_purge = true;
                     }
                     if let Ok(mut sg) = staff.inner.lock() {
                         sg.lab_open = false;
@@ -1783,6 +1980,239 @@ impl AdminLabRuntime {
                 }
                 Err(e) => log::debug!("baf2_engine: Admin Lab unload deferred: {e:?}"),
             }
+        }
+    }
+
+    /// Drives the strictly isolated on-demand Zone 4 QA Complex stamping, chest refills, and
+    /// Nef Industrielle simulation strictly while `baf2_engine:admin_lab` is the active ticking
+    /// level (`0` CPU when empty or paused).
+    pub fn tick_lab_level(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        staff: &StaffRuntime,
+    ) {
+        // 1. Step ticket-backed Zone 4 QA Complex stamping while `DIM_ADMIN_LAB` is the active level!
+        self.step_pending_qa_complex(host, level, staff);
+
+        // 2. Process any queued chest refill (`Recharger 4 lignes`) while `DIM_ADMIN_LAB` is active!
+        if let Some(uid) = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pending_qa_refill.take())
+        {
+            let stocked = crate::admin_lab_qa::refill_qa_chests(host, level);
+            if let Some(p) = host.player(uid) {
+                let message = match stocked {
+                    Ok(n) => format!("[Admin Lab · Zone 4] Stocks vérifiés. 512 objets par entrée, 4 sorties vides et {n} objets au catalogue."),
+                    Err(pos) => format!("[Admin Lab · Zone 4] Recharge annulée, vérifiez le coffre en {pos:?}."),
+                };
+                let _ = p.tell(host, Text::literal(message));
+            }
+        }
+
+        let players_in_lab: Vec<(u128, [f64; 3])> = host
+            .players()
+            .server_players()
+            .into_iter()
+            .filter(|&p| crate::player_dim_id(&*host, p) == DIM_ADMIN_LAB)
+            .filter_map(|p| EntityRef::from(p).position(&*host).map(|pos| (p.uuid(), pos)))
+            .collect();
+        if players_in_lab.is_empty() {
+            return;
+        }
+        let player_positions: Vec<[f64; 3]> = players_in_lab.iter().map(|(_, p)| *p).collect();
+
+        // 2b. Purge any persisted zombie `minecraft:item_display` entities from disk strictly
+        //     while `DIM_ADMIN_LAB` is the active ticking level in place!
+        let need_purge = self
+            .inner
+            .lock()
+            .ok()
+            .is_some_and(|g| g.pending_qa_entity_purge);
+        if need_purge {
+            let mut old_sim = self
+                .inner
+                .lock()
+                .ok()
+                .map(|mut g| {
+                    g.pending_qa_entity_purge = false;
+                    std::mem::take(&mut g.lab_sim)
+                })
+                .unwrap_or_default();
+            let purged = old_sim.clear_in_level(host, level);
+            if purged > 0 {
+                log::info!(
+                    "baf2_engine: purged {purged} persisted zombie item_display(s) in Admin Lab Zone 4"
+                );
+            }
+        }
+
+        // 2c. Keep `lab_zone` accurate and auto-arm Zone 4 QA simulation whenever any Staff/guest
+        //     walks, flies, or reconnects directly inside Zone 4 bounds (even if resumed as Hub!).
+        let mut any_in_qa = false;
+        for &(uid, pos) in &players_in_lab {
+            if crate::admin_lab_qa::is_in_qa_zone(pos) {
+                any_in_qa = true;
+                if let Ok(mut sg) = staff.inner.lock()
+                    && let Some(sess) = sg.sessions.get_mut(&uid)
+                    && sess.lab_zone != Some(AdminLabZone::QaShowroom)
+                {
+                    sess.lab_zone = Some(AdminLabZone::QaShowroom);
+                }
+            }
+        }
+        if any_in_qa {
+            let need_arm = self
+                .inner
+                .lock()
+                .ok()
+                .is_some_and(|g| !g.qa_complex_stamped && g.pending_qa_complex.is_none());
+            if need_arm {
+                if crate::admin_lab_qa::all_nef_lines_ready(&*host, level) {
+                    let purged = crate::admin_lab_qa::purge_qa_belt_displays(host, level);
+                    if let Ok(mut g) = self.inner.lock() {
+                        g.qa_complex_stamped = true;
+                        g.pending_qa_entity_purge = false;
+                        g.lab_sim = crate::admin_lab_qa::AdminLabSim::default();
+                    }
+                    log::info!(
+                        "baf2_engine: auto-armed existing Admin Lab Zone 4 Nef simulation (purged {purged} stale item_display(s))"
+                    );
+                } else if let Ok(mut g) = self.inner.lock() {
+                    g.pending_qa_complex = Some(PendingQaComplexJob {
+                        notify_player: None,
+                        teleport_on_done: false,
+                        tickets: Vec::new(),
+                        requested: false,
+                    });
+                }
+            }
+        }
+
+        let (mut sim, infinite_power) = {
+            let Ok(mut g) = self.inner.lock() else {
+                return;
+            };
+            if !g.qa_complex_stamped {
+                return;
+            }
+            if g.sim_paused {
+                if g.sim_step_budget == 0 {
+                    return;
+                }
+                g.sim_step_budget -= 1;
+            }
+            (std::mem::take(&mut g.lab_sim), g.infinite_power)
+        };
+        sim.tick(host, level, &player_positions, infinite_power);
+        if let Ok(mut g) = self.inner.lock() {
+            g.lab_sim = sim;
+        }
+    }
+
+    fn step_pending_qa_complex(
+        &self,
+        host: &mut dyn ServerHost,
+        level: LevelRef,
+        staff: &StaffRuntime,
+    ) {
+        let Some(mut job) = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pending_qa_complex.take())
+        else {
+            return;
+        };
+        let Some(&ctrl) = crate::TICKET_CONTROLLER.get() else {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_qa_complex = Some(job);
+            }
+            return;
+        };
+        if !job.requested {
+            let (min_cx, max_cx, min_cz, max_cz) = crate::admin_lab_qa::QA_CHUNK_BOUNDS;
+            for cx in min_cx..=max_cx {
+                for cz in min_cz..=max_cz {
+                    if let Some(t) = level.request_chunk(host, [cx, cz], ctrl, true) {
+                        job.tickets.push(t);
+                    }
+                }
+            }
+            job.requested = true;
+        }
+        let (x0, x1, z0, z1) = crate::admin_lab_qa::QA_CHUNK_BOUNDS;
+        let expected = ((x1 - x0 + 1) * (z1 - z0 + 1)) as usize;
+        if job.tickets.len() != expected || job.tickets.iter().any(|t| {
+            matches!(t.state(host), None | Some(ChunkTicketState::Absent))
+        }) {
+            for t in job.tickets.drain(..) {
+                let _ = t.release(host);
+            }
+            if let Some(p) = job.notify_player.and_then(|id| host.player(id)) {
+                let _ = p.tell(host, Text::literal("[Admin Lab] Chunks indisponibles, construction annulée."));
+            }
+            return;
+        }
+        if !job.tickets.iter().all(|t| matches!(t.state(host), Some(ChunkTicketState::Ready))) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.pending_qa_complex = Some(job);
+            }
+            return;
+        }
+        let mut old_sim = self
+            .inner
+            .lock()
+            .ok()
+            .map(|mut g| std::mem::take(&mut g.lab_sim))
+            .unwrap_or_default();
+        let purged = old_sim.clear_in_level(host, level);
+        let stats = crate::admin_lab_qa::stamp_qa_complex(host, level);
+        for t in job.tickets.drain(..) {
+            let _ = t.release(host);
+        }
+        let ready = stats.blocks_displayed == QA_SHOWROOM_BLOCKS.len()
+            && stats.items_stocked == crate::admin_lab_qa::QA_SHOWROOM_ITEMS.len()
+            && stats.nef_lines == crate::admin_lab_qa::NEF_LINES.len();
+        if let Ok(mut g) = self.inner.lock() {
+            g.qa_complex_stamped = ready;
+            g.pending_qa_entity_purge = false;
+            g.lab_sim = crate::admin_lab_qa::AdminLabSim::default();
+        }
+        log::info!(
+            "baf2_engine: Admin Lab Zone 4 QA ready={ready} ({} blocks, {} items, {} assembled Nef lines, purged {purged} stale item_display(s))",
+            stats.blocks_displayed,
+            stats.items_stocked,
+            stats.nef_lines
+        );
+        if let Some(uid) = job.notify_player
+            && let Some(p) = host.player(uid)
+            && staff.is_in_admin_lab(uid)
+        {
+            if ready && job.teleport_on_done {
+                let _ = EntityRef::from(p).teleport_to_level(
+                    host,
+                    DIM_ADMIN_LAB,
+                    AdminLabZone::QaShowroom.spawn_pos(),
+                    Some([0.0, 8.0]),
+                );
+                if let Ok(mut sg) = staff.inner.lock()
+                    && let Some(sess) = sg.sessions.get_mut(&uid)
+                {
+                    sess.lab_zone = Some(AdminLabZone::QaShowroom);
+                }
+                staff.enforce_staff_abilities(host, p);
+            }
+            let _ = p.tell(
+                host,
+                Text::literal(format!(
+                    "[Admin Lab · Zone 4] {} · {} blocs, {} objets de catalogue et {} lignes assemblées.",
+                    if ready { "Complexe prêt" } else { "Complexe incomplet" },
+                    stats.blocks_displayed, stats.items_stocked, stats.nef_lines
+                )),
+            );
         }
     }
 
@@ -1834,25 +2264,21 @@ impl AdminLabRuntime {
                     world_gen::provision_all_sandbox_at(host, level, origin);
                     "Preset ALL (Usine Complète T15 + Réacteur + Collider + Star Forge) généré en Zone 1 !".to_owned()
                 }
-                "T1" | "1" => {
-                    world_gen::provision_island_at_origin(host, level, origin);
-                    world_gen::evolve_homestead_core_at(host, level, origin, 1);
-                    "Preset T1 (Starter Thermique) généré en Zone 1.".to_owned()
-                }
-                "T5" | "5" => {
-                    world_gen::provision_island_at_origin(host, level, origin);
-                    world_gen::evolve_homestead_core_at(host, level, origin, 5);
-                    "Preset T5 (Forge Stellaire) généré en Zone 1.".to_owned()
-                }
-                "T10" | "10" => {
-                    world_gen::provision_island_at_origin(host, level, origin);
-                    world_gen::evolve_homestead_core_at(host, level, origin, 10);
-                    "Preset T10 (Cœur Stellaire) généré en Zone 1.".to_owned()
-                }
-                _ => {
-                    world_gen::provision_island_at_origin(host, level, origin);
-                    world_gen::evolve_homestead_core_at(host, level, origin, MAX_CORE_TIER);
-                    "Preset T15 (Cœur Nova) généré en Zone 1.".to_owned()
+                preset => {
+                    let (tier, name) = match preset {
+                        "T1" | "1" => (1, "Starter Thermique"),
+                        "T5" | "5" => (5, "Forge Stellaire"),
+                        "T10" | "10" => (10, "Cœur Stellaire"),
+                        _ => (MAX_CORE_TIER, "Cœur Nova"),
+                    };
+                    if world_gen::provision_island_at_origin(host, level, origin)
+                        && world_gen::plan_growth(host, level, origin, tier, |_| false)
+                            .is_some_and(|g| g.shape == tier && g.commit(host, level))
+                    {
+                        format!("Preset T{tier} ({name}) généré en Zone 1.")
+                    } else {
+                        format!("Preset T{tier} incomplet, vérifiez la Zone 1.")
+                    }
                 }
             };
             for t in job.tickets.drain(..) {
@@ -2078,31 +2504,6 @@ fn provision_combat_arena(host: &mut dyn ServerHost, level: LevelRef) {
     for (dx, dz) in [(-15, -15), (15, -15), (-15, 15), (15, 15)] {
         place_lab_block(host, level, [256 + dx, 65, dz], "baf2:glow_lamp");
     }
-}
-
-fn provision_qa_showroom(host: &mut dyn ServerHost, level: LevelRef) -> usize {
-    let origin = [-256, 64, 0];
-    build_flat_pad(
-        host,
-        level,
-        origin,
-        24,
-        "minecraft:smooth_stone",
-        "minecraft:gold_block",
-    );
-    let mut placed = 0usize;
-    let cols = 10i32;
-    for (idx, &block_id) in QA_SHOWROOM_BLOCKS.iter().enumerate() {
-        let row = (idx as i32) / cols;
-        let col = (idx as i32) % cols;
-        let bx = origin[0] - 18 + col * 4;
-        let bz = origin[2] - 18 + row * 4;
-        place_lab_block(host, level, [bx, origin[1], bz], "minecraft:quartz_block");
-        if place_lab_block(host, level, [bx, origin[1] + 1, bz], block_id) {
-            placed += 1;
-        }
-    }
-    placed
 }
 
 fn stamp_voxel_snapshot_at(

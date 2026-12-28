@@ -57,10 +57,12 @@ impl Baf2Engine {
             }
         }
 
-        // 1. Protect Homestead Core on survival islands (Admin Lab allows breaking test cores)
-        if block_id == "baf2:homestead_core" && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB {
+        // 1. Protect Homestead Core & its dedicated monument blocks on survival islands (Admin Lab allows breaking test cores)
+        if horizon_baf2_proto::is_core_monument_block(&block_id)
+            && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB
+        {
             let mut rt = self.runtime.lock().unwrap();
-            set_toast(&mut rt, uuid, "Le Homestead Core est indestructible.");
+            set_toast(&mut rt, uuid, "Le monument du Cœur d'Île est indestructible.");
             push_hud_sync(host, level, &mut rt, player);
             return Flow::Cancel;
         }
@@ -150,7 +152,12 @@ impl Baf2Engine {
                 rt.reactor_detect_cache.clear();
             }
             rt.holograms.remove(host, pos);
-            let recovered_belt = rt.belts.clear_tile(host, pos);
+            rt.machine_anim.remove(host, pos);
+            let recovered_belt = if dim_id == horizon_baf2_proto::DIM_ADMIN_LAB {
+                self.admin_lab.clear_lab_belt_tile(host, pos)
+            } else {
+                rt.belts.clear_tile(host, pos)
+            };
             for rid in recovered_belt {
                 give_item(host, player, &rid, 1);
             }
@@ -216,6 +223,8 @@ impl Baf2Engine {
                 rt.dirty_fluid_recompute = true;
             }
             // Straighten neighboring L-corner belts if a feeding belt/machine was just broken!
+            sync_belt_and_neighbors(host, level, pos, Some(pos));
+        } else if recipes::is_chest_block(&block_id) {
             sync_belt_and_neighbors(host, level, pos, Some(pos));
         } else if block_id == "minecraft:water" {
             let mut rt = self.runtime.lock().unwrap();
@@ -658,7 +667,11 @@ impl Baf2Engine {
         }
 
         // 0. DEPOSIT SEED PLANTING (on own `DIM_ISLANDS` slot or `DIM_ADMIN_LAB`, never overwriting machines/Core `P0-13`!)
-        if let Some(deposit_block) = recipes::seed_to_deposit(&held_id) {
+        // A direct click on a Recycler goes through its native input handler below.
+        // Sneaking preserves intentional placement on top, including the spacing checks.
+        if let Some(deposit_block) = recipes::seed_to_deposit(&held_id)
+            && (block_id != "baf2:recycler" || player.is_secondary_use_active(&*host).unwrap_or(false))
+        {
             if dim_id != DIM_ISLANDS && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB {
                 let mut rt = self.runtime.lock().unwrap();
                 set_toast(&mut rt, event.click.player, "Plantez vos graines de gisement sur votre île !");
@@ -850,25 +863,33 @@ impl Baf2Engine {
                     );
                 }
             } else if crouching
-                && block_id != "baf2:homestead_core"
+                && !horizon_baf2_proto::is_core_monument_block(&block_id)
                 && !recipes::is_deposit_block(&block_id)
                 && !reactor::is_shell_block(&block_id)
             {
                 if let Some(air) = host.block_state_id("minecraft:air") {
-                    // P1-20: Drain & return every native BlockEntity slot BEFORE replacing block with air!
-                    drain_native_slots_to_player(host, level, player, pos, &block_id);
-                    let _ = level.set_block(
-                        host,
-                        pos,
-                        air,
-                        BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE,
-                    );
+                    // Debit every native slot and credit the player before removing the
+                    // block. World writes are not journaled, so removal must be last.
+                    let removed = host.transaction(|host, _| {
+                        if let Some(lay) = native_slots::slot_layout(&block_id) {
+                            native_slots::refund_slots(host, level, player, pos, 0..lay.total)?;
+                        }
+                        let flags = BlockUpdateFlags::CLIENTS | BlockUpdateFlags::KNOWN_SHAPE;
+                        level.set_block(host, pos, air, flags).map_err(|_| ())?.then_some(()).ok_or(())
+                    });
+                    if removed.is_err() {
+                        *event.use_block = TriState::False;
+                        *event.use_item = TriState::False;
+                        *event.cancellation_result = InteractionResult::Success;
+                        return Flow::Cancel;
+                    }
                     rt.machines.remove(&pos);
-            rt.slot_stats_tick = 0;
-            if reactor::is_nuclear_block(&block_id) {
-                rt.reactor_detect_cache.clear();
-            }
+                    rt.slot_stats_tick = 0;
+                    if reactor::is_nuclear_block(&block_id) {
+                        rt.reactor_detect_cache.clear();
+                    }
                     rt.holograms.remove(host, pos);
+                    rt.machine_anim.remove(host, pos);
                     rt.last_pipe_visual.remove(&pos);
                     rt.last_tank_visual.remove(&pos);
                     rt.live.draw_per_s.remove(&pos);
@@ -876,7 +897,11 @@ impl Baf2Engine {
                     rt.live.forge_deliveries.remove(&pos);
                     rt.last_silo_visual.remove(&pos);
                     rt.persisted.fluid_tank_stored.remove(&pos);
-                    let recovered_belt = rt.belts.clear_tile(host, pos);
+                    let recovered_belt = if dim_id == horizon_baf2_proto::DIM_ADMIN_LAB {
+                        self.admin_lab.clear_lab_belt_tile(host, pos)
+                    } else {
+                        rt.belts.clear_tile(host, pos)
+                    };
                     for rid in recovered_belt {
                         give_item(host, player, &rid, 1);
                     }
@@ -967,8 +992,9 @@ impl Baf2Engine {
         {
             let mut rt = self.runtime.lock().unwrap();
             if machine_ops::coupler_level_at(&rt, pos) != new_lvl {
-                consume_one_from_selected_slot(host, player);
-                fit_coupler(host, level, &mut rt, player, pos, &block_id, &held_id);
+                if consume_one_from_selected_slot(host, player) {
+                    fit_coupler(host, level, &mut rt, player, pos, &block_id, &held_id);
+                }
             } else {
                 set_toast(
                     &mut rt,
@@ -1028,7 +1054,8 @@ impl Baf2Engine {
                 if new_bid == "baf2:dense_silo" {
                     sync_silo_visual(host, level, &mut rt, pos);
                 }
-                play_oneshot(host, level, &mut rt, player, "baf2:belt_upgrade", 0.75, 1.12);
+                let effect = if new_bid == "baf2:dense_silo" { "baf2:silo_latch" } else { "baf2:belt_upgrade" };
+                play_oneshot(host, level, &mut rt, player, effect, 0.75, 1.12);
                 set_toast(
                     &mut rt,
                     event.click.player,
@@ -1042,27 +1069,59 @@ impl Baf2Engine {
             return Flow::Cancel;
         }
 
-        // 4. CONVEYOR BELT (no window): a click empties the tile onto the ground, an item in hand
-        // goes on an empty tile.
+        // 4. CONVEYOR BELT & LOGISTICS CONDUITS (no window): a click empties the tile onto the ground,
+        // an item in hand goes on an empty belt/lift/drop/tunnel tile (routed to AdminLabSim in Lab!).
         if matches!(
             block_id.as_str(),
-            "baf2:conveyor_belt" | "baf2:fast_belt" | "baf2:express_belt"
+            "baf2:conveyor_belt"
+                | "baf2:fast_belt"
+                | "baf2:express_belt"
+                | "baf2:belt_lift"
+                | "baf2:belt_drop"
+                | "baf2:belt_tunnel"
+                | "baf2:belt_loader"
+                | "baf2:fast_loader"
+                | "baf2:express_loader"
         ) {
             let facing = level
                 .block_property(&*host, pos, "facing")
                 .unwrap_or_else(|| "east".to_owned());
+            let in_lab = dim_id == horizon_baf2_proto::DIM_ADMIN_LAB;
             let mut rt = self.runtime.lock().unwrap();
-            let off = rt.belts.clear_tile(host, pos);
-            if !off.is_empty() {
-                drop_off_belt(host, level, player, pos, &off);
-                play_oneshot(host, level, &mut rt, player, "minecraft:entity.item.pickup", 0.5, 0.7);
-                rt.dirty = true;
-            } else if !held_id.is_empty()
+            let off = if in_lab {
+                self.admin_lab.collect_lab_belt_tile(host, level, player, pos)
+            } else {
+                rt.belts.collect_tile(host, level, player, pos)
+            };
+            let allows_hand_insert = !recipes::is_loader_block(&block_id);
+            if let Some(count) = off {
+                if count > 0 {
+                    play_oneshot(host, level, &mut rt, player, "minecraft:entity.item.pickup", 0.5, 0.7);
+                    if !in_lab {
+                        rt.dirty = true;
+                    }
+                }
+            } else if allows_hand_insert
+                && !held_id.is_empty()
+                && event.click.stack.is_some_and(belts::can_transport)
                 && !recipes::is_belt_block(&held_id)
                 && native_slots::item_max_stack_size(&*host, &held_id) > 1
-                && rt.belts.try_insert(host, pos, &held_id, &facing)
+                && (if in_lab {
+                    self.admin_lab.try_insert_lab_belt_item(host, pos, &held_id, &facing)
+                } else {
+                    rt.belts.try_insert(host, pos, &held_id, &facing)
+                })
             {
-                consume_one_from_selected_slot(host, player);
+                // This was an empty tile. Roll back the reservation on a failed hand debit.
+                if !consume_one_from_selected_slot(host, player) {
+                    if in_lab {
+                        self.admin_lab.clear_lab_belt_tile(host, pos);
+                    } else {
+                        rt.belts.clear_tile(host, pos);
+                    }
+                } else if !in_lab {
+                    rt.dirty = true;
+                }
                 push_hud_sync(host, level, &mut rt, player);
             }
             *event.use_block = TriState::False;
@@ -1372,7 +1431,12 @@ impl Baf2Engine {
                             record_quest_event_by(&mut rt, player, QuestEvent::JetpackSecond);
                         }
                     }
-                    play_oneshot(host, level, &mut rt, player, "baf2:teleport_whoosh", 0.55, 1.4);
+                    let effect = match held_id.as_str() {
+                        "baf2:nova_jetpack" => "baf2:nova_thrust",
+                        "baf2:jetpack" => "baf2:jet_thrust",
+                        _ => "baf2:sky_thrust",
+                    };
+                    play_oneshot(host, level, &mut rt, player, effect, 0.55, 1.0);
                     set_toast(
                         &mut rt,
                         event.click.player,
@@ -1420,7 +1484,10 @@ impl Baf2Engine {
                     *event.cancellation_result = InteractionResult::Fail;
                     return Flow::Cancel;
                 };
-                if host.level(&wilds_dim).is_none() {
+                // The engine evicts idle levels from memory after 300 ticks. An open
+                // Wild is reloaded on entry, just like a Drop Pad destination.
+                // Keep the lifecycle and entry guards, including the debit after entry.
+                if !host.runtime_levels().is_open(&wilds_dim) {
                     set_toast(
                         &mut rt,
                         event.click.player,
@@ -1546,6 +1613,13 @@ impl Baf2Engine {
                     *event.cancellation_result = InteractionResult::Fail;
                     return Flow::Cancel;
                 };
+                // No chicken cage exists. Preserve the selected animal and the empty cage.
+                if target_ent.kind(&*host).is_some_and(|k| k.id(&*host) == "minecraft:chicken") {
+                    set_toast(&mut rt, event.click.player, "Poule non prise en charge. Cage conservée.");
+                    push_hud_sync(host, level, &mut rt, player);
+                    *event.cancellation_result = InteractionResult::Fail;
+                    return Flow::Cancel;
+                }
                 if !is_tended_animal {
                     let _ = target_ent.discard(host);
                 }
@@ -1874,7 +1948,7 @@ impl Baf2Engine {
                             }
                         }
                         let harvested = tally.blocks;
-                        play_oneshot(host, level, &mut rt, player, "baf2:press_snap", 0.85, 0.75);
+                        play_oneshot(host, level, &mut rt, player, "baf2:charge_burst", 0.80, 1.0);
                         set_toast(&mut rt, event.click.player, format!("Atomic Bomb: {harvested} filons extraits x3!"));
                     }
                     push_hud_sync(host, level, &mut rt, player);

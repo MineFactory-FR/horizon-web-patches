@@ -375,7 +375,7 @@ pub fn restyle_display_name(username: &str, display: &mut Text) {
         let badge = clickable(
             bold("[Fondateur] ", 0xF59E0B),
             TextClick::RunCommand("/support".into()),
-            "Soutien Fondateur Minefactory · 100 % cosmétique (/support)",
+            "Minefactory Founder · 100% cosmetic / cosmétique",
         );
         let styled_name = display.clone();
         *display = line([badge, styled_name]);

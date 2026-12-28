@@ -279,6 +279,33 @@ pub struct MobWailaSnapshot {
     pub loot_items: Vec<String>,
 }
 
+/// Latest growth that moved blocks. Coordinates are relative to the island
+/// anchor in saves and projected into current world coordinates in HudSync.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreMoves {
+    pub tier: u32,
+    pub blocks: Vec<CoreMove>,
+    pub links: Vec<CoreLink>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreMove {
+    pub id: String,
+    pub from: [i32; 3],
+    pub to: [i32; 3],
+}
+
+/// Endpoints *after* movement. Item links point from output to input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreLink {
+    pub from: [i32; 3],
+    pub to: [i32; 3],
+    pub fluid: bool,
+    /// Live evaluation computed when opening the Homestead Core modal (not persisted on disk).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repaired: bool,
+}
+
 /// Authoritative server -> client HUD + WAILA + Open Panel snapshot (`baf2:sync`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HudSync {
@@ -289,6 +316,8 @@ pub struct HudSync {
     pub is_sandbox_island: bool,
     pub core_tier_name: String,
     pub core_reqs: Vec<CoreReqProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_moves: Option<CoreMoves>,
     /// The mission the Core also waits for before its next tier. Empty when it waits for none.
     #[serde(default)]
     pub core_mission: String,
@@ -587,6 +616,10 @@ pub enum UiAction {
         amount: u32,
     },
     CoreFeedDuskMoss {
+        pos: [i32; 3],
+    },
+    /// Clears the persisted Homestead Core relocation & broken-links report once reviewed/repaired.
+    CoreDismissMoves {
         pos: [i32; 3],
     },
     StarForgeDeliver {

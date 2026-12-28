@@ -116,6 +116,9 @@ pub fn fuel_slot_of(block_id: &str) -> Option<usize> {
 /// True when slot `slot` of a machine with a Coupler takes no `item_id`: its fuel slot is out of
 /// use, and Coal it does not process has nothing to do among its ingredients either.
 pub fn coupled_slot_refuses(block_id: &str, slot: usize, item_id: &str) -> bool {
+    if block_id == "baf2:coolant_mixer" && slot == 0 {
+        return !matches!(item_id, "baf2:biomass" | "minecraft:air" | "");
+    }
     let is_coal = matches!(item_id, "minecraft:coal" | "minecraft:charcoal");
     fuel_slot_of(block_id).is_some_and(|fuel| {
         slot == fuel || (is_coal && crate::machine_rows_taking(block_id, item_id).next().is_none())
@@ -331,10 +334,44 @@ pub fn coupler_multiplier(level: u8) -> u32 {
     }
 }
 
+/// Returns `true` for the central Homestead Core and its dedicated non-craftable monument blocks
+/// (`core_plinth`, `core_pylon`, `core_spire`) that evolve together from Tier 1 to Atomic 5.
+pub fn is_core_monument_block(block_id: &str) -> bool {
+    matches!(
+        block_id,
+        "baf2:homestead_core" | "baf2:core_plinth" | "baf2:core_pylon" | "baf2:core_spire"
+    )
+}
+
 /// Natural-language WAILA description for every Minefactory block.
 pub fn waila_description(block_id: &str) -> &'static str {
     match block_id {
+        "baf2:spawner_block" | "baf2:reactor_core" => "Legacy block. No crafting recipe.",
+        "baf2:voltite_block" => "Nine units of Voltite Dust.",
+        "baf2:scaffolding" => "Build a raised walkway.",
+        "baf2:iron_trophy"
+        | "baf2:gold_trophy"
+        | "baf2:diamond_trophy"
+        | "baf2:moonstone_trophy"
+        | "baf2:nova_trophy" => "Display this trophy on your island.",
+        "baf2:voltite_ore" => "Mine with a Vein Breaker.",
+        "baf2:dusk_moss_stone" => "Use an iron pickaxe or better.",
+        "baf2:comet_heart"
+        | "baf2:comet_ore"
+        | "baf2:isotope_comet_block"
+        | "baf2:isotope_comet_heart"
+        | "baf2:uranium_ore" => "Mine with a Starbore Drill.",
+        "baf2:voltite_deposit" => "Place a drill on top for Raw Voltite.",
+        "baf2:uranium_deposit" => "Place a drill on top for Raw Uranium.",
+        "baf2:gold_deposit" => "Place a drill on top for Raw Gold.",
+        "baf2:copper_deposit" => "Place a drill on top for Raw Copper.",
+        "baf2:iron_deposit" => "Place a drill on top for Raw Iron.",
+        "baf2:stone_deposit" => "Place a drill on top for Cobblestone.",
+        "baf2:coal_deposit" => "Place a drill on top for Coal.",
         "baf2:homestead_core" => "The heart of your island. Bring it what it needs to grow your island.",
+        "baf2:core_plinth" => "Inlaid energy plinth of the Homestead Core. Right-click to open the Core.",
+        "baf2:core_pylon" => "Containment pylon of the Homestead Core. Right-click to open the Core.",
+        "baf2:core_spire" => "Energy spire of the Homestead Core. Right-click to open the Core.",
         "baf2:machine_bench" => "Crafts automated drills, belts, processors and endgame machines.",
         "baf2:parts_bench" => "Crafts mechanical and electronic components for advanced machines.",
         "baf2:tool_bench" => "Crafts factory tools, beacons, jetpacks, weapons and armor.",
@@ -363,7 +400,7 @@ pub fn waila_description(block_id: &str) -> &'static str {
         "baf2:fluid_tank" => "Stores up to 2,000 units of Water or Cryo Coolant on a pipe network.",
         "baf2:centrifuge" => "Enriches Uranium Grit -> Pellet and Spent Pellet -> Plutonium (50 W/s, 2 H2O/s).",
         "baf2:synthesizer" => "Grows the plant you pick, one per Biomass, with Power (20 W/s) and Water (2/s).",
-        "baf2:coolant_mixer" => "Mixes Biomass + 12 Water/s -> 12 Cryo Coolant/s (60 W/s). Couplable.",
+        "baf2:coolant_mixer" => "Biomass + Water → liquid Cryo. Connect a tank or reactor. No cells.",
         "baf2:mob_farm" => "Generates drops from a Caged creature. Toggle Keep/Void per drop.",
         "baf2:collider" => "Fires 1-4 Lasers (3 blocks away) to forge 16 Star Alloy + 4 Glow Dust -> Nova Matter.",
         "baf2:laser" => "Aim at a Particle Collider (1-3 blocks) for up to 8,000 Focus/s (5k W/s).",
@@ -385,7 +422,8 @@ pub fn waila_description(block_id: &str) -> &'static str {
         "baf2:reactor_glass" => "Reinforced transparent wall/cap for a Nuclear Reactor.",
         "baf2:reactor_port" => "Connects belts & pipes to a Reactor. Wrench cycles Fuel in / Waste out / Water or Cryo in / Power out.",
         "baf2:reactor_blueprint" => "Interactive Nuclear Reactor controller & build guide.",
-        "baf2:fuel_rod" | "baf2:uranium_block" => "Fission Fuel Rod (600 W/s base, +50% per adjacent Rod or Graphite).",
+        "baf2:fuel_rod" => "Fission Fuel Rod (600 W/s base, +50% per adjacent Rod or Graphite).",
+        "baf2:uranium_block" => "Compact refined Uranium block (9 Uranium Ingots) for storage and high-tier recipes.",
         "baf2:graphite_block" => "Neutron moderator: boosts adjacent Fuel Rods (+50% each) & energy/pellet.",
         "baf2:coolant_channel" => "Absorbs 1,200 W/s of heat when adjacent to at least one Fuel Rod.",
         "baf2:reactor_slag" => "Melted nuclear core residue. Break to rebuild the reactor.",
@@ -416,13 +454,13 @@ pub fn waila_description(block_id: &str) -> &'static str {
 /// and the levers of its places).
 pub fn is_public_ui_block_in_map(current_map: &str, block_id: &str) -> bool {
     match current_map {
-        "hub" => matches!(
-            block_id,
-            "baf2:drop_pad"
-                | "baf2:homestead_core"
-                | "baf2:wireless_terminal"
-                | "minecraft:crafting_table"
-        ),
+        "hub" => {
+            is_core_monument_block(block_id)
+                || matches!(
+                    block_id,
+                    "baf2:drop_pad" | "baf2:wireless_terminal" | "minecraft:crafting_table"
+                )
+        }
         "wilds" => {
             block_id == "baf2:drop_pad"
                 || wilds_chest_rank(block_id).is_some()
@@ -497,7 +535,10 @@ pub fn classify_block(block_id: &str) -> BlockCategory {
         | "baf2:tool_bench"
         | "baf2:atomic_bench" => BlockCategory::Bench,
         "minecraft:crafting_table" => BlockCategory::CraftingTable,
-        "baf2:homestead_core" => BlockCategory::Core,
+        "baf2:homestead_core"
+        | "baf2:core_plinth"
+        | "baf2:core_pylon"
+        | "baf2:core_spire" => BlockCategory::Core,
         "baf2:star_forge" | "baf2:forge_hopper" => BlockCategory::StarForge,
         "baf2:storage_silo" | "baf2:dense_silo" => BlockCategory::Silo,
         "baf2:conveyor_belt" | "baf2:fast_belt" | "baf2:express_belt" => BlockCategory::Belt,
@@ -589,7 +630,10 @@ pub fn modal_kind_for_block(block_id: &str) -> ModalKind {
         | "baf2:tool_bench"
         | "baf2:atomic_bench" => ModalKind::Bench,
         "baf2:wireless_terminal" => ModalKind::WirelessTerminal,
-        "baf2:homestead_core" => ModalKind::HomesteadCore,
+        "baf2:homestead_core"
+        | "baf2:core_plinth"
+        | "baf2:core_pylon"
+        | "baf2:core_spire" => ModalKind::HomesteadCore,
         "baf2:collider" => ModalKind::Collider,
         "baf2:star_forge" | "baf2:forge_hopper" => ModalKind::StarForge,
         "baf2:storage_silo" | "baf2:dense_silo" => ModalKind::Silo,
