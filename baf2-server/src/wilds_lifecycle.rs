@@ -437,11 +437,11 @@ impl WildsLifecycle {
         is_back_tp: bool,
     ) -> Result<Option<u8>, &'static str> {
         if !matches!(self.phase, WildsPhase::Running) {
-            return Err("Le Wild est en cours de génération : réessayez dans 2 s.");
+            return Err("Les Wilds se génèrent : réessaie dans 2 s.");
         }
         let dim = self.active_dim();
         if !host.runtime_levels().is_open(dim) {
-            return Err("Le Wild est en cours de génération : réessayez dans 2 s.");
+            return Err("Les Wilds se génèrent : réessaie dans 2 s.");
         }
         let (landing, biome_index) = match target {
             Some(at) => (
@@ -493,7 +493,7 @@ impl WildsLifecycle {
             }
             let drop_pos = [landing[0], landing[1] + sky_height_offset, landing[2]];
             if !EntityRef::from(player).teleport_to_level(host, dim, drop_pos, rot) {
-                return Err("Téléportation vers The Wilds impossible pour le moment.");
+                return Err("Téléportation vers les Wilds impossible pour le moment.");
             }
             if entry_vy.abs() > 0.01 {
                 self.pending_entry_velocity.insert(player_uuid, entry_vy);
@@ -867,7 +867,7 @@ impl WildsLifecycle {
         };
         Some(WildsTransitSnapshot {
             active: true,
-            headline: "Régénération de The Wilds".to_owned(),
+            headline: "Régénération des Wilds".to_owned(),
             subtitle: subtitle.to_owned(),
             progress,
             returning_biome: def.name.to_owned(),
@@ -933,7 +933,7 @@ impl WildsLifecycle {
                 );
                 let _ = p.tell(
                     host,
-                    Text::literal("✦ Le Wild se régénère : une nouvelle carte vous attend dans un instant..."),
+                    Text::literal("✦ Les Wilds se régénèrent : une nouvelle carte arrive dans un instant..."),
                 );
             }
         }
@@ -1026,7 +1026,7 @@ impl WildsLifecycle {
                                 let _ = p.tell(
                                     host,
                                     Text::literal(format!(
-                                        "⏳ Régénération de The Wilds dans {label} — vous serez redéposé automatiquement sur une nouvelle carte !"
+                                        "⏳ Régénération des Wilds dans {label} — tu passeras automatiquement sur une nouvelle carte !"
                                     )),
                                 );
                                 if secs <= 60 {

@@ -27,7 +27,7 @@ impl Baf2Engine {
             let harvested = {
                 let mut rt = self.runtime.lock().unwrap();
                 if block_id == "baf2:drop_pad" {
-                    set_toast(&mut rt, uuid, "Le Drop Pad de retour de The Wilds est protégé.");
+                    set_toast(&mut rt, uuid, "Le Portail des Wilds est protégé.");
                     push_hud_sync(host, level, &mut rt, player);
                     false
                 } else {
@@ -87,7 +87,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         uuid,
-                        "Les gisements de The Wilds ne peuvent pas être déracinés en graine.",
+                        "Les gisements des Wilds ne peuvent pas être déracinés en graine.",
                     );
                     push_hud_sync(host, level, &mut rt, player);
                 }
@@ -408,7 +408,7 @@ impl Baf2Engine {
                 set_toast(
                     &mut rt,
                     p.uuid(),
-                    "Ce bloc ne peut pas dépasser la bordure ou la hauteur max de votre île.",
+                    "Ce bloc ne peut pas dépasser la bordure ou la hauteur max de ton île.",
                 );
                 push_hud_sync(host, level, &mut rt, p);
             }
@@ -442,15 +442,15 @@ impl Baf2Engine {
             let cur_storage = count_storage_for_slot(&rt, slot);
             let over_cap = match cap_kind {
                 security::IslandBlockCapKind::Belt if cur_belts >= spec.max_belts as u32 => Some(format!(
-                    "Limite de convoyeurs atteinte ({cur_belts}/{}) — améliorez le Homestead Core !",
+                    "Limite de convoyeurs atteinte ({cur_belts}/{}) — améliore le Cœur d'Île !",
                     spec.max_belts
                 )),
                 security::IslandBlockCapKind::Storage if cur_storage >= spec.max_storage as u32 => Some(format!(
-                    "Limite de stockage/logistique atteinte ({cur_storage}/{}) — améliorez le Homestead Core !",
+                    "Limite de stockage/logistique atteinte ({cur_storage}/{}) — améliore le Cœur d'Île !",
                     spec.max_storage
                 )),
                 security::IslandBlockCapKind::Machine if cur_machines >= spec.max_machines as u32 => Some(format!(
-                    "Limite de machines atteinte ({cur_machines}/{}) — améliorez le Homestead Core !",
+                    "Limite de machines atteinte ({cur_machines}/{}) — améliore le Cœur d'Île !",
                     spec.max_machines
                 )),
                 _ => None,
@@ -674,7 +674,7 @@ impl Baf2Engine {
         {
             if dim_id != DIM_ISLANDS && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB {
                 let mut rt = self.runtime.lock().unwrap();
-                set_toast(&mut rt, event.click.player, "Plantez vos graines de gisement sur votre île !");
+                set_toast(&mut rt, event.click.player, "Plante tes graines de gisement sur ton île !");
                 push_hud_sync(host, level, &mut rt, player);
                 *event.use_block = TriState::False;
                 *event.use_item = TriState::False;
@@ -1331,13 +1331,13 @@ impl Baf2Engine {
                                 started_tick: tick,
                                 duration_ticks: PVP_EXTRACTION_TICKS,
                                 start_pos: cur_pos,
-                                label: "Extraction PvP -> Homing Beacon (ne bougez pas)".to_owned(),
+                                label: "Extraction PvP -> Balise Aller-Retour (ne bouge pas)".to_owned(),
                             },
                         );
                         set_toast(
                             &mut rt,
                             event.click.player,
-                            "Homing Beacon: extraction PvP (3 s) — ne bougez pas !",
+                            "Balise Aller-Retour : extraction PvP (3 s) — ne bouge pas !",
                         );
                         push_hud_sync(host, level, &mut rt, player);
                     } else {
@@ -1478,7 +1478,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         event.click.player,
-                        "The Wilds est en cours de régénération — réessayez dans quelques secondes.",
+                        "Les Wilds se régénèrent — réessaie dans quelques secondes.",
                     );
                     push_hud_sync(host, level, &mut rt, player);
                     *event.cancellation_result = InteractionResult::Fail;
@@ -1491,7 +1491,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         event.click.player,
-                        "The Wilds est indisponible pour le moment.",
+                        "Les Wilds sont indisponibles pour le moment.",
                     );
                     push_hud_sync(host, level, &mut rt, player);
                     *event.cancellation_result = InteractionResult::Fail;
@@ -1523,7 +1523,7 @@ impl Baf2Engine {
                     });
                     let beam_exp = rt.tick + 2400;
                     rt.comet_beams.push((wilds_dim, [cx as f64 + 0.5, cy as f64 + 3.0, cz as f64 + 0.5], beam_exp));
-                    set_toast(&mut rt, event.click.player, "Comet Beacon : une comète isotopique est tombée devant vous.");
+                    set_toast(&mut rt, event.click.player, "Balise de Comète : une comète isotopique est tombée devant toi.");
                     record_quest_event_by(&mut rt, player, QuestEvent::CometCalled);
                 }
                 *event.cancellation_result = InteractionResult::Success;
@@ -1533,7 +1533,7 @@ impl Baf2Engine {
                 // D-BETA-06: Require capturing a REAL nearby living creature entity (never empty air!),
                 // and block capturing mobs in Hub or on read-only visited islands (`anti-grief`)!
                 if dim_id == DIM_HUB || dim_id == DIM_WILDS_TRANSIT {
-                    set_toast(&mut rt, event.click.player, "Mob Cage : désactivée au Hub.");
+                    set_toast(&mut rt, event.click.player, "Cage à Créature : désactivée au Hub.");
                     push_hud_sync(host, level, &mut rt, player);
                     *event.cancellation_result = InteractionResult::Fail;
                     return Flow::Cancel;
@@ -1548,7 +1548,7 @@ impl Baf2Engine {
                         set_toast(
                             &mut rt,
                             event.click.player,
-                            "Mob Cage : capture interdite sur une île en visite (lecture seule).",
+                            "Cage à Créature : capture interdite sur une île en visite (lecture seule).",
                         );
                         push_hud_sync(host, level, &mut rt, player);
                         *event.cancellation_result = InteractionResult::Fail;
@@ -1607,7 +1607,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         event.click.player,
-                        "Mob Cage : approchez-vous d'une vraie créature (< 5 blocs) pour la capturer !",
+                        "Cage à Créature : approche-toi d'une vraie créature (< 5 blocs) pour la capturer !",
                     );
                     push_hud_sync(host, level, &mut rt, player);
                     *event.cancellation_result = InteractionResult::Fail;
@@ -1711,7 +1711,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         event.click.player,
-                        "Arc Caster : énergie d'île insuffisante (10 E requis).",
+                        "Lanceur d'Arc : énergie d'île insuffisante (10 E requis).",
                     );
                     push_hud_sync(host, level, &mut rt, player);
                     *event.cancellation_result = InteractionResult::Fail;
@@ -1776,7 +1776,7 @@ impl Baf2Engine {
                     && let Some(ppos) = entity.position(&*host)
                 {
                     if !security::pos_within_dist(ppos, tpos, security::ARC_CASTER_MAX_DIST_SQ) {
-                        set_toast(&mut rt, event.click.player, "Arc Caster : cible hors de portée (max 14 blocs).");
+                        set_toast(&mut rt, event.click.player, "Lanceur d'Arc : cible hors de portée (max 14 blocs).");
                         push_hud_sync(host, level, &mut rt, player);
                         *event.cancellation_result = InteractionResult::Fail;
                         return Flow::Cancel;
@@ -1811,7 +1811,7 @@ impl Baf2Engine {
                                 acted = true;
                             }
                             if let Some(msg) = tally.message() {
-                                set_toast(&mut rt, event.click.player, format!("Arc Caster : {msg}"));
+                                set_toast(&mut rt, event.click.player, format!("Lanceur d'Arc : {msg}"));
                             }
                         } else if let Some(ore) = recipes::deposit_to_raw_ore(&bid) {
                             // D-BETA-06: Cap island deposit harvest via Arc Caster to <= 30 shots / 60s
@@ -1824,12 +1824,12 @@ impl Baf2Engine {
                                 set_toast(
                                     &mut rt,
                                     event.click.player,
-                                    "Arc Caster : gisement en surchauffe — posez une Foreuse pour un débit continu !",
+                                    "Lanceur d'Arc : gisement en surchauffe — pose une Foreuse pour un débit continu !",
                                 );
                             } else {
                                 hits.push_back(cur_tick);
                                 give_item(host, player, ore, 2);
-                                set_toast(&mut rt, event.click.player, format!("Arc Caster -> +2x {}", short_name(ore)));
+                                set_toast(&mut rt, event.click.player, format!("Lanceur d'Arc -> +2x {}", short_name(ore)));
                                 play_oneshot(host, level, &mut rt, player, "baf2:power_pulse", 0.55, 1.5);
                                 acted = true;
                             }
@@ -1857,7 +1857,7 @@ impl Baf2Engine {
                                 _ => "minecraft:coal",
                             };
                             give_item(host, player, drop, 2);
-                            set_toast(&mut rt, event.click.player, format!("Arc Caster -> +2x {}", short_name(drop)));
+                            set_toast(&mut rt, event.click.player, format!("Lanceur d'Arc -> +2x {}", short_name(drop)));
                             acted = true;
                         }
                         if acted && let Some(hslot) = home_slot {
@@ -1927,7 +1927,7 @@ impl Baf2Engine {
                     let cy = ppos[1].floor() as i32;
                     let cz = ppos[2].floor() as i32;
                     if !is_wilds_dimension(&dim_id) {
-                        set_toast(&mut rt, event.click.player, "Atomic Bomb: utilisable uniquement dans The Wilds (iles protegees)!");
+                        set_toast(&mut rt, event.click.player, "Bombe Atomique : utilisable uniquement dans les Wilds (îles protégées) !");
                     } else {
                         // D-BETA-06: Enforce D-24 Wilds tool ladder based on best tool carried!
                         let best_tool = best_wilds_harvest_tool(&*host, player);
@@ -1964,7 +1964,7 @@ impl Baf2Engine {
                     let cy = ppos[1].floor() as i32;
                     let cz = ppos[2].floor() as i32;
                     if !is_wilds_dimension(&dim_id) {
-                        set_toast(&mut rt, event.click.player, "Nova Bomb : utilisable uniquement dans The Wilds (îles protégées) !");
+                        set_toast(&mut rt, event.click.player, "Bombe Nova : utilisable uniquement dans les Wilds (îles protégées) !");
                         push_hud_sync(host, level, &mut rt, player);
                     } else {
                         consume_one_from_selected_slot(host, player);

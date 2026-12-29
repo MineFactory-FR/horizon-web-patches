@@ -583,7 +583,7 @@ pub fn render_horizontal_machine(
                     Text::literal(header),
                     Text::literal(crate::i18n::tr(
                         fr,
-                        "Clic : le reprendre. Déposez-en un autre pour l'échanger",
+                        "Clic : le reprendre. Dépose-en un autre pour l'échanger",
                         "Click to take it back. Drop another one here to swap",
                     )),
                 ]);
@@ -611,7 +611,7 @@ pub fn render_horizontal_machine(
                     )),
                     Text::literal(crate::i18n::tr(
                         fr,
-                        "Déposez un Coupleur ici, ou cliquez pour poser le meilleur de l'inventaire",
+                        "Dépose un Coupleur ici, ou clique pour poser le meilleur du sac",
                         "Drop a Coupler here, or click to fit the best one you carry",
                     )),
                 ]);
@@ -823,7 +823,7 @@ fn render_recipe_accordion(
             "baf2:generator" => &[("Combustible", "Fuel"), ("Charbon ou charbon", "Coal or charcoal"), ("de bois", "in the slot"), ("Sortie", "Output"), ("Courant de l’île", "Island power")],
             "baf2:volt_engine" => &[("Combustible", "Fuel"), ("Cellule de voltite", "Voltite cell"), ("Une par cycle", "One per cycle"), ("Sortie", "Output"), ("Courant de l’île", "Island power")],
             "baf2:sky_tap" => &[("Position", "Position"), ("Vide sous la base", "Void below"), ("Ciel dégagé", "Open sky above")],
-            "baf2:tree_cutter" => &[("Bois", "Timber"), ("Arbre devant la lame", "Tree ahead of blade"), ("Gardez la sortie libre", "Keep output free")],
+            "baf2:tree_cutter" => &[("Bois", "Timber"), ("Arbre devant la lame", "Tree ahead of blade"), ("Garde la sortie libre", "Keep output free")],
             _ => &[("Machine automatique", "Automated machine")],
         };
         for (i, &(f, en)) in lines.iter().enumerate() {
@@ -1035,7 +1035,7 @@ fn render_recipe_accordion(
                             }
                             ("15/min under any drill", true) => "15/min sous toute foreuse",
                             (note, true) if note.starts_with("Plant a sapling") => {
-                                "Plantez sur la terre à l’arrière. L’arbre pousse en une minute environ."
+                                "Plante sur la terre à l’arrière. L’arbre pousse en une minute environ."
                             }
                             _ => r.footnote,
                         }));
@@ -1043,7 +1043,7 @@ fn render_recipe_accordion(
                     if need_quest {
                         lines.push(Text::literal(tr(
                             fr,
-                            "[!] Requis pour votre quête",
+                            "[!] Requis pour ta quête",
                             "[!] Your quest needs this",
                         )));
                     }
@@ -1065,7 +1065,7 @@ fn render_recipe_accordion(
     if quest_marker_visible {
         draw_scaled_text(
             draw,
-            tr(fr, "[!] Requis pour votre quête", "[!] Your quest needs this"),
+            tr(fr, "[!] Requis pour ta quête", "[!] Your quest needs this"),
             [area[0] + 2.0, area[1] + area[3] - 9.0],
             0.66,
             MC_AMBER_DARK,
@@ -1371,7 +1371,7 @@ fn render_mob_farm_drops(
     if drops.is_empty() {
         draw_scaled_text(
             draw,
-            tr(fr, "Insérez une cage occupée", "Insert a filled Mob Cage"),
+            tr(fr, "Insère une cage occupée", "Insert a filled Mob Cage"),
             [area[0] + 2.0, area[1] + 38.0],
             0.70,
             MC_TEXT_SUB,
@@ -1433,9 +1433,9 @@ fn render_mob_farm_drops(
             tooltip = Some(vec![
                 Text::literal(crate::i18n::item_label(host, fr, did)),
                 Text::literal(if voided {
-                    tr(fr, "Cliquez pour garder ce butin", "Click to KEEP this drop")
+                    tr(fr, "Clique pour garder ce butin", "Click to KEEP this drop")
                 } else {
-                    tr(fr, "Cliquez pour détruire ce butin", "Click to VOID this drop")
+                    tr(fr, "Clique pour détruire ce butin", "Click to VOID this drop")
                 }),
             ]);
         }

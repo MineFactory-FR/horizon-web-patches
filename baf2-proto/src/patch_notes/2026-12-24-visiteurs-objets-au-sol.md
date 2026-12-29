@@ -2,11 +2,11 @@
 audience: players
 category: fix
 published_at: 2026-12-24T17:05Z
-title: Vos objets au sol restent à vous
+title: Tes objets au sol restent à toi
 title_en: Items on your ground stay yours
 ---
-- Sur votre île, un visiteur ne peut plus ramasser aucun objet au sol.
-- Il peut toujours vous en laisser : jetés par terre, ils sont à prendre par vous et votre équipe.
+- Sur ton île, un visiteur ne peut plus ramasser les objets au sol.
+- Il peut toujours t'en déposer : une fois jetés par terre, seuls toi et ton équipe pouvez les prendre.
 ---en---
-- On your island, a visitor can no longer pick up any item from the ground.
-- They can still leave you some: once dropped, those are for you and your team to take.
+- On your island, visitors can no longer pick up items from the ground.
+- They can still drop items for you: once on the ground, only you and your team can pick them up.

@@ -2,13 +2,13 @@
 audience: players
 category: feature
 published_at: 2026-12-24T17:00Z
-title: Cœur : livrez les objets un par un
+title: Cœur d'Île : livre les objets un par un
 title_en: Core: deliver items one by one
 ---
-- La fenêtre du Cœur est refaite : une ligne par objet demandé, avec ce qui est livré et ce qu'il reste à livrer.
-- Sur chaque ligne, « +1 » livre un seul objet et « Livrer » donne tout ce que vous portez de cet objet.
-- En haut, une barre montre où vous en êtes du prochain palier ; à droite, ce qu'il vous apporte.
+- La fenêtre du Cœur affiche une ligne par objet demandé, avec ce qui est déjà livré et ce qu'il reste.
+- Sur chaque ligne, +1 livre un seul objet et Livrer donne tout ce que tu portes de cet objet.
+- En haut, une barre indique ton avancée vers le palier suivant ; à droite, ce qu'il débloque.
 ---en---
-- The Core window is new: one row for each item it asks for, with what is delivered and what is left.
-- On each row, "+1" hands over a single item and "Deliver" gives all you carry of that item.
-- At the top, a bar shows how far the next tier is; on the right, what it brings you.
+- The Core window shows one row per requested item, with what is delivered and what remains.
+- On each row, +1 delivers a single item and Deliver hands over everything of that item you carry.
+- At the top, a bar tracks progress toward the next tier; on the right, what it unlocks.

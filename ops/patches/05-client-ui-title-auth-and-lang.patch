@@ -295,7 +295,7 @@ index 4ff9bcf..18e7413 100644
 +  "horizon.graphics.dynamic_lights.note.fancy": "Up to 16 nearby lights with subtle Minefactory color tints."
  }
 diff --git a/crates/horizon-client/assets/horizon/lang/fr_fr.json b/crates/horizon-client/assets/horizon/lang/fr_fr.json
-index fca217a..27ec3bf 100644
+index fca217a..fe6c37a 100644
 --- a/crates/horizon-client/assets/horizon/lang/fr_fr.json
 +++ b/crates/horizon-client/assets/horizon/lang/fr_fr.json
 @@ -102,6 +102,8 @@
@@ -341,21 +341,21 @@ index fca217a..27ec3bf 100644
 +  "minefactory.disconnect.badge.session": "SESSION",
 +  "minefactory.disconnect.badge.server": "MINEFACTORY",
 +  "minefactory.disconnect.restart.title": "Redémarrage du serveur en cours",
-+  "minefactory.disconnect.restart.body": "Minefactory applique une mise à jour ou redémarre. Votre île et votre inventaire sont sauvegardés.",
++  "minefactory.disconnect.restart.body": "Minefactory applique une mise à jour ou redémarre. Ton île et ton inventaire sont sauvegardés.",
 +  "minefactory.disconnect.deploy.title": "Mise à jour du serveur en cours",
-+  "minefactory.disconnect.deploy.body": "Une mise à jour Minefactory est en cours de déploiement. Votre île et votre inventaire sont sauvegardés.",
++  "minefactory.disconnect.deploy.body": "Une mise à jour Minefactory est en cours de déploiement. Ton île et ton inventaire sont sauvegardés.",
 +  "minefactory.disconnect.maintenance.title": "Maintenance en cours",
-+  "minefactory.disconnect.maintenance.body": "Minefactory est momentanément fermé pour maintenance planifiée. Votre île et votre inventaire sont sauvegardés.",
++  "minefactory.disconnect.maintenance.body": "Minefactory est fermé pour une maintenance planifiée. Ton île et ton inventaire sont sauvegardés.",
 +  "minefactory.disconnect.offline.title": "Connexion hors ligne",
-+  "minefactory.disconnect.offline.body": "Vérifiez votre connexion Internet. La reconnexion reprendra automatiquement dès son retour.",
++  "minefactory.disconnect.offline.body": "Vérifie ta connexion Internet. La reconnexion reprendra automatiquement dès son retour.",
 +  "minefactory.disconnect.update_ready.title": "Mise à jour du jeu prête",
 +  "minefactory.disconnect.update_ready.body": "Une nouvelle version du jeu est en ligne. La page va se recharger automatiquement.",
 +  "minefactory.disconnect.network.title": "Connexion interrompue",
-+  "minefactory.disconnect.network.body": "La liaison avec le serveur a été interrompue. Votre progression est sauvegardée en sécurité.",
++  "minefactory.disconnect.network.body": "La liaison avec le serveur a été interrompue. Ta progression est sauvegardée.",
 +  "minefactory.disconnect.session.title": "Session expirée",
-+  "minefactory.disconnect.session.body": "Votre session a expiré. Rechargez la page pour actualiser votre session et reprendre votre partie.",
++  "minefactory.disconnect.session.body": "Ta session a expiré. Recharge la page pour reprendre ta partie.",
 +  "minefactory.disconnect.duplicate.title": "Connexion depuis un autre onglet",
-+  "minefactory.disconnect.duplicate.body": "Votre compte vient de rejoindre Minefactory depuis une autre session ou un autre onglet.",
++  "minefactory.disconnect.duplicate.body": "Ton compte vient de rejoindre Minefactory depuis une autre session ou un autre onglet.",
 +  "minefactory.disconnect.full.title": "Serveur complet",
 +  "minefactory.disconnect.full.body": "Le serveur a atteint sa capacité maximale. Nouvelle tentative automatique dans quelques instants.",
 +  "minefactory.disconnect.moderation.title": "Accès interrompu",
@@ -369,10 +369,10 @@ index fca217a..27ec3bf 100644
 +  "minefactory.disconnect.status.ready": "Serveur prêt — reconnexion en cours...",
 +  "minefactory.disconnect.status.update_ready": "Mise à jour prête — rechargement de la page...",
 +  "minefactory.disconnect.status.maintenance": "Maintenance planifiée · Vérification toutes les 12 s",
-+  "minefactory.disconnect.status.offline": "En attente du retour de votre connexion Internet...",
++  "minefactory.disconnect.status.offline": "En attente du retour de ta connexion Internet...",
 +  "minefactory.disconnect.status.probing": "Vérification de la disponibilité du serveur...",
 +  "minefactory.disconnect.status.full_eta": "Serveur complet · Nouvel essai dans ~%s s",
-+  "minefactory.disconnect.status.exhausted": "Reconnexion auto interrompue — cliquez sur Se reconnecter.",
++  "minefactory.disconnect.status.exhausted": "Reconnexion auto interrompue — clique sur Se reconnecter.",
 +  "minefactory.disconnect.paused": "Reconnexion automatique en pause.",
 +  "minefactory.disconnect.btn.reconnect": "Se reconnecter",
 +  "minefactory.disconnect.btn.reload": "Recharger la page",
@@ -440,12 +440,12 @@ index fca217a..27ec3bf 100644
 +  "minefactory.options.hud_quests.tooltip": "Affiche les cartes de quête principale et secondaire en haut à droite.",
 +  "minefactory.options.hud_wilds_badge": "Badge Wilds",
 +  "minefactory.options.hud_wilds_badge.tooltip": "Affiche le biome Wilds, le statut PvP et le compte à rebours du reset de 3 h.",
-+  "minefactory.options.hud_wilds_minimap": "Mini-map du Wild",
-+  "minefactory.options.hud_wilds_minimap.tooltip": "Affiche la mini-map native du Wild en haut à gauche (touche M : local / global / masquée).",
-+  "minefactory.options.hud_hotkeys": "Rappels touches HUD",
-+  "minefactory.options.hud_hotkeys.tooltip": "Affiche vos touches Artisanat, Quêtes et Îles dans la barre HUD.",
++  "minefactory.options.hud_wilds_minimap": "Mini-map des Wilds",
++  "minefactory.options.hud_wilds_minimap.tooltip": "Affiche la mini-map des Wilds en haut à gauche (touche M : local / global / masquée).",
++  "minefactory.options.hud_hotkeys": "Rappels touches écran",
++  "minefactory.options.hud_hotkeys.tooltip": "Affiche tes touches Artisanat, Quêtes et Îles à l'écran.",
 +  "minefactory.options.quest_guide_3d": "Guide 3D quêtes",
-+  "minefactory.options.quest_guide_3d.tooltip": "Affiche les chevrons 3D au sol et le halo de cible vers votre quête active.",
++  "minefactory.options.quest_guide_3d.tooltip": "Affiche les chevrons 3D au sol et le repère vers ta quête active.",
 +  "minefactory.options.antigrief_toasts": "Alertes anti-grief",
 +  "minefactory.options.antigrief_toasts.tooltip": "Affiche un court message lorsque la pose ou casse est bloquée en zone protégée.",
 +  "minefactory.options.quest_sounds": "Sons de quêtes",
@@ -472,7 +472,7 @@ index fca217a..27ec3bf 100644
 +  "Raises Resolution Scale toward 100% while the frame rate allows it.": "Ajuste l'échelle du monde entre le plancher et 100 % pour tenir les FPS cibles.",
 +  "The frame rate Dynamic Resolution keeps.": "La cadence d'images maintenue par la résolution dynamique.",
 +  "Keep Fullscreen on Esc": "Garder le plein écran avec Échap",
-+  "Single-tap Esc opens menus in fullscreen; hold Esc or press F11/Alt+Tab to leave.": "Un appui court sur Échap ouvre les menus en plein écran ; maintenez Échap ou utilisez F11 / Alt+Tab pour sortir.",
++  "Single-tap Esc opens menus in fullscreen; hold Esc or press F11/Alt+Tab to leave.": "Un appui court sur Échap ouvre les menus en plein écran ; maintiens Échap ou utilise F11 / Alt+Tab pour sortir.",
 +  "Mute in Background": "Couper le son en arrière-plan",
 +  "Mutes game audio while this tab is hidden or unfocused.": "Coupe le son du jeu lorsque l'onglet est caché ou en arrière-plan.",
 +  "horizon.graphics.dynamic_lights.fast": "Rapide",
@@ -508,7 +508,7 @@ index 351d628..a81f73c 100644
                  let id = format!("{ns}:{}", file.name);
 diff --git a/crates/horizon-client/src/game/interface/auth_screen.rs b/crates/horizon-client/src/game/interface/auth_screen.rs
 new file mode 100644
-index 0000000..b3e895f
+index 0000000..fe254fc
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/auth_screen.rs
 @@ -0,0 +1,2370 @@
@@ -1091,7 +1091,7 @@ index 0000000..b3e895f
 +            let code = self.invite_code.value.trim().to_owned();
 +            if code.is_empty() {
 +                self.local_error = Some(if fr {
-+                    "Veuillez saisir un code d'invitation.".into()
++                    "Entre un code d'invitation.".into()
 +                } else {
 +                    "Please enter an invite code.".into()
 +                });
@@ -1112,7 +1112,7 @@ index 0000000..b3e895f
 +            let email = self.forgot_email.value.trim().to_owned();
 +            if email.is_empty() || !email.contains('@') || !email.contains('.') {
 +                self.local_error = Some(if fr {
-+                    "Saisissez une adresse e-mail valide.".into()
++                    "Entre une adresse e-mail valide.".into()
 +                } else {
 +                    "Enter a valid email address.".into()
 +                });
@@ -1131,7 +1131,7 @@ index 0000000..b3e895f
 +                let pw = self.password.value.clone();
 +                if id.is_empty() || pw.is_empty() {
 +                    self.local_error = Some(if fr {
-+                        "Saisissez votre pseudo/e-mail et mot de passe.".into()
++                        "Entre ton pseudo ou e-mail et ton mot de passe.".into()
 +                    } else {
 +                        "Enter your username/email and password.".into()
 +                    });
@@ -1289,7 +1289,7 @@ index 0000000..b3e895f
 +
 +        if self.device_auth.active {
 +            let sub = if fr {
-+                "Scannez ce code avec votre téléphone ou ouvrez play.minefactory.fr/link :"
++                "Scanne ce code avec ton téléphone ou ouvre play.minefactory.fr/link :"
 +            } else {
 +                "Scan this code with your phone or open play.minefactory.fr/link:"
 +            };
@@ -1375,7 +1375,7 @@ index 0000000..b3e895f
 +            let status_txt = if self.device_auth.status == "loading" {
 +                if fr { "Préparation..." } else { "Preparing..." }
 +            } else if fr {
-+                "En attente de validation sur votre téléphone..."
++                "En attente de validation sur ton téléphone..."
 +            } else {
 +                "Waiting for approval on your phone..."
 +            };
@@ -1409,7 +1409,7 @@ index 0000000..b3e895f
 +            y += 26.0;
 +        } else if self.state.invite_needed {
 +            let sub = if fr {
-+                "Saisissez votre code d'invitation pour rejoindre le serveur :"
++                "Entre ton code d'invitation pour rejoindre le serveur :"
 +            } else {
 +                "Enter your server invite code to join play.minefactory.fr:"
 +            };
@@ -1451,7 +1451,7 @@ index 0000000..b3e895f
 +            y += 28.0;
 +        } else if self.state.signed_in {
 +            let signed_line = if fr {
-+                format!("Connecté en tant que : {}", self.state.display_name)
++                format!("Compte actif : {}", self.state.display_name)
 +            } else {
 +                format!("Signed in as: {}", self.state.display_name)
 +            };
@@ -1660,7 +1660,7 @@ index 0000000..b3e895f
 +            y += 28.0;
 +        } else if self.forgot_mode {
 +            let sub = if fr {
-+                "Saisissez l'adresse e-mail liée à votre compte pour recevoir un lien de réinitialisation (valable 30 min) :"
++                "Entre l'e-mail lié à ton compte pour recevoir un lien de réinitialisation (valable 30 min) :"
 +            } else {
 +                "Enter the email linked to your account to receive a password reset link (valid 30 min):"
 +            };
@@ -1735,7 +1735,7 @@ index 0000000..b3e895f
 +                    self.state.in_app_name.as_str()
 +                };
 +                let notice_txt = if fr {
-+                    format!("Google & Passkey sont bloqués dans {app_label}. Ouvrez dans Safari / Chrome :")
++                    format!("Google & Passkey sont bloqués dans {app_label}. Ouvre dans Safari / Chrome :")
 +                } else {
 +                    format!("Google & Passkey are blocked inside {app_label}. Open in Safari / Chrome:")
 +                };
@@ -2283,7 +2283,7 @@ index 0000000..b3e895f
 +            ActiveField::Password | ActiveField::RegPassword => {
 +                if fr { "Mot de passe" } else { "Password" }
 +            }
-+            ActiveField::ForgotEmail => if fr { "vous@exemple.fr" } else { "you@example.com" },
++            ActiveField::ForgotEmail => if fr { "toi@exemple.fr" } else { "you@example.com" },
 +            ActiveField::RegUsername | ActiveField::AccountUsername => {
 +                if fr { "Pseudo" } else { "Username" }
 +            }
@@ -2535,7 +2535,7 @@ index 0000000..b3e895f
 +                let uname = self.reg_username.value.trim().to_owned();
 +                if uname.len() < 3 || uname.len() > 16 {
 +                    self.local_error = Some(if is_french() {
-+                        "Choisissez d'abord un pseudo (3 à 16 caractères).".into()
++                        "Choisis d'abord un pseudo (3 à 16 caractères).".into()
 +                    } else {
 +                        "Choose a username (3-16 chars) first.".into()
 +                    });
@@ -4315,7 +4315,7 @@ index 0347d41..8a3dedf 100644
          }
 diff --git a/crates/horizon-client/src/game/interface/issue_report_screen.rs b/crates/horizon-client/src/game/interface/issue_report_screen.rs
 new file mode 100644
-index 0000000..3f9d842
+index 0000000..17d11a3
 --- /dev/null
 +++ b/crates/horizon-client/src/game/interface/issue_report_screen.rs
 @@ -0,0 +1,697 @@
@@ -4582,7 +4582,7 @@ index 0000000..3f9d842
 +        let in_body = cursor.1 >= header_h && cursor.1 < footer_y;
 +
 +        let intro = if fr {
-+            "Décrivez brièvement le problème. Le contexte technique anonyme (appareil, étape, mémoire) est joint automatiquement."
++            "Décris brièvement le problème. Le contexte technique anonyme (appareil, étape, mémoire) est joint automatiquement."
 +        } else {
 +            "Briefly describe what went wrong. Anonymous technical context (device, stage, memory) is attached automatically."
 +        };
@@ -4722,7 +4722,7 @@ index 0000000..3f9d842
 +            "sent" => {
 +                let msg = if self.state.ref_id.is_empty() {
 +                    if fr {
-+                        "Merci ! Votre rapport anonyme a bien été envoyé.".to_owned()
++                        "Merci ! Ton rapport anonyme a bien été envoyé.".to_owned()
 +                    } else {
 +                        "Thank you! Your anonymous report has been sent.".to_owned()
 +                    }
@@ -4736,7 +4736,7 @@ index 0000000..3f9d842
 +            }
 +            "error" => {
 +                let msg = if fr {
-+                    "Impossible d'envoyer pour le moment. Vérifiez votre connexion et réessayez."
++                    "Impossible d'envoyer pour le moment. Vérifie ta connexion et réessaie."
 +                } else {
 +                    "Could not send right now. Check your connection and try again."
 +                };
@@ -8347,7 +8347,7 @@ index 0000000..8942431
 +    }
 +}
 diff --git a/crates/horizon-client/src/game/interface/startup_menu.rs b/crates/horizon-client/src/game/interface/startup_menu.rs
-index 22a234b..c383101 100644
+index 22a234b..ac9a669 100644
 --- a/crates/horizon-client/src/game/interface/startup_menu.rs
 +++ b/crates/horizon-client/src/game/interface/startup_menu.rs
 @@ -15,11 +15,14 @@ pub(super) struct StartupMenu {
@@ -9023,7 +9023,7 @@ index 22a234b..c383101 100644
 +            let (pct, failed) = (100u32, false);
 +            let status_str = if failed {
 +                if is_fr {
-+                    "Erreur de téléchargement des ressources. Rechargez la page.".into()
++                    "Erreur de téléchargement des ressources. Recharge la page.".into()
 +                } else {
 +                    "Resource download failed. Please reload the page.".into()
 +                }
@@ -9731,7 +9731,7 @@ index 3cfd5d8..a6f37cb 100644
 +    }
  }
 diff --git a/crates/horizon-client/src/title.rs b/crates/horizon-client/src/title.rs
-index 7f18141..b714211 100644
+index 7f18141..962bfeb 100644
 --- a/crates/horizon-client/src/title.rs
 +++ b/crates/horizon-client/src/title.rs
 @@ -109,26 +109,19 @@ fn recover_issues(dir: &Path) -> [Option<crate::save::DatIssue>; 2] {
@@ -9794,7 +9794,7 @@ index 7f18141..b714211 100644
 +        // bilingual lines keep the gear and the furnace legible on the web.
 +        let splashes = if cfg!(target_arch = "wasm32") {
 +            if lang::code().starts_with("fr") {
-+                "Ça chauffe !\nÀ vos fourneaux !\nPlein gaz !\nL'usine tourne !"
++                "Ça chauffe !\nÀ tes fourneaux !\nPlein gaz !\nL'usine tourne !"
 +            } else {
 +                "Fire it up!\nFull steam ahead!\nFreshly forged!\nMade of copper!"
 +            }
@@ -9966,7 +9966,7 @@ index 7f18141..b714211 100644
              let quad = batch
                  .vertices
 diff --git a/crates/horizon-client/src/title/draw.rs b/crates/horizon-client/src/title/draw.rs
-index 2e05b72..2cc5bba 100644
+index 2e05b72..95b47e0 100644
 --- a/crates/horizon-client/src/title/draw.rs
 +++ b/crates/horizon-client/src/title/draw.rs
 @@ -1,5 +1,49 @@
@@ -10042,7 +10042,7 @@ index 2e05b72..2cc5bba 100644
                  if let Some(splash) = self.splash_text(hide_splash) {
                      let tw = HudBatch::text_width(atlas, splash);
                      let start = batch.vertices.len();
-@@ -139,19 +197,18 @@ impl Title {
+@@ -139,56 +197,29 @@ impl Title {
                          rgba(255, 255, 0, 255),
                          true,
                      );
@@ -10070,7 +10070,47 @@ index 2e05b72..2cc5bba 100644
                          ];
                      }
                  }
-@@ -681,11 +738,21 @@ impl Title {
+-                let version = format!("Horizon {} (Rust)", horizon_core::VANILLA_VERSION);
+-                batch.text(atlas, &version, 2.0, h - 10.0, u32::MAX, true);
++                // Minefactory: hide bottom-left version and bottom-right disclaimer footer texts
++                // for a clean Title Screen (legal & credits live on minefactory.fr).
++                self.credits_button.set([0.0; 4]);
+                 // A nightly names its build in the top-left corner, the one spot no button reaches at any GUI
+                 // scale, so screenshots and reports say which build they come from.
+                 if let Some(nightly) = horizon_core::release::nightly_label() {
+                     batch.text(atlas, &nightly, 2.0, 2.0, u32::MAX, true);
+                 }
+-                let notice = &lang::get_or(
+-                    "horizon.title.not_affiliated",
+-                    "Not affiliated with Mojang or Microsoft",
+-                );
+-                // TitleScreen.init's `PlainTextButton`: the text's width wide, 10
+-                // high at `height - 10`; `extractContents` underlines it while
+-                // hovered or focused, and its press opens the credits.
+-                let tw = HudBatch::text_width(atlas, notice).ceil();
+-                let rect = [w - tw - 2.0, h - 10.0, tw, 10.0];
+-                self.credits_button.set(rect);
+-                crate::widgets::record_with_id(
+-                    Some("not-affiliated-with-mojang-or-microsoft"),
+-                    notice,
+-                    rect,
+-                    true,
+-                    crate::widgets::Kind::Button,
+-                );
+-                let inside = cursor.0 >= rect[0]
+-                    && cursor.0 < rect[0] + rect[2]
+-                    && cursor.1 >= rect[1]
+-                    && cursor.1 < rect[1] + rect[3];
+-                crate::widgets::widget_cursor(inside, true);
+-                let mut text = Text::literal(notice);
+-                if inside {
+-                    text = text.underlined();
+-                }
+-                batch.text_styled(atlas, &text, rect[0], rect[1], u32::MAX, true);
+             }
+             Mode::Select { worlds, selected } => {
+                 crate::ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+@@ -681,11 +712,21 @@ impl Title {
                      (70.0, 90.0, key, fallback, color)
                  } else {
                      let top = confirm_top(h, lines.len());
@@ -10094,7 +10134,7 @@ index 2e05b72..2cc5bba 100644
                          u32::MAX,
                      )
                  };
-@@ -937,3 +1004,43 @@ impl Title {
+@@ -937,3 +978,43 @@ impl Title {
          }
      }
  }

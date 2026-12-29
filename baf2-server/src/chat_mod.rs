@@ -51,7 +51,7 @@ impl ChatModerationState {
                 None => {
                     self.blocked_total.fetch_add(1, Ordering::Relaxed);
                     return ChatDecision::Block {
-                        reason: "[Modération] Vous êtes actuellement réduit au silence (mute permanent).".into(),
+                        reason: "[Modération] Ton compte est muet de façon permanente.".into(),
                         category: "muted",
                     };
                 }
@@ -62,9 +62,9 @@ impl ChatModerationState {
                     self.blocked_total.fetch_add(1, Ordering::Relaxed);
                     return ChatDecision::Block {
                         reason: if mins > 0 {
-                            format!("[Modération] Vous êtes mute pour encore {mins}m {secs}s.")
+                            format!("[Modération] Chat suspendu encore {mins}m {secs}s.")
                         } else {
-                            format!("[Modération] Vous êtes mute pour encore {secs}s.")
+                            format!("[Modération] Chat suspendu encore {secs}s.")
                         },
                         category: "muted",
                     };
@@ -84,7 +84,7 @@ impl ChatModerationState {
                     let wait = (slowmode_secs as i64 - elapsed).max(1);
                     self.blocked_total.fetch_add(1, Ordering::Relaxed);
                     return ChatDecision::Block {
-                        reason: format!("[Chat] Mode lent actif : patientez encore {wait}s."),
+                        reason: format!("[Chat] Mode lent actif : patiente encore {wait} s."),
                         category: "slowmode",
                     };
                 }
@@ -101,7 +101,7 @@ impl ChatModerationState {
             if burst.len() >= BURST_MAX_MESSAGES {
                 self.blocked_total.fetch_add(1, Ordering::Relaxed);
                 return ChatDecision::Block {
-                    reason: "[Chat] Anti-spam : ralentissez vos messages.".into(),
+                    reason: "[Chat] Anti-spam : ralentis tes messages.".into(),
                     category: "spam_burst",
                 };
             }

@@ -395,7 +395,7 @@ pub fn support_card(fr: bool) -> Text {
     ]);
     let body = colored(
         if fr {
-            "Aidez à financer les serveurs et débloquez le badge cosmétique [Fondateur] (activable via /badge)."
+            "Aide à financer les serveurs et débloque le badge cosmétique [Fondateur] (activable via /badge)."
         } else {
             "Help fund the servers and unlock the cosmetic [Fondateur] badge (toggle anytime with /badge)."
         },
@@ -428,7 +428,7 @@ pub fn founder_unlock_card(fr: bool) -> Text {
     );
     let body = colored(
         if fr {
-            "Votre soutien contribue directement à Minefactory. Utilisez /badge pour afficher ou masquer votre badge chat."
+            "Ton soutien aide directement Minefactory. Utilise /badge pour afficher ou masquer ton badge en chat."
         } else {
             "Your support directly powers Minefactory. Use /badge anytime to show or hide your chat badge."
         },
@@ -573,9 +573,9 @@ pub fn whisper_line(incoming: bool, peer: &str, from: &str, body: &str, may_scra
 
 pub fn tpa_received_line(sender: &str, here: bool) -> Text {
     let prompt = if here {
-        " vous invite à le rejoindre (60s) "
+        " t'invite à le rejoindre (60s) "
     } else {
-        " demande à se téléporter sur vous (60s) "
+        " demande à se téléporter sur toi (60s) "
     };
     line([
         Text::literal("[TPA] "),
@@ -710,7 +710,7 @@ pub fn trade_active_line(a: &str, b: &str) -> Text {
         clickable_player_name(a),
         colored(" <-> ", CHAT_TEXT_DIM),
         clickable_player_name(b),
-        colored(") · Tenez un item : ", CHAT_TEXT_SOFT),
+        colored(") · Tiens un objet : ", CHAT_TEXT_SOFT),
         action_pill("+1", 0x6FD3FF, TextClick::RunCommand("/trade_add 1".into()), "Ajouter 1 item en main"),
         Text::literal(" "),
         action_pill("+64", 0x6FD3FF, TextClick::RunCommand("/trade_add 64".into()), "Ajouter 64 items en main"),
@@ -733,9 +733,17 @@ pub fn trade_offer_updated_line(count: u32, item_label: &str) -> Text {
 
 pub fn coop_invite_line(code: &str, members: &[(String, String)]) -> Text {
     let join_cmd = format!("/coop_join {code}");
+    let join_url = format!("https://play.minefactory.fr/?coop={code}");
     let mut parts = vec![
         Text::literal("[Co-op] "),
         colored(format!("Code (24h · 4 usages) : {code} "), CHAT_TEXT),
+        action_pill(
+            "Lien 1-clic",
+            0xF2B33D,
+            TextClick::CopyToClipboard(join_url),
+            "Copier le lien direct (ton ami clique et arrive directement sur ton île)",
+        ),
+        Text::literal(" "),
         action_pill(
             "Copier",
             0x6FD3FF,
@@ -1131,14 +1139,14 @@ pub fn palette(name: &str) -> Vec<Text> {
             Text::literal("[Couleurs] "),
             name_text(name),
             colored(" » ", CHAT_TEXT_DIM),
-            colored("vos messages ressemblent à ceci", text_color.unwrap_or(0xFFFFFF)),
+            colored("tes messages ressemblent à ça", text_color.unwrap_or(0xFFFFFF)),
         ]),
         row("Pseudo", swatches("pseudo").collect()),
         row("Pseudo en dégradé", gradients.collect()),
         row("Messages", swatches("texte").collect()),
         row("Dans un message", codes),
         line([
-            colored("Cliquez une couleur, écrivez /couleur pseudo #FF8800, ou ", CHAT_TEXT_SOFT),
+            colored("Clique une couleur, tape /couleur pseudo #FF8800, ou ", CHAT_TEXT_SOFT),
             reset,
             colored(".", CHAT_TEXT_SOFT),
         ]),
@@ -1153,7 +1161,7 @@ pub fn look_preview(name: &str, saved: bool) -> Text {
         Text::literal("[Couleurs] "),
         name_text(name),
         colored(" » ", CHAT_TEXT_DIM),
-        colored("voilà vos nouvelles couleurs", color),
+        colored("voilà tes nouvelles couleurs", color),
         colored(note, CHAT_TEXT_DIM),
     ])
 }
@@ -1306,7 +1314,7 @@ mod tests {
     fn restart_sentences_become_cards() {
         let read = |left: u32| {
             Announcement::read(
-                &format!("[Minefactory] Mise à jour du serveur — redémarrage dans {left} s (vos îles seront sauvegardées)."),
+                &format!("[Minefactory] Mise à jour du serveur — redémarrage dans {left} s (îles sauvegardées)."),
                 left <= 10,
             )
         };
@@ -1314,10 +1322,10 @@ mod tests {
         assert_eq!((first.countdown, kind_of(&first.card())), (Some(60), Some(ChatCardKind::Restart)));
         assert_eq!(
             first.card().plain(),
-            "Redémarrage dans 60 s\nMise à jour du serveur — Vos îles seront sauvegardées"
+            "Redémarrage dans 60 s\nMise à jour du serveur — Îles sauvegardées"
         );
         assert_eq!(kind_of(&read(10).card()), Some(ChatCardKind::Urgent));
-        assert_eq!(read(10).card().plain(), "Redémarrage dans 10 s · Vos îles seront sauvegardées");
+        assert_eq!(read(10).card().plain(), "Redémarrage dans 10 s · Îles sauvegardées");
         let shown: Vec<u32> = [60, 30, 15, 10, 5, 3, 2].into_iter().filter(|&s| read(s).shows_in_chat()).collect();
         assert_eq!(shown, [60, 30, 15, 10, 5]);
 

@@ -196,10 +196,10 @@ pub fn wind(dx: f64, dz: f64) -> &'static str {
 /// What the old workers left written, when a tablet does not point anywhere.
 const TABLET_LINES: [&str; 20] = [
     "« Jour 212. Le convoyeur tourne encore. Plus personne ne sait ce qu'il transporte. »",
-    "« Ne creusez pas ici. Ne posez rien non plus. Le sol s'en souvient. »",
+    "« Ne creuse pas ici. Ne pose rien non plus. Le sol s'en souvient. »",
     "« Le contremaître dit que la comète était prévue. Le contremaître ment très bien. »",
     "« Tout ce qui tombe ici se relève au cycle suivant. Nous aussi, apparemment. »",
-    "« Si vous lisez ceci, c'est que le coffre d'à côté est déjà vide. Désolé. »",
+    "« Si tu lis ceci, c'est que le coffre d'à côté est déjà vide. Désolé. »",
     "« Rappel : les leviers ouvrent des grilles. Les grilles ne s'ouvrent pas à coups de pioche. »",
     "« Trois clés, trois coffres. Le fer, la volte, l'étoile. Le reste n'est que de la patience. »",
     "« On a nourri les vaches. Elles donnent encore. Ne leur faites pas de mal, elles n'y sont pour rien. »",
@@ -208,13 +208,13 @@ const TABLET_LINES: [&str; 20] = [
     "« Le cargo n'a jamais vu la mer. C'est la mer qui est partie. »",
     "« Ils ont bâti un pont pour ne pas descendre. Puis le pont est tombé. »",
     "« Une forge dans un volcan : aucune facture de charbon, quelques soucis d'assurance. »",
-    "« Quand le ciel gronde, les rôdeurs sortent. Quand une étoile tombe, courez vers elle, pas l'inverse. »",
+    "« Quand le ciel gronde, les rôdeurs sortent. Quand une étoile tombe, cours vers elle, pas l'inverse. »",
     "« Un marteau pour l'or. Un brise-veine pour la voltite. Une foreuse pour ce qui vient du ciel. »",
     "« Les relais ramènent chez soi. Ceux qui les ont posés ne sont jamais rentrés. »",
     "« Le sel conserve tout, sauf les bonnes décisions. »",
     "« Avis au personnel : le niveau 2 de la mine est fermé jusqu'à nouvel éboulement. »",
     "« Quelqu'un a compté les cycles sur ce mur. Puis le mur s'est régénéré. »",
-    "« Il y a un nid tout en haut. N'y montez que si vous savez redescendre. »",
+    "« Il y a un nid tout en haut. N'y monte que si tu sais redescendre. »",
 ];
 
 /// What the tablet at `pos` says, plus the pointed site `(site_id, kind, [x, y, z])` when it

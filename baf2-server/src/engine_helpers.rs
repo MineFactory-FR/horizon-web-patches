@@ -668,10 +668,10 @@ impl Baf2Engine {
                     started_tick: rt.tick,
                     duration_ticks: PVP_EXTRACTION_TICKS,
                     start_pos: cur_pos,
-                    label: "Extraction PvP -> Mon Île (ne bougez pas)".to_owned(),
+                    label: "Extraction PvP -> Mon Île (ne bouge pas)".to_owned(),
                 },
             );
-            set_toast(rt, uuid, "Extraction en cours (3 s) — ne bougez pas et évitez tout combat !");
+            set_toast(rt, uuid, "Extraction en cours (3 s) — ne bouge pas et évite le combat !");
             play_oneshot(host, overworld, rt, player, "baf2:power_pulse", 0.65, 0.9);
             push_hud_sync(host, overworld, rt, player);
             return;
@@ -715,10 +715,10 @@ impl Baf2Engine {
                     started_tick: rt.tick,
                     duration_ticks: PVP_EXTRACTION_TICKS,
                     start_pos: cur_pos,
-                    label: "Extraction PvP -> Hub (ne bougez pas)".to_owned(),
+                    label: "Extraction PvP -> Hub (ne bouge pas)".to_owned(),
                 },
             );
-            set_toast(rt, uuid, "Extraction vers le Hub (3 s) — ne bougez pas !");
+            set_toast(rt, uuid, "Extraction vers le Hub (3 s) — ne bouge pas !");
             push_hud_sync(host, overworld, rt, player);
             return;
         }
@@ -827,10 +827,10 @@ impl Baf2Engine {
                     started_tick: rt.tick,
                     duration_ticks: PVP_EXTRACTION_TICKS,
                     start_pos: cur_pos,
-                    label: "Extraction PvP -> /back (ne bougez pas)".to_owned(),
+                    label: "Extraction PvP -> /back (ne bouge pas)".to_owned(),
                 },
             );
-            set_toast(rt, uuid, "Extraction /back (3 s) — ne bougez pas !");
+            set_toast(rt, uuid, "Extraction /back (3 s) — ne bouge pas !");
             play_oneshot(host, overworld, rt, player, "baf2:power_pulse", 0.65, 0.9);
             push_hud_sync(host, overworld, rt, player);
             return;
@@ -874,7 +874,7 @@ impl Baf2Engine {
             });
             let Some(seed) = cur_seed else {
                 rt.back_locations.remove(&uuid);
-                let msg = "[Back] Position expirée : The Wilds s'est régénéré.";
+                let msg = "[Back] Position expirée : les Wilds se sont régénérés.";
                 let _ = player.tell(host, Text::literal(msg));
                 set_toast(rt, uuid, msg);
                 push_hud_sync(host, overworld, rt, player);
@@ -913,16 +913,16 @@ impl Baf2Engine {
             match res {
                 Some(Ok(Some(_))) => {
                     play_oneshot(host, overworld, rt, player, "baf2:teleport_whoosh", 0.78, 1.05);
-                    set_toast(rt, uuid, "[Back] Retour à votre position dans The Wilds.");
+                    set_toast(rt, uuid, "[Back] Retour à ta position dans les Wilds.");
                 }
                 Some(Ok(None)) => {
-                    set_toast(rt, uuid, "[Back] Préparation de la zone dans The Wilds...");
+                    set_toast(rt, uuid, "[Back] Préparation de la zone dans les Wilds...");
                 }
                 Some(Err(err)) => {
                     set_toast(rt, uuid, format!("[Back] {err}"));
                 }
                 None => {
-                    set_toast(rt, uuid, "[Back] The Wilds est indisponible.");
+                    set_toast(rt, uuid, "[Back] Les Wilds sont indisponibles.");
                 }
             }
             push_hud_sync(host, overworld, rt, player);
@@ -999,7 +999,7 @@ impl Baf2Engine {
             let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
             apply_dynamic_view_distance(host, rt, player, DIM_ISLANDS);
             play_oneshot(host, overworld, rt, player, "baf2:teleport_whoosh", 0.78, 1.05);
-            set_toast(rt, uuid, "[Back] Retour à votre position précédente.");
+            set_toast(rt, uuid, "[Back] Retour à ta position précédente.");
             push_hud_sync(host, overworld, rt, player);
             return;
         }
@@ -1077,7 +1077,7 @@ impl Baf2Engine {
             }
         } else {
             let slot = rt.slot_for_player(uuid);
-            (String::new(), "Votre Île".to_owned(), slot, true)
+            (String::new(), "Ton Île".to_owned(), slot, true)
         };
 
         let _ = island_id;
@@ -1182,7 +1182,7 @@ impl Baf2Engine {
             return;
         };
         if visitor.uuid() == actor.uuid() {
-            let _ = actor.tell(host, Text::literal("[Île] Vous ne pouvez pas vous expulser vous-même."));
+            let _ = actor.tell(host, Text::literal("[Île] Tu ne peux pas t'expulser toi-même."));
             return;
         }
         let my_slot = rt.slot_for_player(actor.uuid());
@@ -1191,7 +1191,7 @@ impl Baf2Engine {
         if my_isl.is_some() && my_isl == vis_isl {
             let _ = actor.tell(
                 host,
-                Text::literal("[Île] Utilisez /coop_kick pour retirer un membre co-op."),
+                Text::literal("[Île] Utilise /coop_kick pour retirer un membre co-op."),
             );
             return;
         }
@@ -1203,7 +1203,7 @@ impl Baf2Engine {
         if !on_my_island {
             let _ = actor.tell(
                 host,
-                Text::literal(format!("[Île] {clean} ne se trouve pas actuellement sur votre île.")),
+                Text::literal(format!("[Île] {clean} ne se trouve pas actuellement sur ton île.")),
             );
             return;
         }
@@ -1211,7 +1211,7 @@ impl Baf2Engine {
         self.execute_teleport_home_now(host, overworld, rt, visitor);
         let _ = visitor.tell(
             host,
-            Text::literal("[Visite] Vous avez été renvoyé sur votre île par le propriétaire."),
+            Text::literal("[Visite] Retour sur ton île demandé par le propriétaire."),
         );
         let _ = actor.tell(
             host,
@@ -1311,7 +1311,7 @@ impl Baf2Engine {
         let _ = visitor.tell(
             host,
             Text::literal(format!(
-                "[Visite] {host_name} a accepté votre demande ! Bienvenue sur {island_name} (lecture seule anti-grief)."
+                "[Visite] {host_name} a accepté ta demande ! Bienvenue sur {island_name} (lecture seule anti-grief)."
             )),
         );
         push_hud_sync(host, overworld, rt, visitor);
@@ -1346,7 +1346,7 @@ impl Baf2Engine {
                     && bm.wilds_seed == Some(w.active_seed)
             });
             if !valid_wilds || host.level(&bm.dim).is_none() {
-                set_toast(rt, uuid, "Homing Beacon: ancienne instance The Wilds réinitialisée.");
+                set_toast(rt, uuid, "Balise Aller-Retour : ancienne carte des Wilds réinitialisée.");
                 push_hud_sync(host, overworld, rt, player);
                 return;
             }

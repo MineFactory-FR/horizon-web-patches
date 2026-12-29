@@ -5,12 +5,12 @@ published_at: 2026-12-24T13:00Z
 title: Journal des nouveautés bilingue, filtres et page Web
 title_en: Bilingual patch notes, filters, and web changelog
 ---
-- Le journal en jeu (touche N ou /patchnotes) classe les mises à jour dans leur ordre exact, les regroupe par date et ajoute des filtres par catégorie.
-- Toutes les nouveautés, badges, dates et annonces de connexion s'affichent désormais dans votre langue (français ou anglais) sans rappel en double.
-- Faites défiler le journal à la molette, à la barre de défilement ou au clavier (flèches, Page Haut et Page Bas).
-- L'historique complet des mises à jour est désormais centralisé et consultable en parallèle sur minefactory.fr/fr/changelog/ avec flux RSS dédié.
+- Le journal en jeu (touche N ou /patchnotes) trie les mises à jour par date avec des filtres par catégorie.
+- Nouveautés, badges, dates et rappels de connexion s'affichent dans ta langue (FR ou EN) sans doublon.
+- Fais défiler le journal à la molette, à la barre latérale ou au clavier (flèches, Page Haut et Page Bas).
+- L'historique complet est publié au même format sur minefactory.fr/fr/changelog/ avec un flux RSS.
 ---en---
-- The in-game journal (N key or /patchnotes) now lists updates in exact chronological order, grouped by date with category filters.
-- All patch notes, category badges, dates, and login chat announcements now match your game language (French or English) without repeat spam.
-- Navigate the journal with your scroll wheel, draggable scrollbar, or keyboard (arrow keys, Page Up, and Page Down).
-- The full update history is now mirrored from the same source on minefactory.fr/changelog/ with dedicated RSS and JSON feeds.
+- The in-game journal (N key or /patchnotes) sorts updates chronologically by date with category filters.
+- Patch notes, category badges, dates, and login reminders match your game language (FR or EN) with no duplicates.
+- Scroll the journal with your wheel, scrollbar, or keyboard (arrow keys, Page Up, Page Down).
+- The full update log is mirrored on minefactory.fr/changelog/ with a dedicated RSS feed.

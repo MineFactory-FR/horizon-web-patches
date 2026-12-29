@@ -968,7 +968,7 @@ pub fn detect_multiblock(reader: &dyn BlockReader, seed_pos: [i32; 3]) -> Option
                         edges_ok = false;
                         if first_error.is_none() {
                             first_error = Some(format!(
-                                "Arete manquante en [{}, {}, {}] : placez un Reactor Frame.",
+                                "Arête manquante en [{}, {}, {}] : pose un Châssis de Réacteur.",
                                 x, y, z
                             ));
                         }
@@ -994,7 +994,7 @@ pub fn detect_multiblock(reader: &dyn BlockReader, seed_pos: [i32; 3]) -> Option
                             faces_sealed = false;
                             if first_error.is_none() {
                                 first_error = Some(format!(
-                                    "Face ouverte en [{}, {}, {}] : fermez avec Frame, Glass ou Port.",
+                                    "Face ouverte en [{}, {}, {}] : ferme avec Châssis, Vitre ou Port.",
                                     x, y, z
                                 ));
                             }
@@ -1188,12 +1188,12 @@ pub fn detect_multiblock(reader: &dyn BlockReader, seed_pos: [i32; 3]) -> Option
 
     if first_error.is_none() {
         if ports.is_empty() {
-            first_error = Some("Ajoutez au moins 1 Reactor Port sur une face du chassis.".into());
+            first_error = Some("Ajoute au moins 1 Port de Réacteur sur une face du châssis.".into());
         } else if let Some(inv) = interior_invalid {
             first_error = Some(inv);
         } else if uranium_blocks == 0 {
             first_error = Some(
-                "Placez au moins 1 Uranium Block a l'interieur (+ Graphite & Eau recommandees)."
+                "Pose au moins 1 Barre de Combustible à l'intérieur (+ Graphite et Eau recommandés)."
                     .into(),
             );
         }
@@ -1202,7 +1202,7 @@ pub fn detect_multiblock(reader: &dyn BlockReader, seed_pos: [i32; 3]) -> Option
     let valid = first_error.is_none();
     let diagnostic = first_error.unwrap_or_else(|| {
         format!(
-            "Reacteur {}x{}x{} valide ({}U · {}G · {} H2O · {} Ports)",
+            "Réacteur {}x{}x{} valide ({}U · {}G · {} H2O · {} Ports)",
             w,
             h,
             d,
@@ -1257,46 +1257,46 @@ pub fn build_tutorial_hud(det: &DetectedReactor, running: bool) -> ReactorTutori
     let done = checks.iter().filter(|&&c| c).count();
     let (title, instruction, progress) = match step {
         0 => (
-            "1/6 · Cadre Chassis (Reactor Frame)",
-            "Posez les 12 aretes en Reactor Frame (min. 3x3x3, taille libre).",
+            "1/6 · Cadre du Châssis",
+            "Pose les 12 arêtes en Châssis de Réacteur (min. 3×3×3, taille libre).",
             format!(
                 "Structure actuelle : {}x{}x{}",
                 det.dims[0], det.dims[1], det.dims[2]
             ),
         ),
         1 => (
-            "2/6 · Cellules Uranium (Uranium Block)",
-            "Placez des Uranium Block dans la chambre interieure.",
+            "2/6 · Combustible",
+            "Pose des Barres de Combustible dans la chambre intérieure.",
             format!("Uranium : {} bloc(s) (min. 1)", det.uranium_blocks),
         ),
         2 => (
-            "3/6 · Moderateur Graphite (Graphite Block)",
-            "Placez des Graphite Block a cote de l'Uranium (+efficacite).",
+            "3/6 · Modérateur Graphite",
+            "Pose des Blocs de Graphite à côté des Barres (+efficacité).",
             format!("Graphite : {} bloc(s)", det.graphite_blocks),
         ),
         3 => (
-            "4/6 · Refroidissement Eau (Water)",
-            "Ajoutez des blocs d'Eau dans la chambre ou un Port H2O.",
+            "4/6 · Refroidissement Eau",
+            "Ajoute des Canaux / blocs d'Eau dans la chambre ou un Port Eau.",
             format!("Eau : {} bloc(s)", det.water_blocks),
         ),
         4 => (
-            "5/6 · Fermer Faces & Reactor Port",
-            "Fermez avec Reactor Glass/Frame + 1 Reactor Port (Wrench = Mode).",
+            "5/6 · Fermer les faces & Port",
+            "Ferme avec Vitre/Châssis + 1 Port de Réacteur (Clé = Mode).",
             format!(
-                "Ports : {} · Faces fermees : {}",
+                "Ports : {} · Faces fermées : {}",
                 det.ports.len(),
                 if det.faces_sealed { "OUI" } else { "NON" }
             ),
         ),
         5 => (
-            "6/6 · Demarrer la Centrale !",
-            "Clic droit sur n'importe quel bloc du chassis -> DEMARRER.",
-            "Structure 100% valide — prete au demarrage !".into(),
+            "6/6 · Démarrer la Centrale !",
+            "Clic droit sur n'importe quel bloc du châssis → DÉMARRER.",
+            "Structure valide — prête au démarrage !".into(),
         ),
         _ => (
-            "Centrale Nucleaire Operationnelle !",
-            "Agrandissez librement le chassis pour augmenter la puissance MW.",
-            format!("Etapes completees : {done}/6"),
+            "Centrale Nucléaire Opérationnelle !",
+            "Agrandis librement le châssis pour monter en puissance.",
+            format!("Étapes complétées : {done}/6"),
         ),
     };
     ReactorTutorialHud {

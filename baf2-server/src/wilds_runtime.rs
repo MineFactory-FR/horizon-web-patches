@@ -193,7 +193,7 @@ pub(crate) fn wilds_pull_lever(host: &mut dyn ServerHost, level: LevelRef, rt: &
     level.play_sound(host, "minecraft:block.iron_door.open", at, SoundSource::Blocks, 1.0, 0.7);
     level.play_sound(host, "minecraft:block.piston.contract", at, SoundSource::Blocks, 0.8, 0.6);
     rt.wilds_gates.insert((site.id, gate), WildsGate { lever: pos, blocks, last_inside: rt.tick });
-    set_toast(rt, uuid, "Un passage s'ouvre. Il se refermera après votre départ.");
+    set_toast(rt, uuid, "Un passage s'ouvre. Il se refermera après ton départ.");
 }
 
 /// The places of the Wild, once a second: an open gate closes once nobody has been in its place
@@ -261,7 +261,7 @@ pub(crate) fn tick_wilds_places(
             rt.wilds_traps.insert(trap.pos, tick);
             if rt.wilds_mobs.ambush(host, dim, seed, site.biome, trap.pos) > 0 {
                 level.play_sound(host, "minecraft:entity.zombie.break_wooden_door", *at, SoundSource::Hostile, 0.9, 0.7);
-                set_toast(rt, player.uuid(), "Une embuscade ! Le sol a cédé sous vos pas.");
+                set_toast(rt, player.uuid(), "Une embuscade ! Le sol cède sous tes pas.");
             }
         }
     }

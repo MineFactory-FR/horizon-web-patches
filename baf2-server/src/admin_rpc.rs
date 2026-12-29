@@ -1042,16 +1042,16 @@ pub fn try_handle_admin_rpc(
     if method == "POST" && path == "/internal/admin/reset/wilds" {
         let req = serde_json::from_slice::<ResetWildsRpcReq>(body).unwrap_or(ResetWildsRpcReq {
             actor: "admin-rpc".into(),
-            reason: "Régénération The Wilds".into(),
+            reason: "Régénération des Wilds".into(),
             alert_title: None,
             alert_body: None,
         });
         let actor = if req.actor.trim().is_empty() { "admin-rpc".into() } else { req.actor.trim().to_owned() };
-        let reason = if req.reason.trim().is_empty() { "Régénération The Wilds".into() } else { req.reason.trim().to_owned() };
+        let reason = if req.reason.trim().is_empty() { "Régénération des Wilds".into() } else { req.reason.trim().to_owned() };
         let alert_title = req
             .alert_title
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Régénération de The Wilds".into());
+            .unwrap_or_else(|| "Régénération des Wilds".into());
         let alert_body = req
             .alert_body
             .filter(|s| !s.trim().is_empty())
@@ -1090,7 +1090,7 @@ pub fn try_handle_admin_rpc(
         let disconnect_msg = req
             .disconnect_msg
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Reset du serveur Minefactory en cours — vous pouvez vous reconnecter dans quelques secondes.".into());
+            .unwrap_or_else(|| "Reset du serveur Minefactory en cours — tu pourras te reconnecter dans quelques secondes.".into());
         let reply = new_rpc_sync_reply();
         if let Ok(mut g) = ctx.staff.inner.lock() {
             g.pending_rpc_actions.push_back(StaffRpcAction::ResetWorldFull {

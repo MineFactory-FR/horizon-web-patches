@@ -2,13 +2,13 @@
 audience: players
 category: improvement
 published_at: 2026-12-25T22:45Z
-title: Chat mobile épuré, clavier à la demande et clics directs HUD
-title_en: Cleaner mobile chat, on-demand keyboard & direct HUD taps
+title: Chat mobile allégé, clavier à la demande et clics directs
+title_en: Cleaner mobile chat, on-demand keyboard, and direct taps
 ---
-- Ouvrir Chat n'affiche plus le clavier ni la barre iOS par surprise : utilisez la nouvelle icône clavier dédiée pour l'ouvrir avec une transition fluide.
-- Le raccourci / a été regroupé dans Chat pour alléger la barre supérieure mobile.
-- Sur mobile et tablette, touchez directement les boutons du chat à l'écran (Accepter, Refuser, profils) sans ouvrir le chat.
+- Ouvrir le chat n'ouvre plus le clavier iOS par surprise : touche l'icône clavier uniquement quand tu veux écrire.
+- Le raccourci / a été regroupé dans Chat pour alléger la barre haute mobile.
+- Sur mobile et tablette, touche directement les boutons du chat à l'écran (Accepter, Refuser, pseudos) sans ouvrir le chat.
 ---en---
-- Opening Chat no longer pops the iOS bar unexpectedly: tap the new keyboard icon whenever you want to type with a smooth transition.
-- The top / shortcut has been merged into Chat for a cleaner mobile toolbar.
-- On mobile and tablets, tap live chat actions (Accept, Deny, player names) directly on the HUD without opening chat.
+- Opening chat no longer pops the iOS keyboard by surprise: tap the keyboard icon only when you want to type.
+- The top / button merged into Chat for a cleaner mobile toolbar.
+- On phones and tablets, tap live chat actions (Accept, Deny, player names) straight on screen without opening chat.

@@ -69,7 +69,7 @@ pub fn classify_zone_in_dimension(dim_id: &str, pos: [i32; 3], wilds_seed: i64) 
 
 /// What a player is told when they come back from a death: nothing they carried was lost, in any
 /// world (`ADR-0015`, D-04). Short enough to be shown whole above the hotbar.
-pub const DEATH_KEEPS_ALL_MSG: &str = "Mort sans perte : tout votre inventaire est conservé.";
+pub const DEATH_KEEPS_ALL_MSG: &str = "Mort sans perte : tu gardes tout ton inventaire.";
 
 /// What a player is told when they try to break or place a block in the Wild: the line the
 /// client also shows when it does not start a dig (`wilds_harvest::TOAST_MAX_CHARS`).
@@ -100,7 +100,7 @@ pub fn can_player_edit_in_dimension(
                 return Err("Zone de vide hors île attribuée");
             };
             if !slot_manager.is_slot_strictly_active(slot) {
-                return Err("Île en cours de chargement ou de fermeture — patientez un instant");
+                return Err("Île en cours de chargement ou de fermeture — patiente un instant");
             }
             let role = db.get_member_role(island_id, player_uuid).ok().flatten();
             if role.is_some() {

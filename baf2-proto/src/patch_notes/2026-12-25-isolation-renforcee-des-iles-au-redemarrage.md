@@ -5,8 +5,8 @@ published_at: 2026-12-25T00:44Z
 title: Isolation renforcée des îles au redémarrage
 title_en: Stronger island isolation across restarts
 ---
-- Votre île est désormais nettoyée avant chaque chargement pour éviter toute superposition de blocs d'un autre joueur après un redémarrage du serveur.
-- La sauvegarde en fin de session ignore également les îles en cours de fermeture afin de préserver intégralement vos constructions.
+- Ton île est nettoyée avant chaque chargement pour empêcher tout bloc d'un autre joueur d'apparaître après un redémarrage.
+- La sauvegarde en fin de session ignore les îles déjà en fermeture pour garder tes constructions intactes.
 ---en---
-- Each island plot is now verified and cleared before loading so blocks from another player can never carry over after a server restart.
-- Shutdown saves also skip islands that are already unloading so your builds stay intact.
+- Each island plot is cleared before loading so blocks from another player can never linger after a server restart.
+- Shutdown saves skip islands that are already unloading so your builds stay intact.

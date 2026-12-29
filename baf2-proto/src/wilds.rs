@@ -68,14 +68,14 @@ pub fn wilds_chest_key(rank: u8) -> Option<&'static str> {
 /// What a player is told when they try to break or place a block in the Wild: by the server
 /// when it refuses the action, and by the client when it does not even start a dig the server
 /// would refuse. Short enough to be shown whole above the hotbar (60 characters).
-pub const WILDS_NO_EDIT_HINT: &str = "Wild : ni casse ni pose. Frappez filons, troncs et plantes.";
+pub const WILDS_NO_EDIT_HINT: &str = "Wilds : ni casse ni pose. Frappe filons, troncs et plantes.";
 
 /// What a player is told when they hit a chest of the Wild: it opens with a click.
 pub const WILDS_CHEST_CLICK_HINT: &str = "Clic droit pour ouvrir ce coffre.";
 
 /// What a player is told when they hit a block of the Wild they have emptied for this cycle: by
 /// the server when the hit reaches it, and by the client when the block already shows emptied.
-pub const WILDS_NODE_EMPTY_HINT: &str = "Épuisé : se recharge au prochain cycle du Wild.";
+pub const WILDS_NODE_EMPTY_HINT: &str = "Épuisé : revient au prochain cycle des Wilds.";
 
 /// Whether hitting `block_id` in the Wild gives something.
 pub fn is_wilds_harvest_block(block_id: &str) -> bool {
@@ -395,7 +395,7 @@ pub const WILDS_BIOMES: &[WildsBiomeDef] = &[
         accent_argb: 0xFF1F93B3,
         wonder: "Le Pont Brisé",
         pvp_enabled: true,
-        benefits: "PvP · Voltite et diamant au Vein Breaker, or",
+        benefits: "PvP · Voltite et diamant au Briseur de Filon, or",
         loot_items: &[
             ("baf2:raw_voltite", "Voltite"),
             ("minecraft:raw_gold", "Or"),
@@ -406,15 +406,15 @@ pub const WILDS_BIOMES: &[WildsBiomeDef] = &[
     WildsBiomeDef {
         index: 3,
         name: "Marais des Forges",
-        subtitle: "Fer, cuivre, Dusk Moss, or",
+        subtitle: "Fer, cuivre, Mousse, or",
         accent_argb: 0xFF4F8F77,
         wonder: "La Cité-Forge",
         pvp_enabled: false,
-        benefits: "Zone calme · Fer, cuivre, Dusk Moss, un peu d'or",
+        benefits: "Zone calme · Fer, cuivre, Mousse Crépusculaire, or",
         loot_items: &[
             ("minecraft:raw_iron", "Fer"),
             ("minecraft:raw_copper", "Cuivre"),
-            ("baf2:dusk_moss", "Dusk Moss"),
+            ("baf2:dusk_moss", "Mousse Crépusculaire"),
             ("minecraft:raw_gold", "Or"),
         ],
     },
@@ -425,7 +425,7 @@ pub const WILDS_BIOMES: &[WildsBiomeDef] = &[
         accent_argb: 0xFFB86B3B,
         wonder: "La Grande Fosse",
         pvp_enabled: false,
-        benefits: "Zone calme · Mines profondes, or à l'Iron Hammer",
+        benefits: "Zone calme · Mines profondes, or au Marteau 3×3",
         loot_items: &[
             ("minecraft:raw_copper", "Cuivre"),
             ("minecraft:raw_iron", "Fer"),
@@ -440,7 +440,7 @@ pub const WILDS_BIOMES: &[WildsBiomeDef] = &[
         accent_argb: 0xFFEE6F6F,
         wonder: "La Forge du Cratère",
         pvp_enabled: true,
-        benefits: "PvP · Uranium à la Starbore Drill, Voltite, lave",
+        benefits: "PvP · Uranium à la Foreuse Stellaire, Voltite, lave",
         loot_items: &[
             ("baf2:raw_uranium", "Uranium"),
             ("baf2:raw_voltite", "Voltite"),
@@ -455,7 +455,7 @@ pub const WILDS_BIOMES: &[WildsBiomeDef] = &[
         accent_argb: 0xFFB98CF0,
         wonder: "Le Cœur de Comète",
         pvp_enabled: true,
-        benefits: "PvP · Comète et Uranium à la Starbore Drill",
+        benefits: "PvP · Comète et Uranium à la Foreuse Stellaire",
         loot_items: &[
             ("baf2:comet_shard", "Éclat Comète"),
             ("baf2:isotope_shard", "Éclat Isotope"),

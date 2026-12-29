@@ -2,13 +2,13 @@
 audience: players
 category: fix
 published_at: 2026-12-24T21:39Z
-title: Vos outils s'usent de la même façon partout
+title: Tes outils s'usent de la même façon partout
 title_en: Your tools wear out the same way everywhere
 ---
-- Deux pioches identiques s'usaient différemment selon le lieu et le bloc : gisements et Wild n'usaient rien.
-- Un coup qui vous rapporte quelque chose use l'outil, sur votre île comme dans le Wild. Un coup refusé n'use rien.
-- Un outil ou une armure usé ne va plus sur un convoyeur, dans un silo ni dans un échange : rangez-le dans un coffre.
+- Deux pioches identiques ne s'usaient pas pareil selon l'endroit : gisements et Wilds n'usaient rien.
+- Un coup qui te rapporte un objet use l'outil, sur ton île comme dans les Wilds. Un coup bloqué n'use rien.
+- Un outil ou une armure entamé ne passe plus sur convoyeur, silo ni échange : range-le dans un coffre.
 ---en---
-- Two identical pickaxes wore out differently depending on place and block: deposits and the Wild cost nothing.
-- A dig that gives you something wears the tool, on your island and in the Wild. A refused dig costs nothing.
-- Worn tools and armor no longer go on belts, into silos or into trades: keep them in a chest.
+- Identical pickaxes previously wore down differently by location: deposits and The Wilds cost no durability.
+- Any dig that yields an item now wears the tool on your island and in The Wilds. Blocked hits cost nothing.
+- Damaged tools and armor no longer enter belts, silos, or trades: store them in a chest.

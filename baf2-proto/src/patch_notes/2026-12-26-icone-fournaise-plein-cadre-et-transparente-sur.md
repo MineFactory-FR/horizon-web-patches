@@ -2,11 +2,11 @@
 audience: players
 category: improvement
 published_at: 2026-12-26T01:37Z
-title: Icône fournaise plein cadre et transparente sur tous supports
-title_en: Full-bleed transparent furnace icon across all devices
+title: Icône Minefactory plein cadre sur tous les écrans
+title_en: Full-bleed transparent Minefactory icon everywhere
 ---
-- La fournaise Minefactory remplit désormais toute la surface sans marge et sur fond transparent dans vos onglets, favoris et raccourcis d'écran d'accueil.
-- L'icône reste nette et visible sur ordinateurs, iPhone, iPad, Android, tablettes, flux d'actualités et résultats de recherche, même pendant un redémarrage.
+- L'icône Minefactory remplit toute la surface sans marge sur fond transparent dans tes onglets, favoris et raccourcis d'écran d'accueil.
+- Elle reste nette sur ordinateur, iPhone, iPad, Android, tablettes, flux RSS et résultats de recherche.
 ---en---
-- The Minefactory furnace now fills the full frame with zero padding on a transparent background across browser tabs, bookmarks, and home-screen shortcuts.
-- The icon stays sharp across desktop, iPhone, iPad, Android, tablets, syndication feeds, and search results, including during server restarts.
+- The Minefactory icon fills the full frame with zero padding on a transparent background across tabs, bookmarks, and home-screen shortcuts.
+- It stays sharp on desktop, iPhone, iPad, Android, tablets, RSS feeds, and search results.

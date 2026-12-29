@@ -403,7 +403,7 @@ impl Baf2Engine {
         {
             let _ = player.tell(
                 host,
-                Text::literal("[Staff] Vous êtes gelé : toute téléportation est bloquée jusqu'à la fin de la vérification."),
+                Text::literal("[Staff] Position gelée : toute téléportation est bloquée jusqu'à la fin de la vérification."),
             );
             return Flow::Cancel;
         }
@@ -508,7 +508,7 @@ impl Baf2Engine {
                 let _ = player.tell(
                     host,
                     Text::literal(
-                        "[Discord] Rejoignez la communauté officielle Minefactory : https://discord.gg/CSyzd2wRBZ",
+                        "[Discord] Rejoins le Discord officiel Minefactory : https://discord.gg/CSyzd2wRBZ",
                     ),
                 );
                 Flow::Cancel
@@ -591,7 +591,7 @@ impl Baf2Engine {
                             "[Founder] Chat badge [Fondateur] enabled."
                         }
                     } else if is_fr {
-                        "[Fondateur] Badge chat [Fondateur] masqué (tapez /badge on pour le réafficher)."
+                        "[Fondateur] Badge chat [Fondateur] masqué (tape /badge on pour le réafficher)."
                     } else {
                         "[Founder] Chat badge [Fondateur] hidden (type /badge on to show it again)."
                     }),
@@ -753,7 +753,7 @@ impl Baf2Engine {
                     return Flow::Cancel;
                 };
                 if target_p.uuid() == uuid {
-                    let _ = player.tell(host, Text::literal("[MP] Vous ne pouvez pas vous envoyer de MP."));
+                    let _ = player.tell(host, Text::literal("[MP] Tu ne peux pas t'envoyer de MP."));
                     return Flow::Cancel;
                 }
                 let tname = target_p.name(&*host).unwrap_or(target_name);
@@ -762,7 +762,7 @@ impl Baf2Engine {
                 if rt.social.is_ignoring(target_p.uuid(), uuid) {
                     let _ = player.tell(
                         host,
-                        Text::literal(format!("[MP] {tname} ne reçoit pas vos messages privés.")),
+                        Text::literal(format!("[MP] {tname} ne reçoit pas tes messages privés.")),
                     );
                     return Flow::Cancel;
                 }
@@ -817,7 +817,7 @@ impl Baf2Engine {
                     return Flow::Cancel;
                 };
                 let Some(target_p) = host.player(peer_uuid) else {
-                    let _ = player.tell(host, Text::literal("[MP] Votre dernier correspondant est hors ligne."));
+                    let _ = player.tell(host, Text::literal("[MP] Ton dernier contact est hors ligne."));
                     return Flow::Cancel;
                 };
                 let tname = target_p.name(&*host).unwrap_or_else(|| "Engineer".into());
@@ -826,7 +826,7 @@ impl Baf2Engine {
                 if rt.social.is_ignoring(peer_uuid, uuid) {
                     let _ = player.tell(
                         host,
-                        Text::literal(format!("[MP] {tname} ne reçoit pas vos messages privés.")),
+                        Text::literal(format!("[MP] {tname} ne reçoit pas tes messages privés.")),
                     );
                     return Flow::Cancel;
                 }
@@ -922,7 +922,7 @@ impl Baf2Engine {
                     Text::literal(if removed {
                         format!("[Social] {display_target} n'est plus ignoré.")
                     } else {
-                        format!("[Social] {display_target} n'était pas dans votre liste d'ignorés.")
+                        format!("[Social] {display_target} n'était pas dans ta liste d'ignorés.")
                     }),
                 );
                 Flow::Cancel
@@ -990,7 +990,7 @@ impl Baf2Engine {
                 grant_modded_achievement(host, level, &mut rt, player, "baf2:first_tpa");
                 grant_modded_achievement(host, level, &mut rt, sender_p, "baf2:first_tpa");
                 let _ = player.tell(host, Text::literal(format!("[TPA] Téléportation acceptée ({}).", req.sender_name)));
-                let _ = sender_p.tell(host, Text::literal(format!("[TPA] {} a accepté votre demande !", req.target_name)));
+                let _ = sender_p.tell(host, Text::literal(format!("[TPA] {} a accepté ta demande !", req.target_name)));
                 push_hud_sync(host, level, &mut rt, player);
                 push_hud_sync(host, level, &mut rt, sender_p);
                 Flow::Cancel
@@ -1005,7 +1005,7 @@ impl Baf2Engine {
                 if let Some(req) = rt.social.take_tpa_for_target(uuid, filter.as_deref(), tick) {
                     let _ = player.tell(host, Text::literal(format!("[TPA] Demande de {} refusée.", req.sender_name)));
                     if let Some(sp) = host.player(req.sender) {
-                        let _ = sp.tell(host, Text::literal(format!("[TPA] {} a refusé votre demande.", req.target_name)));
+                        let _ = sp.tell(host, Text::literal(format!("[TPA] {} a refusé ta demande.", req.target_name)));
                     }
                 } else {
                     let _ = player.tell(host, Text::literal("[TPA] Aucune demande de téléportation en attente."));
@@ -1238,7 +1238,7 @@ impl Baf2Engine {
                     let _ = player.tell(
                         host,
                         Text::literal(format!(
-                            "[Co-op] Trop de tentatives invalides — réessayez dans {retry_secs}s."
+                            "[Co-op] Trop de tentatives invalides — réessaie dans {retry_secs} s."
                         )),
                     );
                     return Flow::Cancel;
@@ -1301,7 +1301,7 @@ impl Baf2Engine {
                             let fallback_isl = db.ensure_player_island(&uuid_str, &pname).ok().map(|(r, _)| r);
                             let _ = player.tell(
                                 host,
-                                Text::literal(format!("[Co-op] Vous avez quitté {}.", isl.name)),
+                                Text::literal(format!("[Co-op] Tu as quitté {}.", isl.name)),
                             );
                             if let Some(fb) = fallback_isl {
                                 self.switch_player_active_island(
@@ -1319,7 +1319,7 @@ impl Baf2Engine {
                         Ok(false) => {
                             let _ = player.tell(
                                 host,
-                                Text::literal("[Co-op] Vous êtes propriétaire de cette île — transférez-la ou utilisez (B) → Mes Îles."),
+                                Text::literal("[Co-op] Tu es propriétaire de cette île — transfère-la ou ouvre (B) → Mes Îles."),
                             );
                         }
                         Err(e) => {
@@ -1365,7 +1365,7 @@ impl Baf2Engine {
                             if !still_member {
                                 let _ = player.tell(
                                     host,
-                                    Text::literal("[Visite] Vous n'êtes plus membre de cette île."),
+                                    Text::literal("[Visite] Tu n'es plus membre de cette île."),
                                 );
                                 return Flow::Cancel;
                             }
@@ -1377,7 +1377,7 @@ impl Baf2Engine {
                             {
                                 let _ = player.tell(
                                     host,
-                                    Text::literal("[Visite] Votre île est en mode Privé."),
+                                    Text::literal("[Visite] Ton île est en mode Privé."),
                                 );
                                 return Flow::Cancel;
                             }
@@ -1407,7 +1407,7 @@ impl Baf2Engine {
                         if vis_dim == DIM_WILDS_TRANSIT {
                             let _ = player.tell(
                                 host,
-                                Text::literal("[Visite] Le visiteur est en transit Wilds — réessayez dans 3s."),
+                                Text::literal("[Visite] Le visiteur est en transit vers les Wilds — réessaie dans 3 s."),
                             );
                             return Flow::Cancel;
                         }
@@ -1429,7 +1429,7 @@ impl Baf2Engine {
                             set_toast(
                                 &mut rt,
                                 visitor.uuid(),
-                                "Visite acceptée — extraction PvP (3 s), ne bougez pas !",
+                                "Visite acceptée — extraction PvP (3 s), ne bouge pas !",
                             );
                             let _ = player.tell(
                                 host,
@@ -1457,7 +1457,7 @@ impl Baf2Engine {
                         } else {
                             let _ = player.tell(
                                 host,
-                                Text::literal("[Visite] Votre île n'est pas prête ou n'est plus chargée."),
+                                Text::literal("[Visite] Ton île n'est pas encore chargée."),
                             );
                         }
                     }
@@ -1472,7 +1472,7 @@ impl Baf2Engine {
                             if let Some(vp) = host.player(req.requester) {
                                 let _ = vp.tell(
                                     host,
-                                    Text::literal(format!("[Visite] {} a refusé votre demande de visite.", req.host_name)),
+                                    Text::literal(format!("[Visite] {} a refusé ta demande de visite.", req.host_name)),
                                 );
                             }
                         } else {
@@ -1564,7 +1564,7 @@ impl Baf2Engine {
                     return Flow::Cancel;
                 }
                 if self.staff.is_eco_frozen(uuid) {
-                    let _ = player.tell(host, Text::literal("[Recovery] Vos opérations économiques sont suspendues."));
+                    let _ = player.tell(host, Text::literal("[Recovery] Tes opérations économiques sont suspendues."));
                     return Flow::Cancel;
                 }
                 if !self.staff.inner.lock().unwrap().runtime_config.eco_recovery_claim_enabled {
@@ -1615,7 +1615,7 @@ impl Baf2Engine {
                                 }
                                 if make_stack(&*host, &it.item_id, 1).is_none() {
                                     blocked_msg = Some(format!(
-                                        "[Recovery] Item invalide ({}) dans le coffre — contactez le staff.",
+                                        "[Recovery] Objet invalide ({}) dans le coffre — contacte le staff.",
                                         it.item_id
                                     ));
                                     batch_valid = false;
@@ -1629,7 +1629,7 @@ impl Baf2Engine {
                             }
                             if !has_inventory_room_for_batch(&*host, player, &needed_by_item) {
                                 blocked_msg = Some(
-                                    "[Recovery] Libérez de la place dans votre inventaire avant de réclamer ce coffre.".into(),
+                                    "[Recovery] Libère de la place dans ton inventaire avant de réclamer ce coffre.".into(),
                                 );
                                 break;
                             }
@@ -1657,7 +1657,7 @@ impl Baf2Engine {
                         } else if skipped_other_profile > 0 {
                             let _ = player.tell(
                                 host,
-                                Text::literal("[Recovery] Ce coffre appartient à un autre profil d'île — changez d'île pour le réclamer."),
+                                Text::literal("[Recovery] Ce coffre appartient à un autre profil d'île — change d'île pour le réclamer."),
                             );
                         }
                     }
@@ -1736,7 +1736,7 @@ impl Baf2Engine {
                 let Some((held_id, _)) = held_main_hand(&*host, player) else {
                     let _ = player.tell(
                         host,
-                        Text::literal("[Trade] Tenez l'item à proposer en main principale"),
+                        Text::literal("[Trade] Tiens l'objet à proposer en main principale"),
                     );
                     return Flow::Cancel;
                 };
@@ -1992,7 +1992,7 @@ impl Baf2Engine {
                                     let _ = pa.tell(
                                         host,
                                         Text::literal(format!(
-                                            "[Trade] Inventaire plein : {overflow_a} item(s) sécurisé(s) dans votre coffre de récupération (/claim_recovery)."
+                                            "[Trade] Inventaire plein : {overflow_a} objet(s) rangé(s) dans ton coffre de récupération (/claim_recovery)."
                                         )),
                                     );
                                 }
@@ -2000,7 +2000,7 @@ impl Baf2Engine {
                                     let _ = pb.tell(
                                         host,
                                         Text::literal(format!(
-                                            "[Trade] Inventaire plein : {overflow_b} item(s) sécurisé(s) dans votre coffre de récupération (/claim_recovery)."
+                                            "[Trade] Inventaire plein : {overflow_b} objet(s) rangé(s) dans ton coffre de récupération (/claim_recovery)."
                                         )),
                                     );
                                 }
@@ -2092,7 +2092,7 @@ impl Baf2Engine {
                                 format!("📍 Repère activé : Dernière mort (x {}, z {}).", dpos[0], dpos[2])
                             } else {
                                 format!(
-                                    "📍 Repère enregistré pour The Wilds : Dernière mort (x {}, z {}).",
+                                    "📍 Repère des Wilds : Dernière mort (x {}, z {}).",
                                     dpos[0], dpos[2]
                                 )
                             };
@@ -2102,7 +2102,7 @@ impl Baf2Engine {
                         } else {
                             let _ = player.tell(
                                 host,
-                                Text::literal("📍 Aucune mort récente dans ce cycle de The Wilds."),
+                                Text::literal("📍 Aucune mort récente dans ce cycle des Wilds."),
                             );
                         }
                     }
@@ -2127,7 +2127,7 @@ impl Baf2Engine {
                             let note = if in_wilds {
                                 format!("📍 Repère activé : Largage (x {}, z {}).", pos[0], pos[2])
                             } else {
-                                format!("📍 Repère enregistré pour The Wilds : Largage (x {}, z {}).", pos[0], pos[2])
+                                format!("📍 Repère des Wilds : Largage (x {}, z {}).", pos[0], pos[2])
                             };
                             let _ = player.tell(host, Text::literal(note.clone()));
                             set_toast(&mut rt, uuid, note);
@@ -2161,7 +2161,7 @@ impl Baf2Engine {
                                 format!("📍 Repère activé : Étoile filante (x {}, z {}).", pos[0], pos[2])
                             } else {
                                 format!(
-                                    "📍 Repère enregistré pour The Wilds : Étoile filante (x {}, z {}).",
+                                    "📍 Repère des Wilds : Étoile filante (x {}, z {}).",
                                     pos[0], pos[2]
                                 )
                             };
@@ -2171,7 +2171,7 @@ impl Baf2Engine {
                         } else {
                             let _ = player.tell(
                                 host,
-                                Text::literal("📍 Aucune étoile filante récente dans The Wilds."),
+                                Text::literal("📍 Aucune étoile filante récente dans les Wilds."),
                             );
                         }
                     }
@@ -2190,7 +2190,7 @@ impl Baf2Engine {
                         };
                         let half = horizon_baf2_proto::WILDS_HALF_SIZE;
                         if x.abs() > half || z.abs() > half {
-                            let _ = player.tell(host, Text::literal("📍 Coordonnées hors des limites de The Wilds (±768)."));
+                            let _ = player.tell(host, Text::literal("📍 Coordonnées hors des limites des Wilds (±768)."));
                             return Flow::Cancel;
                         }
                         let (kind, default_label, accent_argb) = match kind_str.as_str() {
@@ -2234,7 +2234,7 @@ impl Baf2Engine {
                             format!("📍 Repère activé : {label} (x {}, z {}).", pos[0], pos[2])
                         } else {
                             format!(
-                                "📍 Repère enregistré pour The Wilds : {label} (x {}, z {}).",
+                                "📍 Repère des Wilds : {label} (x {}, z {}).",
                                 pos[0], pos[2]
                             )
                         };
@@ -2259,7 +2259,7 @@ impl Baf2Engine {
                             let _ = player.tell(
                                 host,
                                 Text::literal(
-                                    "📍 Repères Wilds : /wp death · /wp drop · /wp star · /wp clear (ou cliquez [📍 Suivre] dans le chat).",
+                                    "📍 Repères Wilds : /wp death · /wp drop · /wp star · /wp clear (ou clique [📍 Suivre] dans le chat).",
                                 ),
                             );
                         }
@@ -2722,7 +2722,7 @@ impl Baf2Engine {
         if is_wilds_dimension(&dest_dim)
             && check_wilds_entry_cooldown(host, level, rt, traveler)
         {
-            return Err("cooldown d'entrée dans The Wilds actif.");
+            return Err("cooldown d'entrée dans les Wilds actif.");
         }
         self.record_back_location(&*host, rt, traveler, false);
         host.close_menu(traveler.uuid());
@@ -2791,7 +2791,7 @@ impl Baf2Engine {
         if rt.social.is_ignoring(target_p.uuid(), uuid) {
             let _ = player.tell(
                 host,
-                Text::literal(format!("[Trade] {t_name} n'accepte pas vos demandes d'échange.")),
+                Text::literal(format!("[Trade] {t_name} n'accepte pas tes demandes d'échange.")),
             );
             return;
         }
@@ -2955,7 +2955,7 @@ impl Baf2Engine {
                             let _ = kp.tell(
                                 host,
                                 Text::literal(format!(
-                                    "[Co-op] Vous avez été retiré de l'île {}.",
+                                    "[Co-op] Accès retiré de l'île {}.",
                                     isl.name
                                 )),
                             );
@@ -3025,7 +3025,7 @@ impl Baf2Engine {
             set_toast(rt, uuid, format!("{display_target} n'est plus ignoré."));
         } else if let Some(tp) = target_opt {
             if tp.uuid() == uuid {
-                set_toast(rt, uuid, "Vous ne pouvez pas vous ignorer vous-même.");
+                set_toast(rt, uuid, "Tu ne peux pas t'ignorer toi-même.");
                 return;
             }
             if rt.social.ignore_player(uuid, tp.uuid()) {
@@ -3162,7 +3162,7 @@ impl Baf2Engine {
         let _ = player.tell(
             host,
             Text::literal(format!(
-                "[Signalement #{rid}] Merci ! Votre signalement contre {tname} a été transmis à l'équipe de modération."
+                "[Signalement #{rid}] Merci ! Ton signalement contre {tname} a bien été envoyé à la modération."
             )),
         );
         let alert = format!(

@@ -1112,15 +1112,15 @@ fn render_waila(
             };
             format!("{fl} · {label} · {}/{}", format_compact_rate(waila.fluid_stored), format_compact_rate(waila.fluid_cap))
         } else if waila.block_id == "baf2:fluid_tank" {
-            tr(fr, "Cuve vide · Reliez un tuyau", "Empty tank · Connect a pipe").into()
+            tr(fr, "Cuve vide · Relie un tuyau", "Empty tank · Connect a pipe").into()
         } else {
-            tr(fr, "Tuyau vide · Reliez une source", "Empty pipe · Connect a source").into()
+            tr(fr, "Tuyau vide · Relie une source", "Empty pipe · Connect a source").into()
         }
     } else if let Some(ref dep) = waila.deposit_yield {
         if waila.category == BlockCategory::Drill {
             format!("{} · {dep}", tr(fr, "Extraction", "Mining"))
         } else {
-            format!("{} · {dep} · {}", tr(fr, "Gisement", "Deposit"), tr(fr, "Posez une foreuse", "Place a drill"))
+            format!("{} · {dep} · {}", tr(fr, "Gisement", "Deposit"), tr(fr, "Pose une foreuse", "Place a drill"))
         }
     } else if waila.coupler_level > 0 {
         let cname = match (waila.coupler_level, fr) {

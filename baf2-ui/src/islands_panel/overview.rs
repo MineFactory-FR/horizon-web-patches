@@ -85,7 +85,7 @@ pub(super) fn render_overview_tab(
             [x, y, w, 17.0],
             crate::i18n::tr(
                 fr,
-                "Mode Invité (1 île) — Créez un compte gratuit au menu titre pour débloquer 3 îles + 3 Co-op.",
+                "Mode Invité (1 île) — Crée un compte gratuit au menu titre pour débloquer 3 îles + 3 Co-op.",
                 "Guest mode (1 island) — Create a free account on the title screen to unlock 3 islands + 3 Co-op.",
             ),
         );
@@ -143,7 +143,7 @@ pub(super) fn render_overview_tab(
         } else if is_owner {
             crate::i18n::tr(
                 fr,
-                "Ajoutez une devise ou un emblème avec ✎ Modifier.",
+                "Ajoute une devise ou une icône avec ✎ Modifier.",
                 "Add a tagline or custom emblem with ✎ Edit.",
             )
             .to_owned()
@@ -583,7 +583,7 @@ pub(super) fn render_overview_tab(
             (w - (third + 4.0) * 2.0).max(60.0),
             19.0,
         ],
-        &format!("{}{}", crate::i18n::tr(fr, "Le Wild", "The Wilds"), wilds_timer),
+        &format!("{}{}", crate::i18n::tr(fr, "Les Wilds", "The Wilds"), wilds_timer),
         BxButtonStyle::PrimaryGold,
         false,
         Some(ButtonAction::Send(UiAction::TeleportWilds { biome: 0 })),

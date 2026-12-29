@@ -1744,13 +1744,13 @@ impl WorldDb {
         if is_guest {
             if owned.saturating_add(coop) >= horizon_baf2_proto::MAX_ISLANDS_GUEST {
                 return Err(
-                    "Mode Invité limité à 1 île — créez un compte gratuit pour débloquer jusqu'à 3 îles + 3 Co-op."
+                    "Mode Invité limité à 1 île — crée un compte gratuit pour débloquer jusqu'à 3 îles + 3 Co-op."
                         .to_owned(),
                 );
             }
         } else if owned >= horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT {
             return Err(format!(
-                "Limite atteinte : vous possédez déjà {}/{} îles.",
+                "Limite atteinte : tu possèdes déjà {}/{} îles.",
                 owned,
                 horizon_baf2_proto::MAX_OWNED_ISLANDS_ACCOUNT
             ));
@@ -1855,7 +1855,7 @@ impl WorldDb {
         island_id: &str,
     ) -> Result<WorldIslandRow, String> {
         if self.get_member_role(island_id, player_uuid)?.is_none() {
-            return Err("Vous n'êtes pas membre de cette île.".to_owned());
+            return Err("Tu n'es pas membre de cette île.".to_owned());
         }
         let Some(row) = self.find_island_by_id(island_id)? else {
             return Err("Île introuvable.".to_owned());
@@ -2034,7 +2034,7 @@ impl WorldDb {
         let rem = self.get_delete_or_reset_cooldown_remaining(owner_uuid)?;
         if rem > 0 {
             return Err(format!(
-                "Cooldown suppression/reset actif : réessayez dans {} min.",
+                "Délai suppression/reset actif : réessaie dans {} min.",
                 rem.div_ceil(60)
             ));
         }
@@ -2063,7 +2063,7 @@ impl WorldDb {
             .map_err(|e| format!("count delete coop members: {e}"))?;
         if other_members > 0 {
             return Err(
-                "Suppression bloquée : cette île a des membres Co-op. Transférez d'abord la propriété ou retirez les membres."
+                "Suppression bloquée : cette île a des membres Co-op. Transfère d'abord la propriété ou retire les membres."
                     .to_owned(),
             );
         }
@@ -2085,7 +2085,7 @@ impl WorldDb {
             .map_err(|e| format!("find fallback island for delete: {e}"))?;
         let Some(fallback_row) = fallback else {
             return Err(
-                "Impossible de supprimer votre dernière île — utilisez « Réinitialiser T1 » à la place."
+                "Impossible de supprimer ta dernière île — utilise « Réinitialiser T1 » à la place."
                     .to_owned(),
             );
         };
@@ -2341,7 +2341,7 @@ impl WorldDb {
             .optional()
             .map_err(|e| format!("check existing coop member: {e}"))?;
         if existing_role.is_some() {
-            return Err("Vous êtes déjà membre de cette île.".into());
+            return Err("Tu es déjà membre de cette île.".into());
         }
         let player_coop_count: i64 = tx
             .query_row(
@@ -2359,11 +2359,11 @@ impl WorldDb {
         };
         if player_coop_count >= max_coop {
             return Err(if is_guest {
-                "Mode Invité limité à 1 Co-op — créez un compte gratuit pour rejoindre jusqu'à 3 îles Co-op."
+                "Mode Invité limité à 1 Co-op — crée un compte gratuit pour rejoindre jusqu'à 3 îles Co-op."
                     .into()
             } else {
                 format!(
-                    "Limite atteinte : vous êtes déjà membre de {player_coop_count}/{max_coop} îles Co-op."
+                    "Limite atteinte : tu es déjà membre de {player_coop_count}/{max_coop} îles Co-op."
                 )
             });
         }

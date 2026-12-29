@@ -396,7 +396,7 @@ impl Baf2Engine {
                             let _ = player.tell(
                                 host,
                                 Text::literal(format!(
-                                    "[Signalement #{rid}] Merci ! Votre signalement contre {target_name} a été transmis à l'équipe de modération."
+                                    "[Signalement #{rid}] Merci ! Ton signalement contre {target_name} a bien été envoyé à la modération."
                                 )),
                             );
                             let alert = format!(
@@ -590,7 +590,7 @@ impl Baf2Engine {
                         let _ = player.tell(host, Text::literal("[Staff] Utilisez /admin lab invite <joueur> pour inviter quelqu'un dans l'Admin Lab (quarantaine survie obligatoire)."));
                     } else if let Some(apos) = EntityRef::from(player).position(&*host) {
                         let _ = EntityRef::from(tp).teleport_to_level(host, &adim, [apos[0], apos[1] + 0.25, apos[2]], None);
-                        let _ = tp.tell(host, Text::literal(format!("[Staff] Vous avez été téléporté auprès de {pname}.")));
+                        let _ = tp.tell(host, Text::literal(format!("[Staff] Téléportation auprès de {pname}.")));
                         let _ = player.tell(host, Text::literal(format!("[Staff] {target_name} a été téléporté sur votre position.")));
                         relay_ingame_audit(uuid, &pname, role, "moderation", "info", "PLAYER_SUMMONED", Some(tp.uuid()), Some(&target_name), "Summon Staff", serde_json::json!({"dim": adim}));
                     }
@@ -616,7 +616,7 @@ impl Baf2Engine {
         let _ = target.set_velocity(host, [0.0, 0.0, 0.0]);
         let _ = target.tell(
             host,
-            Text::literal("[Staff] Vous avez été débloqué et ramené au Hub en sécurité."),
+            Text::literal("[Staff] Déblocage effectué — retour au Hub en sécurité."),
         );
         let _ = actor.tell(
             host,
@@ -871,7 +871,7 @@ impl Baf2Engine {
                     if db.insert_recovery_item(&tuuid, &src, item_id, qty, None).is_ok() {
                         let _ = tp.tell(
                             host,
-                            Text::literal(format!("[Recovery] Un administrateur a déposé +{qty}x {item_id} dans votre coffre (/claim_recovery).")),
+                            Text::literal(format!("[Recovery] Le staff a déposé +{qty}x {item_id} dans ton coffre (/claim_recovery).")),
                         );
                         let _ = player.tell(
                             host,
@@ -1126,7 +1126,7 @@ impl Baf2Engine {
                             let _ = EntityRef::from(p).teleport_to_level(host, DIM_HUB, HOME_POS, Some([180.0, 8.0]));
                             let _ = p.tell(
                                 host,
-                                Text::literal("[Minefactory] Votre île est en cours de restauration administrative — retour au Hub 2 s."),
+                                Text::literal("[Minefactory] Ton île est en cours de restauration — retour au Hub 2 s."),
                             );
                             set_toast(&mut rt, p.uuid(), "Île en restauration — retour au Hub.");
                             push_hud_sync(host, level, &mut rt, p);
@@ -1216,7 +1216,7 @@ impl Baf2Engine {
                                     id: format!("island-reset-{island_id}-{now}"),
                                     title: "Réinitialisation d'île effectuée".into(),
                                     body: format!(
-                                        "Votre île a été réinitialisée (T1) — retour au Hub. Tapez /home pour y retourner. Motif : {reason}"
+                                        "Ton île a été réinitialisée (T1) — retour au Hub. Tape /home pour y retourner. Motif : {reason}"
                                     ),
                                     urgent: true,
                                     expires_at_unix: now + 12,
@@ -1234,10 +1234,10 @@ impl Baf2Engine {
                             let _ = p.tell(
                                 host,
                                 Text::literal(format!(
-                                    "[Minefactory] Votre île a été réinitialisée vers T1 ({reason}). Un snapshot pré-reset a été conservé."
+                                    "[Minefactory] Ton île a été réinitialisée vers T1 ({reason}). Une sauvegarde pré-reset a été conservée."
                                 )),
                             );
-                            set_toast(&mut rt, p.uuid(), "Île réinitialisée (T1) — tapez /home.");
+                            set_toast(&mut rt, p.uuid(), "Île réinitialisée (T1) — tape /home.");
                             push_hud_sync(host, level, &mut rt, p);
                         }
                     }
@@ -2038,7 +2038,7 @@ impl Baf2Engine {
                     && let Some(apos) = EntityRef::from(player).position(&*host)
                 {
                     let _ = EntityRef::from(tp).teleport_to_level(host, &adim, [apos[0], apos[1] + 0.25, apos[2]], None);
-                    let _ = tp.tell(host, Text::literal(format!("[Staff] Vous avez été téléporté auprès de {actor}.")));
+                    let _ = tp.tell(host, Text::literal(format!("[Staff] Téléportation auprès de {actor}.")));
                     set_toast(rt, uuid, format!("{name} téléporté auprès de vous."));
                     relay_ingame_audit(uuid, &actor, role, "moderation", "info", "PLAYER_SUMMONED", Some(tp.uuid()), Some(&name), "Summon via console Staff", serde_json::json!({"dim": adim}));
                 } else {
@@ -2127,14 +2127,14 @@ impl Baf2Engine {
                             if let Ok(mut g) = self.staff.inner.lock() {
                                 g.muted_until.insert(tp.uuid(), until);
                             }
-                            let _ = tp.tell(host, Text::literal(format!("[Modération] Vous avez été rendu muet : {clean_reason}")));
+                            let _ = tp.tell(host, Text::literal(format!("[Modération] Chat suspendu : {clean_reason}")));
                             push_hud_sync(host, level, rt, tp);
                         }
                         "kick" => {
-                            let _ = tp.disconnect(host, Text::literal(format!("[Minefactory] Expulsé : {clean_reason}")));
+                            let _ = tp.disconnect(host, Text::literal(format!("[Minefactory] Déconnexion par la modération : {clean_reason}")));
                         }
                         "ban_account" => {
-                            let _ = tp.disconnect(host, Text::literal(format!("[Minefactory] Banni temporairement : {clean_reason}")));
+                            let _ = tp.disconnect(host, Text::literal(format!("[Minefactory] Suspension temporaire : {clean_reason}")));
                         }
                         _ => {}
                     }
@@ -3216,10 +3216,10 @@ impl Baf2Engine {
         {
             let msg = match (island_restored, inventory_restored_slots > 0) {
                 (true, true) => format!(
-                    "[Coffre Anti-Reset] Île et inventaire survie ({inventory_restored_slots} slots) restaurés ! Tapez /home pour retrouver votre île."
+                    "[Coffre Anti-Reset] Île et inventaire survie ({inventory_restored_slots} emplacements) restaurés ! Tape /home pour retrouver ton île."
                 ),
                 (true, false) => {
-                    "[Coffre Anti-Reset] Votre île sauvegardée a été restaurée ! Tapez /home pour y accéder."
+                    "[Coffre Anti-Reset] Ton île sauvegardée a été restaurée ! Tape /home pour y accéder."
                         .to_owned()
                 }
                 (false, true) => format!(
@@ -3350,7 +3350,7 @@ impl Baf2Engine {
                         let _ = p.tell(
                             host,
                             Text::literal(format!(
-                                "[Minefactory] Votre rôle Staff a été mis à jour : {}.",
+                                "[Minefactory] Ton rôle Staff a été mis à jour : {}.",
                                 role.as_str()
                             )),
                         );
@@ -3401,7 +3401,7 @@ impl Baf2Engine {
                             "mute" => {
                                 let _ = p.tell(
                                     host,
-                                    Text::literal(format!("[Modération] Vous avez été rendu muet dans le chat. Motif : {reason}")),
+                                    Text::literal(format!("[Modération] Chat suspendu. Motif : {reason}")),
                                 );
                             }
                             "warn" => {
@@ -3413,19 +3413,19 @@ impl Baf2Engine {
                             "ban_economy" | "eco_freeze" => {
                                 let _ = p.tell(
                                     host,
-                                    Text::literal(format!("[Modération] Vos échanges économiques sont suspendus. Motif : {reason}")),
+                                    Text::literal(format!("[Modération] Tes échanges économiques sont suspendus. Motif : {reason}")),
                                 );
                             }
                             "eco_unfreeze" => {
                                 let _ = p.tell(
                                     host,
-                                    Text::literal("[Modération] Le gel économique de votre compte a été levé."),
+                                    Text::literal("[Modération] Le gel économique de ton compte a été levé."),
                                 );
                             }
                             "revoke" => {
                                 let _ = p.tell(
                                     host,
-                                    Text::literal("[Modération] Votre sanction a été levée."),
+                                    Text::literal("[Modération] Ta sanction a été levée."),
                                 );
                             }
                             _ => {}
@@ -3605,7 +3605,7 @@ impl Baf2Engine {
                         }
                         let _ = p.disconnect(
                             host,
-                            Text::literal("Synchronisation de votre compte Minefactory..."),
+                            Text::literal("Synchronisation de ton compte Minefactory..."),
                         );
                     }
                 }
@@ -3640,7 +3640,7 @@ impl Baf2Engine {
                         }
                         let _ = p.disconnect(
                             host,
-                            Text::literal("Votre compte Minefactory a été supprimé (RGPD)."),
+                            Text::literal("Ton compte Minefactory a bien été supprimé (RGPD)."),
                         );
                     }
                 }
@@ -3800,7 +3800,7 @@ impl Baf2Engine {
                     if let Some(tp) = host.player(player_uuid) {
                         let _ = EntityRef::from(tp).teleport_to_level(host, DIM_HUB, HOME_POS, Some([180.0, 8.0]));
                         let _ = tp.set_velocity(host, [0.0, 0.0, 0.0]);
-                        let _ = tp.tell(host, Text::literal(format!("[Staff] Vous avez été débloqué au Hub par {actor}.")));
+                        let _ = tp.tell(host, Text::literal(format!("[Staff] Déblocage au Hub effectué par {actor}.")));
                         let mut rt = self.runtime.lock().unwrap();
                         rt.extraction_channels.remove(&player_uuid);
                         set_toast(&mut rt, player_uuid, "Débloqué au Hub par le Staff.");

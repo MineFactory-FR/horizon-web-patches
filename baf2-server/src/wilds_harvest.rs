@@ -472,7 +472,7 @@ pub fn charges_of(block_id: &str) -> Option<u8> {
 }
 
 /// Told to a player who crouches on a deposit whose seed they already took this cycle.
-pub const MSG_SEED_TAKEN: &str = "Graine déjà prise : une autre au prochain cycle du Wild.";
+pub const MSG_SEED_TAKEN: &str = "Graine déjà prise : une autre au prochain cycle des Wilds.";
 
 /// The line shown after a harvest: what was gained (display name and count, in the order given),
 /// then where the node stands. `blocks` is how many blocks gave something; `hit` is the harvests

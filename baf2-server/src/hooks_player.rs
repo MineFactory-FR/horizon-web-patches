@@ -114,7 +114,43 @@ impl Baf2Engine {
         let persisted_death_restore = shared_world_db()
             .and_then(|db| db.take_pending_death_restore(&uuid_dashed).ok())
             .flatten();
-        let saved_loc = if combat_log_penalty || persisted_death_restore.is_some() {
+        // 1b. Optional 1-click Co-op deep-link (`?coop=<CODE>` -> HMAC play ticket -> `mf_coop_code`):
+        //     redeem atomically BEFORE resolving the player's home island so a new Guest or returning
+        //     friend lands straight on the invited Co-op island on frame 1 (enforcing `P0-23` rate limit).
+        let mut coop_link_joined_name: Option<String> = None;
+        let mut coop_link_feedback: Option<String> = None;
+        if let Some(code) = self.staff.take_pending_coop_code(event.player) {
+            let (tick_now, retry_secs) = {
+                let mut rt = self.runtime.lock().unwrap();
+                let t = rt.tick;
+                let retry = rt.social.coop_join_retry_after_secs(event.player, t);
+                (t, retry)
+            };
+            if let Some(secs) = retry_secs {
+                coop_link_feedback = Some(format!(
+                    "[Co-op] Trop de tentatives invalides — réessaie dans {secs} s."
+                ));
+            } else if let Some(db) = shared_world_db() {
+                let is_guest = self.staff.is_guest(event.player);
+                match db.join_coop_by_code_with_quota(&code, &uuid_dashed, &player_name, is_guest) {
+                    Ok(isl) => {
+                        let _ = db.clear_player_last_location(&uuid_dashed);
+                        coop_link_joined_name = Some(isl.name.clone());
+                    }
+                    Err(e) => {
+                        if !e.contains("déjà membre") {
+                            let mut rt = self.runtime.lock().unwrap();
+                            rt.social.record_coop_join_failure(event.player, tick_now);
+                        }
+                        coop_link_feedback = Some(format!("[Co-op] {e}"));
+                    }
+                }
+            }
+        }
+        let saved_loc = if combat_log_penalty
+            || persisted_death_restore.is_some()
+            || coop_link_joined_name.is_some()
+        {
             if let Some(db) = shared_world_db() {
                 let _ = db.clear_player_last_location(&uuid_dashed);
             }
@@ -273,7 +309,7 @@ impl Baf2Engine {
                 } else {
                     LoginPlan::HomeIslandDefault {
                         fallback_toast: Some(
-                            "The Wilds s'est régénéré pendant votre absence — retour sur votre île."
+                            "Les Wilds se sont régénérés pendant ton absence — retour sur ton île."
                                 .to_owned(),
                         ),
                     }
@@ -339,7 +375,7 @@ impl Baf2Engine {
                     } else {
                         LoginPlan::HomeIslandDefault {
                             fallback_toast: Some(
-                                "L'île visitée n'est plus ouverte — retour sur votre île."
+                                "L'île visitée n'est plus ouverte — retour sur ton île."
                                     .to_owned(),
                             ),
                         }
@@ -429,7 +465,7 @@ impl Baf2Engine {
                 )
             });
             if has_unclaimed_recovery {
-                toast_msg = "Coffre de récupération Merge prêt ! Tapez /claim_recovery".into();
+                toast_msg = "Coffre de secours prêt ! Tape /claim_recovery".into();
             }
         }
 
@@ -549,7 +585,7 @@ impl Baf2Engine {
                     } else if safe.fell_back {
                         "Map Hub — position précédente ajustée vers la place centrale.".to_owned()
                     } else {
-                        "Map Hub — position reprise sur place (/home pour votre île)".to_owned()
+                        "Hub — reprise sur place (/home pour ton île)".to_owned()
                     };
                 }
                 (DIM_HUB.to_owned(), safe.pos, rot)
@@ -675,7 +711,7 @@ impl Baf2Engine {
                     );
                     drop(rt);
                     if !has_unclaimed_recovery {
-                        toast_msg = "Ouverture de The Wilds en cours — retour à votre position imminent…"
+                        toast_msg = "Ouverture des Wilds en cours — retour à ta position…"
                             .to_owned();
                     }
                     if host.level(DIM_HUB).is_some() {
@@ -739,7 +775,7 @@ impl Baf2Engine {
                     }
                     if !has_unclaimed_recovery && offline_catchup_toast.is_none() {
                         toast_msg = if deferred {
-                            format!("{home_island_name} — reprise de votre position…")
+                            format!("{home_island_name} — reprise de ta position…")
                         } else if safe.fell_back {
                             "Position précédente inaccessible — retour au point d'apparition de l'île."
                                 .to_owned()
@@ -770,7 +806,7 @@ impl Baf2Engine {
                         );
                     }
                     if !has_unclaimed_recovery && offline_catchup_toast.is_none() {
-                        toast_msg = format!("{home_island_name} — reprise de votre position…");
+                        toast_msg = format!("{home_island_name} — reprise de ta position…");
                     }
                     let hover = if target_prioritized {
                         [raw_target[0], raw_target[1] + 1.5, raw_target[2]]
@@ -984,7 +1020,7 @@ impl Baf2Engine {
             }
             let _ = player.tell(
                 host,
-                Text::literal("[Sécurité] Objets sauvegardés avant redémarrage restaurés dans votre inventaire !"),
+                Text::literal("[Sécurité] Objets sauvegardés avant redémarrage rendus dans ton inventaire !"),
             );
         }
         load_chat_look(host, player);
@@ -1010,6 +1046,19 @@ impl Baf2Engine {
         );
         rt.last_hud_sent.remove(&event.player);
         grant_modded_achievement(host, level, &mut rt, player, "baf2:first_island");
+        if let Some(ref coop_name) = coop_link_joined_name {
+            grant_modded_achievement(host, level, &mut rt, player, "baf2:first_coop");
+            toast_msg = format!("Bienvenue sur l'île Co-op {coop_name} !");
+            let _ = player.tell(
+                host,
+                Text::literal(format!(
+                    "[Co-op] Tu as rejoint l'île {coop_name} en 1 clic ! Appuie sur [B] pour gérer tes îles."
+                )),
+            );
+        } else if let Some(ref err_msg) = coop_link_feedback {
+            toast_msg = err_msg.clone();
+            let _ = player.tell(host, Text::literal(err_msg.clone()));
+        }
         set_toast(&mut rt, event.player, toast_msg);
         // Once per player per new patch note (persisted in SQLite `player_prefs` so restarts
         // never re-spam returning players), localized in the player's own client language.
@@ -1735,7 +1784,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         attacker.uuid(),
-                        "PvP désactivé ici (actif seulement dans les biomes lointains du Wild)",
+                        "PvP désactivé ici (actif seulement dans les biomes lointains des Wilds)",
                     );
                     push_hud_sync(host, level, &mut rt, attacker);
                 }

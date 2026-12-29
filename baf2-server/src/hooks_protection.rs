@@ -230,7 +230,7 @@ impl Baf2Engine {
                 Text::literal(if self.staff.is_quarantined_staff(event.player) {
                     "[Staff] Ender Chest désactivé en mode /staff ou Admin Lab."
                 } else {
-                    "[Minefactory] L'Ender Chest est désactivé pour préserver l'isolation entre profils d'îles — utilisez les Silos de stockage ou le Pocket Terminal."
+                    "[Minefactory] L'Ender Chest est désactivé pour garder tes profils d'îles séparés — utilise les Silos de stockage ou le Terminal de Poche."
                 }),
             );
             return Flow::Cancel;

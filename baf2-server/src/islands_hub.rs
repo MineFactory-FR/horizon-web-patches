@@ -126,21 +126,21 @@ impl Baf2Engine {
         if self.staff.is_quarantined_staff(uuid)
             || player_dim_id(&*host, player) == horizon_baf2_proto::DIM_ADMIN_LAB
         {
-            return Err("Quittez d'abord /staff ou l'Admin Lab avant de changer de profil d'île.".into());
+            return Err("Quitte d'abord /staff ou l'Admin Lab avant de changer de profil d'île.".into());
         }
         if check_pvp_combat_locked(host, level, rt, player) {
             return Err("Action bloquée en combat PvP.".into());
         }
         if rt.extraction_channels.contains_key(&uuid) {
-            return Err("Attendez la fin de l'extraction en cours.".into());
+            return Err("Attends la fin de l'extraction en cours.".into());
         }
         if player_dim_id(&*host, player) == DIM_WILDS_TRANSIT {
-            return Err("Attendez la fin du transit Wilds.".into());
+            return Err("Attends la fin du transit Wilds.".into());
         }
         if let Ok(trades) = self.trades.lock()
             && trades.active_session(uuid).is_some()
         {
-            return Err("Terminez ou annulez votre /trade avant de changer d'île.".into());
+            return Err("Termine ou annule ton /trade avant de changer d'île.".into());
         }
         Ok(())
     }
@@ -537,7 +537,7 @@ impl Baf2Engine {
 
         // Verify membership BEFORE touching inventory or slots (fail-closed!)
         let Ok(Some(_)) = db.get_member_role(target_island_id, &uuid_str) else {
-            set_toast(rt, uuid, "Vous n'êtes pas membre de cette île.");
+            set_toast(rt, uuid, "Tu n'es pas membre de cette île.");
             self.push_island_hub_sync(host, level, rt, player);
             return;
         };
@@ -907,7 +907,7 @@ impl Baf2Engine {
             set_toast(
                 rt,
                 uuid,
-                format!("Cooldown reset actif : réessayez dans {} min.", rem.div_ceil(60)),
+                format!("Cooldown reset actif : réessaie dans {} min.", rem.div_ceil(60)),
             );
             self.push_island_hub_sync(host, level, rt, player);
             return;
@@ -927,7 +927,7 @@ impl Baf2Engine {
             set_toast(
                 rt,
                 uuid,
-                "Reset bloqué : retirez d'abord les membres Co-op ou transférez la propriété.",
+                "Reset bloqué : retire d'abord les membres Co-op ou transfère la propriété.",
             );
             self.push_island_hub_sync(host, level, rt, player);
             return;
@@ -1077,7 +1077,7 @@ impl Baf2Engine {
             return;
         };
         if !rt.slots.is_slot_strictly_active(slot) {
-            set_toast(rt, uuid, "Île en chargement/fermeture — réessayez dans un instant.");
+            set_toast(rt, uuid, "Île en chargement/fermeture — réessaie dans un instant.");
             self.push_island_hub_sync(host, level, rt, player);
             return;
         }
@@ -1107,7 +1107,7 @@ impl Baf2Engine {
             let p_pos = EntityRef::from(player).position(&*host).unwrap_or(HOME_POS);
             let p_bp = [p_pos[0].floor() as i32, p_pos[1].floor() as i32, p_pos[2].floor() as i32];
             if p_dim == DIM_WILDS_TRANSIT {
-                set_toast(rt, uuid, "Attendez la fin du transit Wilds.");
+                set_toast(rt, uuid, "Attends la fin du transit Wilds.");
                 push_hud_sync(host, level, rt, player);
                 return;
             }
@@ -1219,7 +1219,7 @@ impl Baf2Engine {
                 if let Some(vp) = host.player(req.requester) {
                     let _ = vp.tell(
                         host,
-                        Text::literal(format!("[Visite] {} a refusé votre demande de visite.", req.host_name)),
+                        Text::literal(format!("[Visite] {} a refusé ta demande de visite.", req.host_name)),
                     );
                 }
                 self.push_island_hub_sync(host, level, rt, player);
@@ -1271,7 +1271,7 @@ impl Baf2Engine {
                 );
                 set_toast(rt, uuid, format!("{} visite désormais {}.", req.requester_name, req.island_name));
             } else {
-                set_toast(rt, uuid, "Votre île n'est pas prête.");
+                set_toast(rt, uuid, "Ton île n'est pas encore prête.");
             }
             self.push_island_hub_sync(host, level, rt, player);
             return;
@@ -1288,7 +1288,7 @@ impl Baf2Engine {
             if let Some(sp) = host.player(req.sender) {
                 let _ = sp.tell(
                     host,
-                    Text::literal(format!("[TPA] {} a refusé votre demande.", req.target_name)),
+                    Text::literal(format!("[TPA] {} a refusé ta demande.", req.target_name)),
                 );
             }
             self.push_island_hub_sync(host, level, rt, player);
@@ -1330,7 +1330,7 @@ impl Baf2Engine {
             return;
         }
         if self.staff.is_eco_frozen(uuid) {
-            set_toast(rt, uuid, "Vos opérations économiques sont suspendues.");
+            set_toast(rt, uuid, "Tes opérations économiques sont suspendues.");
             self.push_island_hub_sync(host, level, rt, player);
             return;
         }
@@ -1380,7 +1380,7 @@ impl Baf2Engine {
                     break;
                 }
                 if make_stack(&*host, &it.item_id, 1).is_none() {
-                    blocked_reason = Some("Objet invalide dans ce coffre — contactez le staff.");
+                    blocked_reason = Some("Objet invalide dans ce coffre — contacte le staff.");
                     batch_valid = false;
                     break;
                 }
@@ -1391,7 +1391,7 @@ impl Baf2Engine {
                 continue;
             }
             if !has_inventory_room_for_batch(&*host, player, &needed_by_item) {
-                blocked_reason = Some("Libérez de la place dans votre inventaire pour réclamer ce coffre.");
+                blocked_reason = Some("Libère de la place dans ton inventaire pour réclamer ce coffre.");
                 break;
             }
             // Atomic claim BEFORE delivery guarantees zero duplicate claim on any subsequent error.
@@ -1418,7 +1418,7 @@ impl Baf2Engine {
             set_toast(
                 rt,
                 uuid,
-                "Ce coffre appartient à un autre profil d'île — changez d'île pour le réclamer.",
+                "Ce coffre appartient à un autre profil d'île — change d'île pour le réclamer.",
             );
         }
         self.push_island_hub_sync(host, level, rt, player);

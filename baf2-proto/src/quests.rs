@@ -108,7 +108,7 @@ impl QuestStep {
             "fill_shell" => "fill the shell",
             "start_reactor" => "fuel, water, start",
             "resize_reactor" => "resize in Plan Mode (12k W/s)",
-            "copper_wilds" => "Salt Sea Flats",
+            "copper_wilds" => "Salt Sea",
             "gold_wilds" => "Ochre Badlands",
             "deep_wilds" => "Shattered Peaks",
             "isotope_comet" => "Impact Field",

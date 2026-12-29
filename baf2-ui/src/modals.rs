@@ -294,7 +294,7 @@ fn render_reactor_modal(
         draw_bx_close_btn(draw, buttons, mouse, [x + w - 19.0, y + 5.0, 13.0, 13.0], ButtonAction::CloseModScreen);
         draw_scaled_text(
             draw,
-            crate::i18n::tr(fr, "Analyse du multibloc réacteur...", "Scanning reactor multiblock..."),
+            crate::i18n::tr(fr, "Analyse du réacteur...", "Scanning reactor..."),
             [x + 14.0, y + 40.0],
             0.88,
             MC_TEXT_SUB,
@@ -397,7 +397,7 @@ fn render_reactor_plan_mode(
         let alert = [x + 10.0, y + 55.0, w - 20.0, 19.0];
         draw_mc_monitor(draw, alert, Some(BX_DANGER_RED));
         let msg = if r.wrong_count == 1 {
-            tr(fr, "Retirez le bloc mal placé, indiqué en rouge.", "1 block is in the wrong place: break the red one.").to_owned()
+            tr(fr, "Retire le bloc mal placé, indiqué en rouge.", "1 block is in the wrong place: break the red one.").to_owned()
         } else {
             format!("{} {}", r.wrong_count, tr(fr, "blocs à retirer, indiqués en rouge.", "misplaced blocks highlighted in red."))
         };
@@ -473,7 +473,7 @@ fn render_reactor_plan_mode(
     draw_scaled_text(draw, tr(fr, "Construction du réacteur nucléaire", "How to build a Nuclear Reactor"), [x + 18.0, foot_y + 6.0], 0.82, MC_AMBER_DARK, false, false);
     draw_scaled_text(
         draw,
-        tr(fr, "1. Choisissez la taille (4 à 12) puis Remplir pour utiliser vos stocks et silos.", "1. Set size (4×4×4 to 12×12×12) & press Fill Shell (pulls from inventory & Silos)."),
+        tr(fr, "1. Choisis la taille (4 à 12) puis Remplir (utilise tes stocks et silos).", "1. Set size (4×4×4 to 12×12×12) & press Fill Shell (pulls from inventory & Silos)."),
         [x + 18.0, foot_y + 19.0],
         0.72,
         MC_TEXT_DARK,
@@ -482,7 +482,7 @@ fn render_reactor_plan_mode(
     );
     draw_scaled_text(
         draw,
-        tr(fr, "2. Ajoutez barres, graphite (+50 % par barre voisine) et canaux de refroidissement.", "2. Place Fuel Rods, Graphite (boosts adjacent Rods +50%) & Coolant Channels inside."),
+        tr(fr, "2. Ajoute barres, graphite (+50 % par barre voisine) et canaux de refroidissement.", "2. Place Fuel Rods, Graphite (boosts adjacent Rods +50%) & Coolant Channels inside."),
         [x + 18.0, foot_y + 31.0],
         0.72,
         MC_TEXT_DARK,
@@ -502,19 +502,19 @@ fn render_reactor_plan_mode(
     );
     let missing = r.frame_need.saturating_add(r.glass_need);
     let hint = if r.wrong_count > 0 && r.interior_cells.contains(&4) {
-        tr(fr, "Vérifiez l’intérieur. Retirez les scories et les blocs incompatibles.",
+        tr(fr, "Vérifie l’intérieur. Retire les scories et blocs incompatibles.",
             "Check inside. Clear any slag and incompatible blocks.").to_owned()
     } else if r.wrong_count > 0 {
-        tr(fr, "Vérifiez les faces. Les arêtes exigent un châssis ou le plan.",
+        tr(fr, "Vérifie les faces. Les arêtes exigent un châssis ou le plan.",
             "Check the shell. Edges require a frame or a blueprint.").to_owned()
     } else if missing == 0 {
-        tr(fr, "Enveloppe fermée. Vérifiez le combustible et les ports.",
+        tr(fr, "Enveloppe fermée. Vérifie le combustible et les ports.",
             "Shell closed. Check fuel and ports.").to_owned()
     } else if missing == 1 {
-        tr(fr, "Il reste un bloc à poser. Suivez le guide ou utilisez Remplir.",
+        tr(fr, "Il reste un bloc à poser. Suis le guide ou clique Remplir.",
             "One block left. Follow the guide or use Fill Shell.").to_owned()
     } else if fr {
-        format!("Il reste {missing} blocs à poser. Suivez le guide ou utilisez Remplir.")
+        format!("Il reste {missing} blocs à poser. Suis le guide ou clique Remplir.")
     } else {
         format!("{missing} blocks left. Follow the guide or use Fill Shell.")
     };
@@ -573,7 +573,7 @@ fn render_reactor_running_mode(
         kind: ButtonAction::Send(UiAction::ReactorEnterPlan { pos: r.min_pos }),
     });
     if point_in(mouse, dim_rect) {
-        tooltip = Some(vec![Text::literal(tr(fr, "Ouvrez le plan pour modifier les dimensions du réacteur", "Click to open Reactor Plan & Resize Mode"))]);
+        tooltip = Some(vec![Text::literal(tr(fr, "Ouvre le plan pour changer la taille du réacteur", "Click to open Reactor Plan & Resize Mode"))]);
     }
     let st_lbl = if r.running { tr(fr, " · En marche", " · Running") } else { tr(fr, " · Arrêté", " · Stopped") };
     draw_scaled_text(
@@ -623,8 +623,8 @@ fn render_reactor_running_mode(
     if point_in(mouse, fuel_card) {
         let hint = match r.fuel_cap.saturating_sub(r.fuel_pellets) {
             0 if r.fuel_cap > 0 => tr(fr, "Réservoir plein", "Fuel buffer full"),
-            1..=3 => tr(fr, "Ajoutez des pastilles. Une barre prend 4 places.", "Use pellets. A rod needs 4 free spaces."),
-            _ => tr(fr, "Ajoutez des pastilles ou des barres de combustible", "Add pellets or fuel rods from your inventory"),
+            1..=3 => tr(fr, "Ajoute des pastilles. Une barre prend 4 places.", "Use pellets. A rod needs 4 free spaces."),
+            _ => tr(fr, "Ajoute des pastilles ou barres de combustible", "Add pellets or fuel rods from your inventory"),
         };
         tooltip = Some(vec![Text::literal(hint)]);
     }
@@ -773,7 +773,7 @@ fn render_reactor_running_mode(
     if !r.running || r.power_mw <= 0 {
         draw_scaled_text(draw, tr(fr, "Aucune production", "No output"), [pwr_card[0] + 8.0, pwr_card[1] + 36.0], 0.68, BX_TEXT_MUTED, false, false);
     } else if r.power_store_full {
-        draw_scaled_text(draw, tr(fr, "Stock plein, baissez", "store full: lower"), [pwr_card[0] + 8.0, pwr_card[1] + 35.0], 0.66, BX_TEXT_WHITE, false, false);
+        draw_scaled_text(draw, tr(fr, "Stock plein, baisse", "store full: lower"), [pwr_card[0] + 8.0, pwr_card[1] + 35.0], 0.66, BX_TEXT_WHITE, false, false);
         draw_scaled_text(draw, tr(fr, "la puissance", "Power to save fuel"), [pwr_card[0] + 8.0, pwr_card[1] + 44.0], 0.66, BX_TEXT_MUTED, false, false);
     } else {
         draw_scaled_text(draw, tr(fr, "Alimente l’île", "feeding island grid"), [pwr_card[0] + 8.0, pwr_card[1] + 36.0], 0.68, BX_SURPLUS_GREEN, false, false);
@@ -798,24 +798,24 @@ fn render_reactor_running_mode(
         kind: ButtonAction::Send(UiAction::ReactorTakeWaste { pos: r.min_pos }),
     });
     if point_in(mouse, waste_card) {
-        tooltip = Some(vec![Text::literal(tr(fr, "Récupérez les pastilles usées", "Click to collect Spent Pellets into inventory"))]);
+        tooltip = Some(vec![Text::literal(tr(fr, "Récupère les pastilles usées", "Click to collect Spent Pellets into inventory"))]);
     }
 
     // Bottleneck Diagnostic Line (shadowless `#404040` on `#C6C6C6`)
     let warn = r.running && r.water_rate_per_s > 0 && !r.water_enough;
     let advice = match r.bottleneck.as_str() {
-        _ if warn => tr(fr, "Refroidissement insuffisant. Arrêtez la production et vérifiez le débit.",
+        _ if warn => tr(fr, "Refroidissement insuffisant. Coupe la production et vérifie le débit.",
             "Insufficient cooling. Stop production and check the coolant supply.").to_owned(),
         _ if r.running && r.power_mw > 0 && r.power_store_full =>
-            tr(fr, "Stock plein. Réduisez la puissance pour économiser les pastilles.",
+            tr(fr, "Stock plein. Baisse la puissance pour économiser les pastilles.",
                 "Power store full. Lower output to save fuel.").to_owned(),
-        "fuel" => tr(fr, "Ajoutez des pastilles d’uranium via le port ou la case Combustible.",
+        "fuel" => tr(fr, "Ajoute des pastilles d’uranium via le port ou la case Combustible.",
             "Add uranium pellets through the fuel port or Fuel panel.").to_owned(),
-        "size" if fr => format!("Agrandissez le réacteur. Vous utilisez {} barres sur {}.", r.effective_rods, r.uranium_blocks),
+        "size" if fr => format!("Agrandis le réacteur. Tu utilises {} barres sur {}.", r.effective_rods, r.uranium_blocks),
         "size" => format!("Enlarge the reactor. You use {} of {} rods.", r.effective_rods, r.uranium_blocks),
         "cooling" => tr(fr, "Placez des canaux près des barres ou passez à la cryo.",
             "Add channels next to the rods or switch to cryo.").to_owned(),
-        "rods" => tr(fr, "Ajoutez des barres et du graphite à l’intérieur.",
+        "rods" => tr(fr, "Ajoute des barres et du graphite à l’intérieur.",
             "Add fuel rods and graphite inside.").to_owned(),
         _ => truncate_str(&r.bottleneck_hint, 74).to_owned(),
     };
@@ -1388,12 +1388,12 @@ fn render_bench_modal(
             let hint = match rec.output_item {
                 "baf2:sky_pack" => Some(crate::i18n::tr(
                     fr,
-                    "En main · Utilisez une charge pour monter.",
+                    "En main · Utilise une charge pour monter.",
                     "Hold and use to spend one charge and ascend.",
                 )),
                 "baf2:voltplate_gauntlets" | "baf2:nova_gauntlets" => Some(crate::i18n::tr(
                     fr,
-                    "Collection · Gardez les gantelets dans votre sac.",
+                    "Collection · Garde les gantelets dans ton sac.",
                     "Collection · Keep the gauntlets in your bag.",
                 )),
                 _ => None,
@@ -1474,7 +1474,7 @@ fn render_bench_modal(
                 draw,
                 crate::i18n::tr(
                     fr,
-                    "Répare 1 outil endommagé dans votre sac.",
+                    "Répare 1 outil endommagé dans ton sac.",
                     "Repairs 1 damaged item in your bag.",
                 ),
                 [dp[0] + 8.0, dp[1] + dp[3] - 44.0],
@@ -2184,9 +2184,9 @@ fn render_condenser_modal(
     draw_mc_panel_inset(draw, urect, Some(if snap.coupler_level > 0 { 0xFFAEC7D4 } else { MC_BG_INSET }), None);
     draw_dashed_outline(draw, urect, if snap.coupler_level > 0 { MC_CYAN_DARK } else { MC_TEXT_SUB });
     let ulbl = if snap.coupler_level > 0 {
-        crate::i18n::tr(fr, "Cliquez pour retirer le coupleur", "Click to remove coupler")
+        crate::i18n::tr(fr, "Clique pour retirer le coupleur", "Click to remove coupler")
     } else {
-        crate::i18n::tr(fr, "Cliquez pour installer un coupleur", "Click to install coupler")
+        crate::i18n::tr(fr, "Clique pour installer un coupleur", "Click to install coupler")
     };
     draw_scaled_text(draw, ulbl, [urect[0] + 8.0, urect[1] + 9.0], 0.72, MC_TEXT_DARK, false, false);
     buttons.push(HitButton {
@@ -2429,7 +2429,7 @@ fn render_core_modal(
             tooltip = Some(vec![
                 Text::literal(name),
                 Text::literal(format!("{} {}", tr(fr, "Reste à livrer :", "Still wanted:"), fmt_commas(u64::from(missing)))),
-                Text::literal(format!("{} {}", tr(fr, "Sur vous :", "You carry:"), fmt_commas(u64::from(carried)))),
+                Text::literal(format!("{} {}", tr(fr, "Sur toi :", "You carry:"), fmt_commas(u64::from(carried)))),
             ]);
         }
     }
@@ -2461,7 +2461,7 @@ fn render_core_modal(
     } else if report.is_some() {
         tr(fr, "Rien à livrer", "Nothing to deliver").to_owned()
     } else {
-        tr(fr, "Rien à livrer sur vous", "Nothing to Deliver").to_owned()
+        tr(fr, "Rien à livrer sur toi", "Nothing to Deliver").to_owned()
     };
     draw_bx_button(
         draw,
@@ -2508,7 +2508,7 @@ fn render_core_gains(host: &dyn ClientHost, draw: &mut dyn DrawContext, st: &Cli
     let (gx, gw) = (pane[0] + 6.0, pane[2] - 12.0);
     let floor = pane[1] + pane[3] - 3.0;
     let mut gy = pane[1] + 5.0;
-    let head = if at_max { tr(fr, "Votre île", "Your Island") } else { tr(fr, "Ce que vous gagnez", "What You Get") };
+    let head = if at_max { tr(fr, "Ton île", "Your Island") } else { tr(fr, "Ce que tu gagnes", "What You Get") };
     draw_scaled_text(draw, head, [gx, gy], 0.74, MC_TEXT_SUB, false, false);
     gy += 10.0;
     draw_mc_divider(draw, gx, gy, gw);
@@ -2780,7 +2780,7 @@ fn render_drop_pad_modal(
     let [x, y, w, h] = rect;
 
     draw_mc_window(draw, rect, "");
-    draw_scaled_text(draw, crate::i18n::tr(fr, "Drop Pad — Le Wild", "Drop Pad — The Wilds"), [x + 10.0, y + 7.5], 0.94, MC_TEXT_DARK, false, false);
+    draw_scaled_text(draw, crate::i18n::tr(fr, "Portail des Wilds", "Wilds Drop Pad"), [x + 10.0, y + 7.5], 0.94, MC_TEXT_DARK, false, false);
     if let Some(ref wh) = st.hud.wilds_hud {
         let timer = format!("Reset {}", crate::world_overlay::format_countdown(wh.reset_in_secs));
         let tw = scaled_text_width(draw, &timer, 0.74, false);
@@ -2803,13 +2803,13 @@ fn render_drop_pad_modal(
         false,
     );
     let enter = if st.in_wilds() {
-        crate::i18n::tr(fr, "Atterrir ailleurs dans le Wild", "Land elsewhere in the Wilds")
+        crate::i18n::tr(fr, "Atterrir ailleurs dans les Wilds", "Land elsewhere in The Wilds")
     } else {
-        crate::i18n::tr(fr, "Entrer dans le Wild", "Enter the Wilds")
+        crate::i18n::tr(fr, "Entrer dans les Wilds", "Enter The Wilds")
     };
     draw_bx_button(draw, buttons, mouse, [x + 10.0, y + 38.0, w - 20.0, 20.0], enter, BxButtonStyle::PrimaryGreen, false, Some(ButtonAction::Send(UiAction::TeleportWilds { biome: 0 })));
 
-    draw_scaled_text(draw, crate::i18n::tr(fr, "Les sept contrées du Wild", "The Seven Biomes of the Wilds"), [x + 10.0, y + 63.0], 0.72, MC_TEXT_DARK, false, false);
+    draw_scaled_text(draw, crate::i18n::tr(fr, "Les sept biomes des Wilds", "The Seven Biomes of The Wilds"), [x + 10.0, y + 63.0], 0.72, MC_TEXT_DARK, false, false);
     let mut tooltip: Option<Vec<Text>> = None;
     let footer_y = y + h - 25.0;
     let grid_top = y + 73.0;

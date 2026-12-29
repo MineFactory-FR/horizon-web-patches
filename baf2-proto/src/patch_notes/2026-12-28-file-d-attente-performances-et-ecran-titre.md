@@ -2,17 +2,17 @@
 audience: players
 category: feature
 published_at: 2026-12-28T01:36Z
-title: File d'attente, performances et écran titre améliorés
-title_en: Waiting queue, performance and title screen upgrades
+title: File d'attente, performances et écran titre
+title_en: Waiting queue, performance, and title screen upgrades
 ---
-- Lorsque le serveur est plein, une file d'attente ordonnée affiche votre position et vous connecte dès qu'une place se libère.
-- L'écran titre donne désormais un accès direct aux Options et ouvre votre menu Compte (avec mot de passe oublié et ouverture navigateur externe).
-- Les sauvegardes d'inventaire à la déconnexion, les échanges sécurisés et les coffres de récupération gagnent en fiabilité sur toutes vos îles.
-- L'optimisation serveur fluidifie l'exploration du Wild, les quêtes et vos usines lorsque de nombreux joueurs sont en ligne.
-- Les traductions français et anglais couvrent désormais l'écran de batterie, le Drop Pad, les succès, le chat et les guides du site.
+- Quand le serveur est plein, une file d'attente affiche ta position et te connecte dès qu'une place se libère.
+- L'écran titre donne un accès direct aux Options et ouvre ton menu Compte (mot de passe oublié et ouverture navigateur externe).
+- Les sauvegardes d'inventaire à la déconnexion, échanges et coffres de récupération gagnent en fiabilité sur toutes tes îles.
+- L'optimisation serveur accélère l'exploration des Wilds, les quêtes et les usines quand de nombreux joueurs sont en ligne.
+- Les traductions FR et EN couvrent l'écran de batterie, le Portail des Wilds, les succès, le chat et les guides du site.
 ---en---
-- When the server is full, an ordered waiting queue now shows your position and joins automatically as soon as a slot opens.
-- The title screen now offers direct access to Options and opens your Account menu with password reset and external browser support.
-- Inventory saves on disconnect, player trades, and recovery chests are now more reliable across all your islands.
-- Server optimizations keep The Wild, quests, and busy factories smoother when many players are online at once.
-- French and English translations now cover the battery screen, Drop Pad, achievements, chat tooltips, and website guides.
+- When the server is full, an ordered queue shows your spot and joins automatically as soon as a slot opens.
+- The title screen gives direct access to Options and your Account menu, including password reset and external browser login.
+- Inventory saves on disconnect, player trades, and recovery chests are more reliable across all your islands.
+- Server optimizations keep The Wilds, quests, and busy factories responsive when many players are online.
+- French and English translations now cover the battery screen, Wilds Drop Pad, achievements, chat tooltips, and website guides.

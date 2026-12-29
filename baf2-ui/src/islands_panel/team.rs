@@ -118,7 +118,7 @@ pub(super) fn render_team_tab(
             ),
             IslandAccessMode::Open => crate::i18n::tr(
                 fr,
-                "Portes ouvertes : visite libre en lecture seule tant qu'un membre est connecté.",
+                "Portes ouvertes : visite libre en lecture seule tant qu'un membre est en ligne.",
                 "Open Doors: free read-only visits while any island member is online.",
             ),
         };
@@ -350,7 +350,7 @@ pub(super) fn render_team_tab(
                     draw,
                     crate::i18n::tr(
                         fr,
-                        "Aucun code actif — cliquez sur « + Générer code » pour inviter un ami.",
+                        "Aucun code actif — clique sur « + Générer code » pour inviter un ami.",
                         "No active codes — click '+ Invite Code' above to invite a friend.",
                     ),
                     [x + 2.0, y + 2.0],
@@ -414,7 +414,7 @@ pub(super) fn render_team_tab(
     // 5. Live Non-Member Visitors Currently on the Island
     y += 4.0;
     let vis_hdr = if fr {
-        format!("Visiteurs sur votre île ({})", hub.active_visitors.len())
+        format!("Visiteurs sur ton île ({})", hub.active_visitors.len())
     } else {
         format!("Visitors on Your Island ({})", hub.active_visitors.len())
     };
@@ -426,7 +426,7 @@ pub(super) fn render_team_tab(
                 draw,
                 crate::i18n::tr(
                     fr,
-                    "Aucun visiteur actuellement sur votre île.",
+                    "Aucun visiteur sur ton île.",
                     "No visitors currently on your island.",
                 ),
                 [x + 2.0, y + 2.0],

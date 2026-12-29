@@ -537,7 +537,7 @@ impl ExpeditionBook {
 }
 
 /// Told to a player who opens a chest they have emptied this cycle.
-pub const MSG_CHEST_EMPTY: &str = "Coffre vidé : il se remplira au prochain cycle du Wild.";
+pub const MSG_CHEST_EMPTY: &str = "Coffre vidé : il se remplira au prochain cycle des Wilds.";
 
 /// Told to a player who opens a chest while creatures still keep it.
 pub fn chest_sealed_message(guards: usize) -> String {
@@ -592,7 +592,7 @@ pub fn animal_message(gained: &[(String, u32)], left: u8) -> String {
 }
 
 /// Told to a player who tends an animal that has nothing left for them this cycle.
-pub const MSG_ANIMAL_EMPTY: &str = "Cet animal n'a plus rien pour vous avant le prochain cycle.";
+pub const MSG_ANIMAL_EMPTY: &str = "Cet animal n'a plus rien pour toi avant le prochain cycle.";
 
 /// Legacy directional helper kept for unit coverage; the live Wilds HUD uses `monument_name` +
 /// `monument_target` and renders a 60 FPS vector compass arrow instead of written directions.

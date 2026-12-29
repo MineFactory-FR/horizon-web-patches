@@ -2,15 +2,15 @@
 audience: players
 category: fix
 published_at: 2026-12-25T00:36Z
-title: Correction tactile, menus mobile et rendu Safari iOS
-title_en: Mobile Touch Controls, Compact Menus and iOS Safari Fixes
+title: Tactile, menus mobiles et affichage Safari iOS corrigés
+title_en: Mobile touch, compact menus, and iOS Safari fixes
 ---
-- Touchez librement les boutons, curseurs et menus sur mobile : les taps, glissements verticaux et ouverture du clavier fonctionnent sans blocage.
-- Les menus Pause, Options, Connexion, Apparence et vos panneaux industriels s'adaptent automatiquement aux petits écrans en paysage.
-- L'interface tactile dégage désormais la barre d'objets et le chat, avec des flèches dédiées pour changer d'emplacement et des raccourcis fiables.
-- Le rendu 3D et la connexion en ligne ne plantent plus sur Safari iOS et les appareils sans WebGPU.
+- Boutons, curseurs et listes tactiles répondent sans blocage sur mobile, avec ouverture auto du clavier sur les champs texte.
+- Les menus Pause, Options, Connexion, Apparence et tes machines s'adaptent aux petits écrans en paysage.
+- Les contrôles tactiles dégagent la barre d'objets et le chat, avec des flèches dédiées pour changer d'emplacement.
+- L'affichage 3D et la connexion en ligne ne plantent plus sur Safari iOS et les appareils anciens.
 ---en---
-- Tap buttons, drag sliders and scroll lists reliably on mobile touch screens, with automatic on-screen keyboard opening on text fields.
-- Pause, Options, Sign In, Skin and industrial screens now automatically scale and scroll to fit compact landscape phone displays.
-- The touch HUD keeps your hotbar and chat unobstructed, with dedicated hotbar cycle arrows and reliable shortcut buttons.
-- Online multiplayer join and 3D world rendering now run smoothly without crashes on iOS Safari and WebGL2 devices.
+- Buttons, sliders, and scrollable lists respond reliably on mobile touch screens, with automatic keyboard focus on text fields.
+- Pause, Options, Sign In, Skin, and machine screens now scale cleanly to compact landscape phones.
+- Touch controls keep your hotbar and chat clear, with dedicated hotbar cycle arrows.
+- Online play and 3D graphics no longer crash on iOS Safari and older devices.

@@ -68,7 +68,7 @@ pub(super) fn render_travel_tab(
             my_icon,
             crate::i18n::tr(fr, "Mon Île", "My Island"),
             format!("T{}", tier_short_code(st.hud.core_tier)),
-            crate::i18n::tr(fr, "Votre base (/home)", "Your base (/home)").to_owned(),
+            crate::i18n::tr(fr, "Ta base (/home)", "Your base (/home)").to_owned(),
             BX_SAFE_GREEN,
             UiAction::TeleportHome,
         ),
@@ -86,7 +86,7 @@ pub(super) fn render_travel_tab(
         ),
         (
             "baf2:comet_shard",
-            crate::i18n::tr(fr, "Le Wild", "The Wilds"),
+            crate::i18n::tr(fr, "Les Wilds", "The Wilds"),
             format!(
                 "{} · {}",
                 wilds_cnt,
@@ -290,7 +290,7 @@ pub(super) fn render_travel_tab(
                     draw,
                     rx,
                     pr[1] + 6.0,
-                    crate::i18n::tr(fr, "VOUS", "YOU"),
+                    crate::i18n::tr(fr, "TOI", "YOU"),
                     0xFF163D24,
                     BX_SAFE_GREEN,
                 );

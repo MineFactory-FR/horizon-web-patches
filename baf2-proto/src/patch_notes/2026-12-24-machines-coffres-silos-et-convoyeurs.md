@@ -2,13 +2,13 @@
 audience: players
 category: feature
 published_at: 2026-12-24T17:01Z
-title: Les machines se vident dans vos coffres
-title_en: Machines empty into your chests
+title: Les machines se vident dans tes coffres
+title_en: Machines empty straight into chests
 ---
-- Collez un coffre, un tonneau ou un silo à la sortie d'une machine : elle y range toute seule ce qu'elle produit.
+- Colle un coffre, un tonneau ou un silo contre la sortie d'une machine : elle y range toute seule sa production.
 - Les convoyeurs déposent aussi leurs objets dans les coffres et les tonneaux.
-- Un Extracteur de Convoyeur posé contre la sortie d'une machine se tourne tout seul dans le bon sens.
+- Un Chargeur de Convoyeur posé contre une sortie de machine s'oriente tout seul dans le bon sens.
 ---en---
-- Put a chest, a barrel or a silo against the output of a machine: it stores what it makes in there by itself.
-- Belts drop their items into chests and barrels too.
-- A Belt Loader placed against the output of a machine turns the right way round by itself.
+- Place a chest, barrel, or silo against a machine output and it deposits crafted items directly.
+- Belts also feed items directly into chests and barrels.
+- A Belt Loader placed against a machine output turns the right way automatically.

@@ -414,7 +414,7 @@ impl GatewayBridge {
                                     } else if manual {
                                         push_vault(GatewayVaultEvent::ErrorToast {
                                             player_uuid,
-                                            message: "Aucune île ni inventaire sauvegardé dans votre Coffre."
+                                            message: "Aucune île ni inventaire sauvegardé dans ton Coffre."
                                                 .into(),
                                         });
                                     }

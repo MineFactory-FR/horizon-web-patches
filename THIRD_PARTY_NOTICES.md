@@ -28,3 +28,12 @@ Ce dépôt contient du code original (MIT, sauf mention contraire) ainsi qu'une 
 Les textures, modèles 3D, sons OGG et recettes `baf2.hmod` sont générés spécifiquement pour le projet (`baf2-mod/generate_baf2_hmod.py`, `baf2-mod/quest_audio.py`, `baf2-mod/chat_font.py`, `texture-pack/build.py`) sans réutilisation d'assets propriétaires de tiers.
 
 Les créations Minefactory fournies pour le titre et la fournaise sont dans `baf2-proto/src/brand/`. Le script de synchronisation appelé par `ops/bootstrap_horizon.sh` les inclut dans le client à la compilation. Les déclinaisons web sont distribuées avec le jeu et le wiki.
+
+## Polices auto-hébergées du site et du chargement
+
+Les sous-ensembles variables Latin et Latin Extended au format WOFF2 sont distribués sous la [SIL Open Font License 1.1](https://openfontlicense.org/open-font-license-official-text/).
+
+- [Inter](https://github.com/rsms/inter/blob/master/LICENSE.txt) © 2016, 2020 The Inter Project Authors
+- [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono/blob/master/OFL.txt) © 2020 The JetBrains Mono Project Authors
+
+Les quatre fichiers WOFF2 correspondent aux paquets `@fontsource-variable/inter` et `@fontsource-variable/jetbrains-mono` en version 6.0.1. Les deux distributions incluent les mentions d’origine et la licence intégrale dans [le wiki](wiki/public/font-licenses.txt) et [le client web](web-overlay/public/font-licenses.txt).

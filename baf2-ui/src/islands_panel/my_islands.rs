@@ -39,7 +39,7 @@ pub(super) fn render_my_islands_tab(
         if rect_visible_in([x, y, w, 16.0], clip) {
             draw_scaled_text(
                 draw,
-                crate::i18n::tr(fr, "Chargement de vos profils d'îles...", "Loading your island profiles..."),
+                crate::i18n::tr(fr, "Chargement de tes îles...", "Loading your islands..."),
                 [x, y + 4.0],
                 0.76,
                 MC_TEXT_SUB,
@@ -57,7 +57,7 @@ pub(super) fn render_my_islands_tab(
             [x, y, w, 17.0],
             crate::i18n::tr(
                 fr,
-                "Invité : 1 île max. Créez un compte gratuit au menu titre pour 3 îles + 3 Co-op.",
+                "Invité : 1 île max. Crée un compte gratuit au menu titre pour 3 îles + 3 Co-op.",
                 "Guest: 1 island max. Create a free account on the title screen for 3 islands + 3 Co-op.",
             ),
         );
@@ -285,7 +285,7 @@ pub(super) fn render_my_islands_tab(
                 draw,
                 crate::i18n::tr(
                     fr,
-                    "Aucune île Co-op — entrez un code ci-dessus pour rejoindre un ami.",
+                    "Aucune île Co-op — entre un code ci-dessus pour rejoindre un ami.",
                     "No Co-op islands yet — enter an invite code above to join a friend.",
                 ),
                 [x + 2.0, y + 2.0],

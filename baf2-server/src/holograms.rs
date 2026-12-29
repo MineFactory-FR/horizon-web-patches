@@ -394,7 +394,7 @@ pub fn format_hub_podium_hologram(rows: &[LeaderboardRow]) -> String {
     let mut lines = vec!["§6§lPODIUM INDUSTRIEL · TOP 10".to_owned()];
     if rows.is_empty() {
         lines.push("§7Aucune usine classée pour l'instant".to_owned());
-        lines.push("§fLancez votre île avec §e/is §f!".to_owned());
+        lines.push("§fLance ton île avec §e/is §f!".to_owned());
         return lines.join("\n");
     }
     for (idx, row) in rows.iter().take(10).enumerate() {
@@ -454,7 +454,7 @@ pub fn format_hub_wilds_hologram(reset_in_secs: u32) -> String {
         format!("{mins}m {:02}s", secs)
     };
     format!(
-        "§b§lTHE WILDS §8· §f7 Biomes\n§7Récolte par joueur · PvP zones externes\n§eProchaine carte : {countdown}\n§fCliquez le Drop Pad ou tapez §b/wilds"
+        "§b§lLES WILDS §8· §f7 Contrées\n§7Récolte par joueur · PvP zones externes\n§eProchaine carte : {countdown}\n§fClique le Portail des Wilds ou tape §b/wilds"
     )
 }
 
@@ -507,14 +507,14 @@ pub fn build_hub_holograms(rows: &[LeaderboardRow], wilds_reset_in_secs: u32) ->
         HubHologramSpec {
             key: "hub_factory_station",
             pos: [-7.5, oy + 3.2, 0.5],
-            text: "§e§lSTATION USINE\n§fTerminal Silos · Drop Pad · Établi [K]\n§7Accès direct à votre usine depuis le Hub".to_owned(),
+            text: "§e§lSTATION USINE\n§fTerminal Silos · Portail des Wilds · Établi [K]\n§7Accès direct à ton usine depuis le Hub".to_owned(),
             scale: 0.60,
             line_width: 230,
         },
         HubHologramSpec {
             key: "hub_community_pad",
             pos: [8.5, oy + 3.2, 0.5],
-            text: "§a§lMON ÎLE & COMMUNAUTÉ\n§f/is §7Retourner sur votre île\n§7/visit · /trade · §9/discord".to_owned(),
+            text: "§a§lMON ÎLE & COMMUNAUTÉ\n§f/is §7Retourner sur ton île\n§7/visit · /trade · §9/discord".to_owned(),
             scale: 0.60,
             line_width: 230,
         },

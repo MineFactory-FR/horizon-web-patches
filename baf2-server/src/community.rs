@@ -40,7 +40,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "home",
         usage: "/home",
         category: "Île & Voyages",
-        summary: "Retourner sur votre île (canalisation 3s en Wilds PvP)",
+        summary: "Retourner sur ton île (canalisation 3 s en zone PvP)",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -56,7 +56,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "wilds",
         usage: "/wilds",
         category: "Île & Voyages",
-        summary: "Chute libre dans le Wild, à un endroit au hasard",
+        summary: "Chute libre dans les Wilds, à un endroit au hasard",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -64,7 +64,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "wp",
         usage: "/wp [clear|death|drop|star]",
         category: "Île & Voyages",
-        summary: "Gérer votre repère (waypoint) actif dans The Wilds",
+        summary: "Gérer ton repère actif dans les Wilds",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -72,7 +72,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "island",
         usage: "/is [home|info|name <nom>|members|kick <j>|privacy <public|private>]",
         category: "Île & Voyages",
-        summary: "Gérer votre île, son nom, ses membres et ses visiteurs",
+        summary: "Gérer ton île, son nom, ses membres et ses visiteurs",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -80,7 +80,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "factory",
         usage: "/factory",
         category: "Île & Voyages",
-        summary: "Statistiques énergie, machines et convoyeurs de votre île",
+        summary: "Statistiques énergie, machines et convoyeurs de ton île",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -161,7 +161,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "couleur",
         usage: "/couleur [pseudo|texte] [couleur] · /couleur reset",
         category: "Communauté",
-        summary: "Colorer votre pseudo et vos messages (palette à cliquer)",
+        summary: "Colorer ton pseudo et tes messages (palette à cliquer)",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -170,7 +170,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "coop",
         usage: "/coop · /coop_join <code> · /coop_kick <j> · /coop_leave",
         category: "Co-op & Commerce",
-        summary: "Inviter des amis sur votre île et gérer votre équipe",
+        summary: "Inviter des amis sur ton île et gérer ton équipe",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -186,7 +186,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "privacy",
         usage: "/privacy <public|private>",
         category: "Co-op & Commerce",
-        summary: "Ouvrir aux demandes de visite ou fermer votre île",
+        summary: "Ouvrir aux demandes de visite ou fermer ton île",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -211,7 +211,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "achievements",
         usage: "/achievements (ou /succes, touche L)",
         category: "Progression",
-        summary: "Ouvrir vos succès Minefactory",
+        summary: "Ouvrir tes succès Minefactory",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -267,7 +267,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "badge",
         usage: "/badge [on|off]",
         category: "Communauté",
-        summary: "Afficher ou masquer votre badge cosmétique [Fondateur] en chat",
+        summary: "Afficher ou masquer ton badge [Fondateur] en chat",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -275,7 +275,7 @@ pub const COMMAND_CATALOG: &[CommandHelpEntry] = &[
         root: "help",
         usage: "/help [page]",
         category: "Progression",
-        summary: "Afficher l'aide des commandes autorisées pour votre rôle",
+        summary: "Afficher l'aide des commandes autorisées pour ton rôle",
         min_role: ROLE_PLAYER,
         sandbox_only: false,
     },
@@ -539,7 +539,7 @@ pub fn render_role_help(permission: u8, allow_sandbox: bool, requested_page: usi
     }
     if total_pages > 1 {
         let next = if page < total_pages { page + 1 } else { 1 };
-        lines.push(format!("Tapez /help {next} pour la page suivante."));
+        lines.push(format!("Tape /help {next} pour la page suivante."));
     }
     lines
 }
@@ -814,17 +814,17 @@ impl SocialManager {
         tick: u64,
     ) -> Result<PendingVisitRequest, String> {
         if requester == host_player {
-            return Err("Utilisez /home pour retourner sur votre propre île.".to_owned());
+            return Err("Utilise /home pour retourner sur ta propre île.".to_owned());
         }
         if self.is_ignoring(host_player, requester) {
-            return Err(format!("{host_name} n'accepte pas vos demandes."));
+            return Err(format!("{host_name} n'accepte pas tes demandes."));
         }
         if let Some(&until) = self.cooldowns.get(&(requester, host_player))
             && tick < until
         {
             let secs = (until - tick).div_ceil(20).max(1);
             return Err(format!(
-                "Patientez encore {secs}s avant de renvoyer une demande à {host_name}."
+                "Patiente encore {secs} s avant de renvoyer une demande à {host_name}."
             ));
         }
         self.visit_requests
@@ -886,17 +886,17 @@ impl SocialManager {
         tick: u64,
     ) -> Result<PendingTpaRequest, String> {
         if sender == target {
-            return Err("Vous ne pouvez pas vous envoyer de demande à vous-même.".to_owned());
+            return Err("Tu ne peux pas t'envoyer de demande à toi-même.".to_owned());
         }
         if self.is_ignoring(target, sender) {
-            return Err(format!("{target_name} n'accepte pas vos demandes."));
+            return Err(format!("{target_name} n'accepte pas tes demandes."));
         }
         if let Some(&until) = self.cooldowns.get(&(sender, target))
             && tick < until
         {
             let secs = (until - tick).div_ceil(20).max(1);
             return Err(format!(
-                "Patientez encore {secs}s avant de renvoyer une demande à {target_name}."
+                "Patiente encore {secs} s avant de renvoyer une demande à {target_name}."
             ));
         }
         self.tpa_requests

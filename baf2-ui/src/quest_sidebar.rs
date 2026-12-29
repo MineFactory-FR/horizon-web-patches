@@ -819,7 +819,7 @@ fn render_sidebar_core(
                 let mut l2 = Text::literal(if pinned {
                     crate::i18n::tr(
                         fr,
-                        "Cliquez le monde à gauche ou Échap pour jouer",
+                        "Clique le monde à gauche ou Échap pour jouer",
                         "Click the world on the left or Esc to play",
                     )
                 } else {
@@ -2512,7 +2512,7 @@ fn render_classified_tier_monitor(
 
     // Unlock condition
     let req = if fr {
-        format!("Atteignez le Cœur Palier {} pour révéler", tier_short_code(tier.saturating_sub(1)))
+        format!("Atteins le Cœur Palier {} pour révéler", tier_short_code(tier.saturating_sub(1)))
     } else {
         format!("Reach Core Tier {} to reveal", tier_short_code(tier.saturating_sub(1)))
     };

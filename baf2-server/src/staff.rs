@@ -363,6 +363,8 @@ pub struct StaffInner {
     /// Cosmetic Founder entitlement & display toggle (`ADR-0020`, 100% non-P2W).
     pub founder_entitled: HashSet<u128>,
     pub founder_badge_visible: HashSet<u128>,
+    /// One-shot validated 1-click Co-op invite code forwarded via signed Velocity property `mf_coop_code`.
+    pub pending_coop_codes: HashMap<u128, String>,
 }
 
 #[derive(Clone, Default)]
@@ -453,7 +455,7 @@ impl StaffRuntime {
             let _ = target.tell(
                 host,
                 Text::literal(format!(
-                    "[Staff] Vous avez été GELÉ par {actor} ({clean_reason}). Merci d'attendre dans le chat — ne vous déconnectez pas."
+                    "[Staff] Position gelée par {actor} ({clean_reason}). Attends dans le chat — ne te déconnecte pas."
                 )),
             );
             true
@@ -467,7 +469,7 @@ impl StaffRuntime {
                 let _ = target.tell(
                     host,
                     Text::literal(format!(
-                        "[Staff] Vous avez été DÉGELÉ par {actor}. Bon jeu !"
+                        "[Staff] Gel levé par {actor}. Bon jeu !"
                     )),
                 );
             }
@@ -663,7 +665,14 @@ impl StaffRuntime {
         g.pending_promo_restores.remove(&uuid)
     }
 
-    /// Reads signed Velocity forwarding properties (`mf_role`, `mf_is_guest`, `mf_muted_until`, `mf_eco_frozen`)
+    pub fn take_pending_coop_code(&self, uuid: u128) -> Option<String> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pending_coop_codes.remove(&uuid))
+    }
+
+    /// Reads signed Velocity forwarding properties (`mf_role`, `mf_is_guest`, `mf_muted_until`, `mf_eco_frozen`, `mf_coop_code`)
     /// and strictly strips every `mf_*` property before `LoginFinished` reaches clients (`ADR-0018`).
     pub fn on_login_profile(&self, uuid: u128, properties: &mut Vec<ProfileProperty>) {
         let mut parsed_role: Option<StaffRole> = None;
@@ -674,6 +683,7 @@ impl StaffRuntime {
         let mut admin_vault_flags: Option<u8> = None;
         let mut founder_entitled = false;
         let mut founder_badge = false;
+        let mut pending_coop_code: Option<String> = None;
 
         for prop in properties.iter() {
             match prop.name.as_str() {
@@ -689,6 +699,16 @@ impl StaffRuntime {
                 "mf_eco_frozen" => eco_frozen = prop.value.eq_ignore_ascii_case("true"),
                 "mf_founder_entitled" => founder_entitled = prop.value.eq_ignore_ascii_case("true"),
                 "mf_founder_badge" => founder_badge = prop.value.eq_ignore_ascii_case("true"),
+                "mf_coop_code" => {
+                    let clean = prop.value.trim().to_ascii_uppercase();
+                    if (4..=24).contains(&clean.len())
+                        && clean
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+                    {
+                        pending_coop_code = Some(clean);
+                    }
+                }
                 "mf_admin_preset_id" => {
                     let t = prop.value.trim();
                     if !t.is_empty() && t.len() <= 48 {
@@ -753,6 +773,14 @@ impl StaffRuntime {
                 }
                 None => {
                     g.admin_vault_flags.remove(&uuid);
+                }
+            }
+            match pending_coop_code {
+                Some(code) => {
+                    g.pending_coop_codes.insert(uuid, code);
+                }
+                None => {
+                    g.pending_coop_codes.remove(&uuid);
                 }
             }
         }
@@ -1870,6 +1898,7 @@ mod tests {
             ProfileProperty::new("mf_eco_frozen".into(), "true".into(), None),
             ProfileProperty::new("mf_founder_entitled".into(), "true".into(), None),
             ProfileProperty::new("mf_founder_badge".into(), "true".into(), None),
+            ProfileProperty::new("mf_coop_code".into(), "  mf-9a2x  ".into(), None),
         ];
         rt.on_login_profile(uid, &mut props);
 
@@ -1883,6 +1912,8 @@ mod tests {
         assert!(rt.has_founder_badge_visible(uid));
         assert!(rt.set_founder_badge_visible(uid, false));
         assert!(!rt.has_founder_badge_visible(uid));
+        assert_eq!(rt.take_pending_coop_code(uid).as_deref(), Some("MF-9A2X"));
+        assert_eq!(rt.take_pending_coop_code(uid), None);
         assert!(rt.inner.lock().unwrap().muted_until.contains_key(&uid));
     }
 

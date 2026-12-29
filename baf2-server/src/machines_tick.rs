@@ -77,7 +77,7 @@ impl Baf2Engine {
                 && EntityRef::from(player).teleport_to_level(host, DIM_ISLANDS, safe.pos, Some(rot))
             {
                 let _ = player.set_velocity(host, [0.0, 0.0, 0.0]);
-                set_toast(&mut rt, uid, "Position reprise sur votre île.");
+                set_toast(&mut rt, uid, "Position reprise sur ton île.");
             } else {
                 set_toast(
                     &mut rt,
@@ -1194,7 +1194,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         uid,
-                        "The Wilds met plus de temps à s'ouvrir — utilisez /wilds pour y retourner.",
+                        "Les Wilds mettent plus de temps à s'ouvrir — utilise /wilds pour y retourner.",
                     );
                     push_hud_sync(host, level, &mut rt, p);
                     continue;
@@ -1209,7 +1209,7 @@ impl Baf2Engine {
                     set_toast(
                         &mut rt,
                         uid,
-                        "The Wilds s'est régénéré pendant votre absence — retour sur votre île.",
+                        "Les Wilds se sont régénérés pendant ton absence — retour sur ton île.",
                     );
                     let spawn = rt.slot_for_player(uid).spawn_pos();
                     let _ = EntityRef::from(p).teleport_to_level(
@@ -1291,9 +1291,9 @@ impl Baf2Engine {
                         &mut rt,
                         uid,
                         if rotated {
-                            format!("The Wilds s'est régénéré — redéposé dans {bname} !")
+                            format!("Les Wilds se sont régénérés — nouvel atterrissage dans {bname} !")
                         } else {
-                            format!("The Wilds ({bname}) — position reprise sur place.")
+                            format!("Les Wilds ({bname}) — position reprise sur place.")
                         },
                     );
                     push_hud_sync(host, level, &mut rt, p);
@@ -1761,7 +1761,7 @@ impl Baf2Engine {
                         );
                         play_oneshot(host, level, &mut rt, p, "baf2:teleport_whoosh", 0.78, 1.0);
                         let msg = if drop.is_back_tp {
-                            "[Back] Retour à votre position dans The Wilds.".to_owned()
+                            "[Back] Retour à ta position dans les Wilds.".to_owned()
                         } else {
                             let b = wilds_world::wilds_biome_def(drop.biome_index);
                             format!("Descente vers {}", b.name)
@@ -1922,7 +1922,7 @@ impl Baf2Engine {
                     if let Some(rp) = host.player(req.requester) {
                         let _ = rp.tell(
                             host,
-                            Text::literal(format!("[Visite] Votre demande à {} a expiré (60s).", req.host_name)),
+                            Text::literal(format!("[Visite] Ta demande à {} a expiré (60 s).", req.host_name)),
                         );
                     }
                 }
@@ -1930,7 +1930,7 @@ impl Baf2Engine {
                     if let Some(sp) = host.player(req.sender) {
                         let _ = sp.tell(
                             host,
-                            Text::literal(format!("[TPA] Votre demande à {} a expiré (60s).", req.target_name)),
+                            Text::literal(format!("[TPA] Ta demande à {} a expiré (60 s).", req.target_name)),
                         );
                     }
                 }
@@ -3180,13 +3180,13 @@ impl Baf2Engine {
                                     set_toast(
                                         &mut rt,
                                         p.uuid(),
-                                        "FUSION DU RÉACTEUR (120%) ! Cœur fondu en scories — utilisez Démonter.",
+                                        "FUSION DU RÉACTEUR (120 %) ! Cœur fondu en scories — clique sur Démonter.",
                                     );
                                 } else if cur_heat_pct >= 100 {
                                     set_toast(
                                         &mut rt,
                                         p.uuid(),
-                                        "SURCHAUFFE CRITIQUE (>= 100%) — fusion imminente à 120% ! Ajoutez Eau/Cryo !",
+                                        "SURCHAUFFE CRITIQUE (>= 100 %) — fusion imminente à 120 % ! Ajoute de l'Eau ou du Cryo !",
                                     );
                                 }
                             }

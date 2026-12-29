@@ -5,10 +5,10 @@ published_at: 2026-12-26T15:26Z
 title: Soutien Fondateur et badge cosmétique en jeu
 title_en: Founder support packs and cosmetic chat badge
 ---
-- Soutenez désormais Minefactory en ponctuel ou en mensuel sans engagement sur minefactory.fr/support/ (100 % non pay-to-win).
-- Débloquez le badge cosmétique [Fondateur] sur le site et dans le chat, activable ou masquable à tout moment avec /badge.
-- Utilisez la commande /support (ou /soutenir) en jeu pour accéder directement à la page de soutien et au Mur des Fondateurs.
+- Soutiens Minefactory en ponctuel ou en mensuel sans engagement sur minefactory.fr/fr/support/ (100 % sans avantage en jeu).
+- Débloque le badge [Fondateur] sur le site et dans le chat, activable ou masquable quand tu veux avec /badge.
+- Tape /support (ou /soutenir) en jeu pour ouvrir la page de soutien et le Mur des Fondateurs.
 ---en---
-- You can now support Minefactory with one-time or cancel-anytime monthly packs at minefactory.fr/support/ (100% non pay-to-win).
-- Unlock the cosmetic [Fondateur] badge on the site and in chat, toggleable anytime with /badge.
-- Use /support (or /donate) in game to open the support page and opt-in Hall of Founders.
+- Support Minefactory with one-time or cancel-anytime monthly packs at minefactory.fr/support/ (100% cosmetic, zero pay-to-win).
+- Unlock the [Fondateur] badge on the site and in chat, toggleable whenever you want with /badge.
+- Type /support (or /donate) in game to open the support page and opt-in Hall of Founders.

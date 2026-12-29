@@ -87,7 +87,7 @@ impl TradeManager {
             return Err("Impossible d'échanger avec soi-même".into());
         }
         if self.player_to_trade.contains_key(&from) {
-            return Err("Vous avez déjà un échange en cours (/trade_cancel)".into());
+            return Err("Tu as déjà un échange en cours (/trade_cancel)".into());
         }
         if self.player_to_trade.contains_key(&to) {
             return Err(format!("{to_name} est déjà dans un échange"));
@@ -216,7 +216,7 @@ impl TradeManager {
             }
             if sess.offers_a.is_empty() && sess.offers_b.is_empty() {
                 return Err(
-                    "Ajoutez au moins un item avant de confirmer (/trade_add <qte>)".into(),
+                    "Ajoute au moins un objet avant de confirmer (/trade_add <qte>)".into(),
                 );
             }
             if sess.player_a == player {

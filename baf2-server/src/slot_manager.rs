@@ -23,7 +23,7 @@ pub const VISITOR_OWNER_LEFT_MSG: &str =
 
 /// Natural notice delivered when a visitor is teleported back as the island closes.
 pub const VISITOR_RETURNED_HOME_MSG: &str =
-    "L'île visitée est désormais fermée — vous avez été ramené chez vous.";
+    "L'île visitée vient de fermer — retour sur ton île.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlotLifecycle {

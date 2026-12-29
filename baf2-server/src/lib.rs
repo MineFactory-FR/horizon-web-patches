@@ -2307,7 +2307,7 @@ pub(crate) fn evolve_homestead_core_with_relocation(
     for p in host.players().server_players() {
         if rt.try_slot_for_player(p.uuid()) == Some(slot) {
             let msg = if rt.player_is_french.get(&p.uuid()).copied().unwrap_or(true) {
-                format!("Cœur · Blocs déplacés {count} · Raccords à refaire {broken}. Ouvrez le Cœur puis Raccords.")
+                format!("Cœur · Blocs déplacés {count} · Raccords à refaire {broken}. Ouvre le Cœur puis Raccords.")
             } else {
                 format!("Core · Blocks moved {count} · Links to reconnect {broken}. Open the Core and select Connections.")
             };

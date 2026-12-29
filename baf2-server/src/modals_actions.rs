@@ -104,7 +104,7 @@ impl Baf2Engine {
                 set_toast(
                     rt,
                     player.uuid(),
-                    format!("Aucun {} endommagé dans votre inventaire.", short_name(recipe.output_item)),
+                    format!("Aucun {} endommagé dans ton inventaire.", short_name(recipe.output_item)),
                 );
                 return;
             };
@@ -239,7 +239,7 @@ impl Baf2Engine {
         let p_level = EntityRef::from(player).level(&*host).unwrap_or(level);
         let dim_id = level_dim_id(&*host, p_level);
         if dim_id != DIM_ISLANDS && dim_id != horizon_baf2_proto::DIM_ADMIN_LAB {
-            set_toast(rt, uuid, "Action impossible hors de votre île.");
+            set_toast(rt, uuid, "Action impossible hors de ton île.");
             push_hud_sync(host, level, rt, player);
             return None;
         }
@@ -294,7 +294,7 @@ impl Baf2Engine {
         let ppos = EntityRef::from(player).position(&*host)?;
         let home_slot = rt.try_slot_for_player(uuid)?;
         if !rt.slots.is_slot_strictly_active(home_slot) {
-            set_toast(rt, uuid, "Votre île doit être active pour modifier le Homestead Core.");
+            set_toast(rt, uuid, "Ton île doit être active pour modifier le Cœur d'Île.");
             push_hud_sync(host, level, rt, player);
             return None;
         }
@@ -305,7 +305,7 @@ impl Baf2Engine {
             if is_core && security::pos_within_dist(ppos, pos, 100.0) {
                 return Some(home_slot);
             }
-            set_toast(rt, uuid, "Approchez-vous du Homestead Core.");
+            set_toast(rt, uuid, "Approche-toi du Cœur d'Île.");
             push_hud_sync(host, level, rt, player);
             return None;
         }
@@ -330,7 +330,7 @@ impl Baf2Engine {
     ) {
         let uuid = player.uuid();
         if given == 0 {
-            set_toast(rt, uuid, "Vous ne portez rien que le Cœur demande encore.");
+            set_toast(rt, uuid, "Tu ne portes rien que le Cœur demande encore.");
         } else {
             let prog = rt.slot_progress(slot);
             let complete = next_tier_spec(prog.core_tier).is_none_or(|next| {
@@ -388,7 +388,7 @@ impl Baf2Engine {
         }
         let home_slot = rt.try_slot_for_player(uuid)?;
         if !rt.slots.is_slot_strictly_active(home_slot) {
-            set_toast(rt, uuid, "Terminal indisponible tant que votre île n'est pas chargée.");
+            set_toast(rt, uuid, "Terminal indisponible tant que ton île n'est pas chargée.");
             push_hud_sync(host, level, rt, player);
             return None;
         }
@@ -495,7 +495,7 @@ impl Baf2Engine {
                 }
             }
         }
-        set_toast(rt, uuid, format!("Approchez-vous d'un {} sur votre île.", short_name(bid)));
+        set_toast(rt, uuid, format!("Approche-toi d'un {} sur ton île.", short_name(bid)));
         push_hud_sync(host, level, rt, player);
         false
     }
@@ -594,7 +594,7 @@ impl Baf2Engine {
                         rt,
                         uuid,
                         if fr {
-                            "Forge fixe · Alimentez-la de n’importe quel côté."
+                            "Forge fixe · Alimente-la de n'importe quel côté."
                         } else {
                             "Fixed forge · Feed it from any side."
                         },
@@ -656,12 +656,12 @@ impl Baf2Engine {
                             let next_p = (cur_p + 500.0).min(cap);
                             slot_power_set(rt, slot, next_p);
                             rt.dirty = true;
-                            set_toast(rt, uuid, "Dusk Moss absorbé : +500 E !");
+                            set_toast(rt, uuid, "Mousse Crépusculaire absorbée : +500 E !");
                             core_cue(host, rt, player, "baf2:core_deliver", 0.42);
                         }
                     }
                 } else {
-                    set_toast(rt, uuid, "Récoltez la Dusk Moss dans le Marais des Forges, dans le Wild !");
+                    set_toast(rt, uuid, "Récolte la Mousse Crépusculaire au Marais des Forges, dans les Wilds !");
                 }
                 push_hud_sync(host, level, rt, player);
             }
@@ -1314,7 +1314,7 @@ impl Baf2Engine {
                                 rt,
                                 uuid,
                                 if fr {
-                                    "Il vous faut des pastilles ou des barres de combustible."
+                                    "Il te faut des pastilles ou des barres de combustible."
                                 } else {
                                     "You need uranium pellets or fuel rods."
                                 },
@@ -1324,7 +1324,7 @@ impl Baf2Engine {
                                 rt,
                                 uuid,
                                 if fr {
-                                    "Une barre nécessite 4 places libres. Utilisez des pastilles."
+                                    "Une barre nécessite 4 places libres. Utilise des pastilles."
                                 } else {
                                     "A rod needs 4 free spaces. Use pellets instead."
                                 },
@@ -1492,7 +1492,7 @@ impl Baf2Engine {
                         set_toast(rt, uuid, err);
                     }
                     None => {
-                        set_toast(rt, uuid, "Le Wild est en cours de génération : réessayez dans 2 s.");
+                        set_toast(rt, uuid, "Les Wilds se génèrent : réessaie dans 2 s.");
                     }
                 }
                 push_hud_sync(host, level, rt, player);
@@ -2073,13 +2073,13 @@ impl Baf2Engine {
                         play_oneshot(host, level, rt, player, "baf2:craft_chime", 0.72, 1.1);
                         set_toast(rt, uuid, format!("Mob Farm chargé : {mname}."));
                     } else {
-                        set_toast(rt, uuid, "Impossible de charger la Mob Cage.");
+                        set_toast(rt, uuid, "Impossible de charger la Cage à Créature.");
                     }
                 } else {
                     set_toast(
                         rt,
                         uuid,
-                        "Capturez d'abord une créature avec une Mob Cage dans votre inventaire !",
+                        "Capture d'abord une créature avec une Cage à Créature dans ton inventaire !",
                     );
                 }
                 push_hud_sync(host, level, rt, player);
@@ -2738,7 +2738,7 @@ impl Baf2Engine {
                             {
                                 let _ = np.tell(
                                     host,
-                                    Text::literal("[Île] Vous êtes désormais propriétaire de l'île Co-op !"),
+                                    Text::literal("[Île] Tu es maintenant propriétaire de l'île Co-op !"),
                                 );
                             }
                         }
@@ -2758,7 +2758,7 @@ impl Baf2Engine {
                     set_toast(
                         rt,
                         uuid,
-                        format!("Trop de tentatives invalides — réessayez dans {retry_secs}s."),
+                        format!("Trop de tentatives invalides — réessaie dans {retry_secs} s."),
                     );
                     self.push_island_hub_sync(host, overworld, rt, player);
                     return;
@@ -2811,7 +2811,7 @@ impl Baf2Engine {
                 if let Some(db) = shared_world_db() {
                     match db.leave_coop_island(&island_id, &uuid_str) {
                         Ok(true) => {
-                            set_toast(rt, uuid, "Vous avez quitté cette île Co-op.");
+                            set_toast(rt, uuid, "Tu as quitté cette île Co-op.");
                             if was_active
                                 && let Ok((fb, _)) = db.ensure_player_island(&uuid_str, &pname)
                             {
@@ -2831,7 +2831,7 @@ impl Baf2Engine {
                             set_toast(
                                 rt,
                                 uuid,
-                                "Vous êtes propriétaire : transférez d'abord la propriété.",
+                                "Tu es propriétaire : transfère d'abord la propriété.",
                             );
                         }
                         Err(e) => set_toast(rt, uuid, e),

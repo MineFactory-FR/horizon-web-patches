@@ -2484,9 +2484,9 @@ pub(crate) fn run_color_command(host: &mut dyn ServerHost, player: PlayerRef, li
                 None
             }
             (_, Some(chat_text::ChatColor::Gradient(_))) => {
-                Some("Les dégradés sont réservés au pseudo : choisissez une couleur unie.".to_owned())
+                Some("Les dégradés sont réservés au pseudo : choisis une couleur unie.".to_owned())
             }
-            (_, None) => Some(format!("Couleur inconnue : {raw}. Tapez /couleur pour voir la palette.")),
+            (_, None) => Some(format!("Couleur inconnue : {raw}. Tape /couleur pour voir la palette.")),
         },
     };
     if let Some(refusal) = refusal {
@@ -2616,7 +2616,7 @@ pub(crate) fn check_wilds_entry_cooldown(
         return false;
     }
     let rem = until.saturating_sub(rt.tick).div_ceil(20).max(1);
-    let msg = format!("[PvP] Retour dans The Wilds verrouillé encore {rem}s (déconnexion en combat).");
+    let msg = format!("[PvP] Retour dans les Wilds verrouillé encore {rem} s (déconnexion en combat).");
     let _ = player.tell(host, Text::literal(msg.clone()));
     set_toast(rt, uuid, msg);
     push_hud_sync(host, overworld, rt, player);

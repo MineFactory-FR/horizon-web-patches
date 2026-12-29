@@ -535,7 +535,7 @@ impl EditPermissionHint {
                 max_z,
             } => {
                 if pos[0] < *min_x || pos[0] > *max_x || pos[2] < *min_z || pos[2] > *max_z {
-                    Some("Limite de votre île atteinte (anti-grief)")
+                    Some("Limite de ton île atteinte")
                 } else if pos[1] < *min_y || pos[1] > *max_y {
                     Some("Hors limites verticales constructibles de l'île (Y 36–255)")
                 } else {
