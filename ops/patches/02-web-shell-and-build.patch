@@ -719,22 +719,28 @@ index 9e99d35..5364334 100644
      } catch (e) {
          const kept = await cache.match(event.request, { ignoreSearch: event.request.mode === "navigate" });
 diff --git a/web/worker.js b/web/worker.js
-index 1602b33..be8147c 100644
+index 1602b33..b0cc1ae 100644
 --- a/web/worker.js
 +++ b/web/worker.js
-@@ -2,12 +2,34 @@
+@@ -2,12 +2,40 @@
  // module on the page's shared memory, then runs the thread it was handed.
  // The page names this build's glue by its hash (`?glue=`), so a cache that
  // kept another build's can't pair it with this module.
-+self.addEventListener("error", (e) => {
++const isAudioWorker = () => self.name === "sound stream" || self.name === "sound decoder";
++const reportWorkerError = (detail) => {
 +    try {
-+        self.postMessage({ fatal: `Horizon: thread ${self.name} error: ${e.message || e}` });
++        if (isAudioWorker()) {
++            self.postMessage({ incident: { kind: "audio_worker_error", stage: "in_game", detail } });
++        } else {
++            self.postMessage({ fatal: detail });
++        }
 +    } catch (_) {}
++};
++self.addEventListener("error", (e) => {
++    reportWorkerError(`Horizon: thread ${self.name} error: ${e.message || e}`);
 +});
 +self.addEventListener("unhandledrejection", (e) => {
-+    try {
-+        self.postMessage({ fatal: `Horizon: thread ${self.name} unhandled rejection: ${e.reason}` });
-+    } catch (_) {}
++    reportWorkerError(`Horizon: thread ${self.name} unhandled rejection: ${e.reason}`);
 +});
  self.onmessage = async ({ data }) => {
      self.onmessage = null;
@@ -756,8 +762,8 @@ index 1602b33..be8147c 100644
 +        game.horizon_worker_entry(data.ptr);
 +    } catch (e) {
 +        // A trap in here only rejects this handler, which the page never hears of.
-+        self.postMessage({ fatal: `Horizon: thread ${self.name} failed: ${e}` });
-+        throw e;
++        reportWorkerError(`Horizon: thread ${self.name} failed: ${e}`);
++        if (!isAudioWorker()) throw e;
 +    }
      self.close();
  };

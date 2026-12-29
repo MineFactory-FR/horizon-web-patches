@@ -660,7 +660,7 @@ index 19a0392..91703ba 100644
 +    }
  }
 diff --git a/crates/horizon-os/src/fs.rs b/crates/horizon-os/src/fs.rs
-index 609aa1f..9f66166 100644
+index 609aa1f..6708f32 100644
 --- a/crates/horizon-os/src/fs.rs
 +++ b/crates/horizon-os/src/fs.rs
 @@ -28,6 +28,29 @@ pub fn is_file(path: impl AsRef<std::path::Path>) -> bool {
@@ -693,7 +693,75 @@ index 609aa1f..9f66166 100644
  /// `Path::exists`, `is_dir`, `is_file` and `metadata` that see the web's
  /// virtual filesystem (std's own see no files there).
  pub trait PathExt {
-@@ -108,14 +131,20 @@ export function horizon_fetch_sync(url) {
+@@ -82,22 +105,56 @@ mod web {
+     use wasm_bindgen::prelude::*;
+ 
+     #[wasm_bindgen(inline_js = r#"
++const prefetchedUrls = new Set();
+ export function horizon_fetch_sync(url) {
+-    const xhr = new XMLHttpRequest();
+-    xhr.open("GET", url, false);
+-    // Synchronous requests on the main thread can't ask for an ArrayBuffer:
+-    // read the bytes as a binary string instead.
+-    xhr.overrideMimeType("text/plain; charset=x-user-defined");
+-    xhr.send();
+-    if (xhr.status !== 200 && xhr.status !== 0) return undefined;
+-    const text = xhr.responseText;
+-    const bytes = new Uint8Array(text.length);
+-    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xff;
+-    return bytes;
++    const isMain = typeof window !== "undefined";
++    if (isMain) {
++        globalThis.__horizonSyncXhrDepth = (globalThis.__horizonSyncXhrDepth || 0) + 1;
++    }
++    try {
++        const xhr = new XMLHttpRequest();
++        xhr.open("GET", url, false);
++        // Synchronous requests on the main thread can't ask for an ArrayBuffer:
++        // read the bytes as a binary string instead.
++        xhr.overrideMimeType("text/plain; charset=x-user-defined");
++        xhr.send();
++        if (xhr.status !== 200 && xhr.status !== 0) return undefined;
++        const text = xhr.responseText;
++        const bytes = new Uint8Array(text.length);
++        for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xff;
++        return bytes;
++    } catch (_) {
++        return undefined;
++    } finally {
++        if (isMain) {
++            globalThis.__horizonSyncXhrDepth = Math.max(0, (globalThis.__horizonSyncXhrDepth || 1) - 1);
++        }
++    }
++}
++export function horizon_prefetch_remote_file(vfsKey, url) {
++    if (!url || !vfsKey || prefetchedUrls.has(url) || typeof fetch !== "function") return;
++    if (prefetchedUrls.size >= 512) prefetchedUrls.clear();
++    prefetchedUrls.add(url);
++    fetch(url)
++        .then((resp) => (resp.ok ? resp.arrayBuffer() : null))
++        .then((buf) => {
++            if (!buf) {
++                prefetchedUrls.delete(url);
++                return;
++            }
++            const g = globalThis.horizon;
++            if (g && typeof g.horizon_install_saved_file === "function") {
++                g.horizon_install_saved_file(vfsKey, new Uint8Array(buf), Date.now());
++            }
++        })
++        .catch(() => {
++            prefetchedUrls.delete(url);
++        });
+ }
+ "#)]
+     extern "C" {
+         fn horizon_fetch_sync(url: &str) -> Option<Vec<u8>>;
++        fn horizon_prefetch_remote_file(vfs_key: &str, url: &str);
+     }
+ 
+     /// Where files listed by the manifest are fetched from: the folder they
+@@ -108,14 +165,20 @@ export function horizon_fetch_sync(url) {
      enum Node {
          Dir,
          File {
@@ -715,7 +783,7 @@ index 609aa1f..9f66166 100644
          },
      }
  
-@@ -130,7 +159,7 @@ export function horizon_fetch_sync(url) {
+@@ -130,7 +193,7 @@ export function horizon_fetch_sync(url) {
      /// Scratch files and the prepared resources aren't the player's: they stay
      /// out of the browser's storage.
      fn persisted(key: &str) -> bool {
@@ -724,7 +792,7 @@ index 609aa1f..9f66166 100644
              .iter()
              .any(|root| key == *root || key.starts_with(&format!("{root}/")))
      }
-@@ -159,27 +188,49 @@ export function horizon_fetch_sync(url) {
+@@ -159,27 +222,49 @@ export function horizon_fetch_sync(url) {
      /// Fetches a manifest file before it is read, without holding the
      /// filesystem's lock: another thread's reads go on during the request.
      fn prefetch(key: &str) {
@@ -782,7 +850,7 @@ index 609aa1f..9f66166 100644
                      },
                  );
              }
-@@ -213,12 +264,7 @@ export function horizon_fetch_sync(url) {
+@@ -213,12 +298,7 @@ export function horizon_fetch_sync(url) {
          let Some(gz) = horizon_fetch_sync(&url) else {
              return;
          };
@@ -796,7 +864,7 @@ index 609aa1f..9f66166 100644
              Ok(_) => *failed = false,
              Err(e) => crate::web::console(2, &format!("Horizon: {url}: {e}")),
          }
-@@ -226,11 +272,10 @@ export function horizon_fetch_sync(url) {
+@@ -226,11 +306,10 @@ export function horizon_fetch_sync(url) {
  
      /// Where a manifest file not fetched yet is fetched from.
      fn remote_url(vfs: &Vfs, key: &str) -> Option<String> {
@@ -810,7 +878,7 @@ index 609aa1f..9f66166 100644
          Some(format!("{}{}", remote.1, rel.trim_start_matches('/')))
      }
  
-@@ -297,17 +342,17 @@ export function horizon_fetch_sync(url) {
+@@ -297,17 +376,17 @@ export function horizon_fetch_sync(url) {
              }
              self.nodes.insert(key, node);
          }
@@ -838,7 +906,7 @@ index 609aa1f..9f66166 100644
                      let url = remote_url(self, key).unwrap_or_default();
                      let data = horizon_fetch_sync(&url).ok_or_else(|| {
                          io::Error::new(io::ErrorKind::NotFound, format!("could not fetch {url}"))
-@@ -315,15 +360,35 @@ export function horizon_fetch_sync(url) {
+@@ -315,15 +394,35 @@ export function horizon_fetch_sync(url) {
                      self.nodes.insert(
                          key.to_owned(),
                          Node::File {
@@ -852,7 +920,7 @@ index 609aa1f..9f66166 100644
                  }
 -                Some(Node::File { .. }) => {}
 +                Some(Node::File { .. }) => Ok(()),
-+            }
+             }
 +        }
 +        /// Read-only view of the file's bytes, never detaching `Arc<Vec<u8>>`.
 +        fn data_ref(&mut self, key: &str, path: &Path) -> io::Result<&[u8]> {
@@ -860,7 +928,7 @@ index 609aa1f..9f66166 100644
 +            match self.nodes.get(key) {
 +                Some(Node::File { data, .. }) => Ok(data.as_slice()),
 +                _ => unreachable!(),
-             }
++            }
 +        }
 +        /// Copy-on-write mutable access to the file's bytes; clears `remote_rel` because the
 +        /// file is now locally modified and can no longer be evicted to `Node::Remote`.
@@ -877,7 +945,7 @@ index 609aa1f..9f66166 100644
                  _ => unreachable!(),
              }
          }
-@@ -342,6 +407,132 @@ export function horizon_fetch_sync(url) {
+@@ -342,6 +441,132 @@ export function horizon_fetch_sync(url) {
          }
      }
  
@@ -1010,7 +1078,7 @@ index 609aa1f..9f66166 100644
      /// Adds every file of a tar archive (ustar, as `tar -c` writes it) under
      /// `root`.
      pub fn install_tar(root: &str, tar: &[u8]) -> io::Result<usize> {
-@@ -352,14 +543,6 @@ export function horizon_fetch_sync(url) {
+@@ -352,14 +577,6 @@ export function horizon_fetch_sync(url) {
      /// fetched, so none the game wrote or already has is replaced.
      fn install_tar_files(root: &str, tar: &[u8], only_remote: bool) -> io::Result<usize> {
          let invalid = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
@@ -1025,7 +1093,7 @@ index 609aa1f..9f66166 100644
          let mut vfs = vfs();
          let mut at = 0;
          let mut count = 0;
-@@ -369,7 +552,7 @@ export function horizon_fetch_sync(url) {
+@@ -369,7 +586,7 @@ export function horizon_fetch_sync(url) {
              if header.iter().all(|&b| b == 0) {
                  break;
              }
@@ -1034,7 +1102,7 @@ index 609aa1f..9f66166 100644
              let kind = header[156];
              let body = at + 512;
              if body + size > tar.len() {
-@@ -379,8 +562,8 @@ export function horizon_fetch_sync(url) {
+@@ -379,8 +596,8 @@ export function horizon_fetch_sync(url) {
              let name = match long_name.take() {
                  Some(name) => name,
                  None => {
@@ -1045,7 +1113,7 @@ index 609aa1f..9f66166 100644
                      if prefix.is_empty() {
                          name
                      } else {
-@@ -389,18 +572,22 @@ export function horizon_fetch_sync(url) {
+@@ -389,18 +606,22 @@ export function horizon_fetch_sync(url) {
                  }
              };
              match kind {
@@ -1079,7 +1147,7 @@ index 609aa1f..9f66166 100644
                      }
                  }
                  b'5' => vfs.mkdirs(&key(&Path::new(root).join(&name))),
-@@ -436,7 +623,14 @@ export function horizon_fetch_sync(url) {
+@@ -436,7 +657,14 @@ export function horizon_fetch_sync(url) {
                  });
              let k = key(&Path::new(root).join(path));
              if !vfs.nodes.contains_key(&k) {
@@ -1095,7 +1163,7 @@ index 609aa1f..9f66166 100644
              }
          }
      }
-@@ -444,7 +638,203 @@ export function horizon_fetch_sync(url) {
+@@ -444,7 +672,232 @@ export function horizon_fetch_sync(url) {
      /// A file the page saved in the browser's storage, back in place.
      pub fn install_saved_file(path: &str, data: Vec<u8>, modified_ms: f64) {
          let modified = SystemTime::UNIX_EPOCH + Duration::from_millis(modified_ms.max(0.0) as u64);
@@ -1108,6 +1176,35 @@ index 609aa1f..9f66166 100644
 +                remote_rel: None,
 +            },
 +        );
++    }
++
++    /// Non-blocking remote check for single-thread browser callers (Tier 2 audio):
++    /// returns `true` when the relative asset is already materialized (or not a `Node::Remote`
++    /// entry), or starts an asynchronous `fetch()` into VFS and returns `false` so the main
++    /// thread never stalls on sync XHR (avoiding Firefox nested-event-loop `winit` re-entrancy).
++    pub fn is_remote_prefetched_or_start(rel: &str) -> bool {
++        let (root, base) = crate::sync::lock(&REMOTE)
++            .unwrap_or_else(|e| e.into_inner())
++            .clone();
++        if root.is_empty() || base.is_empty() {
++            return true;
++        }
++        let clean_rel = rel.trim_start_matches('/');
++        let k = key(&Path::new(&root).join(clean_rel));
++        let url_opt = {
++            let vfs = vfs();
++            match vfs.nodes.get(&k) {
++                Some(Node::Remote { rel, .. }) => {
++                    Some(format!("{base}{}", rel.trim_start_matches('/')))
++                }
++                _ => None,
++            }
++        };
++        if let Some(url) = url_opt {
++            horizon_prefetch_remote_file(&k, &url);
++            return false;
++        }
++        true
 +    }
 +
 +    /// Removes a file from the virtual filesystem WITHOUT marking `dirty` (used when
@@ -1300,7 +1397,7 @@ index 609aa1f..9f66166 100644
      }
  
      /// A folder the page saved in the browser's storage, back in place.
-@@ -461,7 +851,7 @@ export function horizon_fetch_sync(url) {
+@@ -461,7 +914,7 @@ export function horizon_fetch_sync(url) {
              .into_iter()
              .map(|(key, clear)| {
                  let change = match vfs.nodes.get(&key) {
@@ -1309,7 +1406,7 @@ index 609aa1f..9f66166 100644
                      Some(Node::Dir) => Change::Dir { clear },
                      Some(Node::Remote { .. }) | None => Change::Gone,
                  };
-@@ -489,7 +879,23 @@ export function horizon_fetch_sync(url) {
+@@ -489,7 +942,23 @@ export function horizon_fetch_sync(url) {
          let path = path.as_ref();
          let k = key(path);
          prefetch(&k);
@@ -1334,7 +1431,7 @@ index 609aa1f..9f66166 100644
      }
  
      pub fn read_to_string(path: impl AsRef<Path>) -> io::Result<String> {
-@@ -497,6 +903,12 @@ export function horizon_fetch_sync(url) {
+@@ -497,6 +966,12 @@ export function horizon_fetch_sync(url) {
      }
  
      pub fn write(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
@@ -1347,7 +1444,7 @@ index 609aa1f..9f66166 100644
          let path = path.as_ref();
          let k = key(path);
          let mut vfs = vfs();
-@@ -514,8 +926,9 @@ export function horizon_fetch_sync(url) {
+@@ -514,8 +989,9 @@ export function horizon_fetch_sync(url) {
          vfs.nodes.insert(
              k,
              Node::File {
@@ -1358,7 +1455,7 @@ index 609aa1f..9f66166 100644
              },
          );
          Ok(())
-@@ -658,9 +1071,26 @@ export function horizon_fetch_sync(url) {
+@@ -658,9 +1134,26 @@ export function horizon_fetch_sync(url) {
          ))
      }
  
@@ -1387,7 +1484,7 @@ index 609aa1f..9f66166 100644
      }
  
      pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
-@@ -672,7 +1102,7 @@ export function horizon_fetch_sync(url) {
+@@ -672,7 +1165,7 @@ export function horizon_fetch_sync(url) {
                  len: 0,
                  modified: SystemTime::UNIX_EPOCH,
              }),
@@ -1396,7 +1493,7 @@ index 609aa1f..9f66166 100644
                  dir: false,
                  len: data.len() as u64,
                  modified: *modified,
-@@ -908,19 +1338,23 @@ export function horizon_fetch_sync(url) {
+@@ -908,19 +1401,23 @@ export function horizon_fetch_sync(url) {
                  vfs.nodes.insert(
                      k.clone(),
                      Node::File {
@@ -1425,7 +1522,7 @@ index 609aa1f..9f66166 100644
              Ok(File {
                  key: k,
                  path: path.to_path_buf(),
-@@ -968,7 +1402,7 @@ export function horizon_fetch_sync(url) {
+@@ -968,7 +1465,7 @@ export function horizon_fetch_sync(url) {
          pub fn set_len(&self, len: u64) -> io::Result<()> {
              let mut vfs = vfs();
              vfs.touch(&self.key, false);
@@ -1434,7 +1531,7 @@ index 609aa1f..9f66166 100644
              Ok(())
          }
          pub fn sync_all(&self) -> io::Result<()> {
-@@ -1021,7 +1455,7 @@ export function horizon_fetch_sync(url) {
+@@ -1021,7 +1518,7 @@ export function horizon_fetch_sync(url) {
      impl Read for File {
          fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
              let mut vfs = vfs();
@@ -1443,7 +1540,7 @@ index 609aa1f..9f66166 100644
              let start = (self.pos as usize).min(data.len());
              let n = buf.len().min(data.len() - start);
              buf[..n].copy_from_slice(&data[start..start + n]);
-@@ -1033,7 +1467,7 @@ export function horizon_fetch_sync(url) {
+@@ -1033,7 +1530,7 @@ export function horizon_fetch_sync(url) {
          fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
              // A shared reference has no cursor of its own: read from the start.
              let mut vfs = vfs();
@@ -1452,7 +1549,7 @@ index 609aa1f..9f66166 100644
              let n = buf.len().min(data.len());
              buf[..n].copy_from_slice(&data[..n]);
              Ok(n)
-@@ -1049,7 +1483,7 @@ export function horizon_fetch_sync(url) {
+@@ -1049,7 +1546,7 @@ export function horizon_fetch_sync(url) {
              }
              let mut vfs = vfs();
              vfs.touch(&self.key, false);
@@ -1461,7 +1558,7 @@ index 609aa1f..9f66166 100644
              if self.append {
                  self.pos = data.len() as u64;
              }
-@@ -1069,7 +1503,7 @@ export function horizon_fetch_sync(url) {
+@@ -1069,7 +1566,7 @@ export function horizon_fetch_sync(url) {
          fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
              let len = {
                  let mut vfs = vfs();
@@ -4243,7 +4340,7 @@ index 799e6e4..c720a4f 100644
 +    crate::fs::evict_uploaded_assets()
 +}
 diff --git a/crates/horizon-os/src/workers.rs b/crates/horizon-os/src/workers.rs
-index 8d88067..63dc05b 100644
+index 8d88067..49eb460 100644
 --- a/crates/horizon-os/src/workers.rs
 +++ b/crates/horizon-os/src/workers.rs
 @@ -7,6 +7,8 @@
@@ -4255,7 +4352,7 @@ index 8d88067..63dc05b 100644
  use std::{
      cell::Cell,
      io,
-@@ -22,15 +24,71 @@ pub use std::thread::Result;
+@@ -22,15 +24,80 @@ pub use std::thread::Result;
  
  #[wasm_bindgen(inline_js = r#"
  let pageModule, pageMemory;
@@ -4325,13 +4422,22 @@ index 8d88067..63dc05b 100644
 +        // A script that could not be fetched gives a plain event, before any of it ran;
 +        // an error the thread raised gives an `ErrorEvent`.
 +        if (!(e instanceof ErrorEvent)) return again("script unavailable");
-+        console.error(`Horizon: thread ${name} failed: ${e.message ?? e}`);
-+        fatal(`Horizon: thread ${name} failed: ${e.message ?? e}`);
++        const detail = `Horizon: thread ${name} failed: ${e.message ?? e}`;
++        if (name === "sound stream" || name === "sound decoder") {
++            console.warn(detail);
++            const shell = globalThis.__minefactory;
++            if (shell && typeof shell.reportIncident === "function") {
++                try { shell.reportIncident("audio_worker_error", "in_game", detail); } catch (_) {}
++            }
++            return;
++        }
++        console.error(detail);
++        fatal(detail);
 +    };
      worker.postMessage({ module: pageModule, memory: pageMemory, ptr, name, stack });
  }
  export function horizon_spawn_worker(module, memory, ptr, name, stack) {
-@@ -43,7 +101,13 @@ export function horizon_spawn_worker(module, memory, ptr, name, stack) {
+@@ -43,7 +110,13 @@ export function horizon_spawn_worker(module, memory, ptr, name, stack) {
      }
  }
  export function horizon_hardware_concurrency() {
@@ -4346,7 +4452,7 @@ index 8d88067..63dc05b 100644
  }
  "#)]
  extern "C" {
-@@ -256,3 +320,121 @@ pub fn sleep(dur: std::time::Duration) {
+@@ -256,3 +329,121 @@ pub fn sleep(dur: std::time::Duration) {
  pub fn available_parallelism() -> io::Result<NonZeroUsize> {
      Ok(NonZeroUsize::new(horizon_hardware_concurrency() as usize).unwrap_or(NonZeroUsize::MIN))
  }

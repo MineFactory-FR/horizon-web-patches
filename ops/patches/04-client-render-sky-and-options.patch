@@ -50,7 +50,7 @@ index 763accc..4278086 100644
          if horizon_os::thread::Builder::new()
              .name("Sprite packing".into())
 diff --git a/crates/horizon-client-render/src/audio.rs b/crates/horizon-client-render/src/audio.rs
-index a6b680c..0cb65e0 100644
+index a6b680c..5021076 100644
 --- a/crates/horizon-client-render/src/audio.rs
 +++ b/crates/horizon-client-render/src/audio.rs
 @@ -1013,12 +1013,27 @@ impl Backend for MixerBackend {
@@ -87,7 +87,7 @@ index a6b680c..0cb65e0 100644
          }
          let key = crate::sound_events::normalize_cow(&sound.location);
          let cached = lock(&self.cache).ok().and_then(|mut c| c.get(key.as_ref()));
-@@ -1029,34 +1044,60 @@ impl Backend for MixerBackend {
+@@ -1029,34 +1044,65 @@ impl Backend for MixerBackend {
          let (namespace, path) = sound.path();
          let file = Resource::file(self.root.clone(), format!("assets/{namespace}/{path}"));
          let key = key.into_owned();
@@ -110,8 +110,13 @@ index a6b680c..0cb65e0 100644
 -                        attach(&mixer, job.channel, samples, job.looping);
 +        #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
 +        {
-+            // Single-thread web tier (Tier 2): decode short UI/SFX clips inline and cache them
-+            // directly instead of spawning an unsupported decoder thread.
++            // Single-thread web tier (Tier 2): never block the main thread (or trigger Firefox's
++            // nested sync-XHR event loop inside winit) fetching unmaterialized remote `.ogg` SFX.
++            // Prefetch asynchronously into VFS on miss; materialized/mod clips decode inline.
++            let rel_path = format!("assets/{namespace}/{path}");
++            if !horizon_os::fs::is_remote_prefetched_or_start(&rel_path) {
++                return;
++            }
 +            let samples = decode(&file).map(|(s, r, c)| (Arc::new(s), r, c));
 +            if let Ok(mut c) = lock(&self.cache) {
 +                c.insert(key, samples.clone());
