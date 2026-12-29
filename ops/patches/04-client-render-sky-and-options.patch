@@ -2252,7 +2252,7 @@ index ac572e7..f9fe018 100644
          .set_registered(models);
  }
 diff --git a/crates/horizon-client-render/src/gfx.rs b/crates/horizon-client-render/src/gfx.rs
-index 0748d47..d5311a9 100644
+index 0748d47..a18390b 100644
 --- a/crates/horizon-client-render/src/gfx.rs
 +++ b/crates/horizon-client-render/src/gfx.rs
 @@ -69,11 +69,45 @@ fn taa_light_key(
@@ -2335,7 +2335,65 @@ index 0748d47..d5311a9 100644
                  )
                  .expect("the debug crosshair's coverage")
              } else {
-@@ -9000,9 +9040,17 @@ impl Renderer {
+@@ -4220,15 +4260,16 @@ impl Renderer {
+                 },
+             ],
+         });
+-        let static_entity_transform =
+-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-                label: Some("Static block-entity camera position"),
+-                contents: bytemuck::bytes_of(&StaticEntityUniform {
+-                    camera_block: [0; 4],
+-                    camera_fraction: [0.0; 4],
+-                }),
+-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+-            });
++        let static_entity_transform = upload::create_buffer_init_safe(
++            &device,
++            &queue,
++            Some("Static block-entity camera position"),
++            bytemuck::bytes_of(&StaticEntityUniform {
++                camera_block: [0; 4],
++                camera_fraction: [0.0; 4],
++            }),
++            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
++        );
+         let static_entity_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+             label: Some("Static block-entity transform"),
+             layout: &static_entity_bindings,
+@@ -5271,8 +5312,8 @@ impl Renderer {
+         let uploads = upload::Uploads::new(&device);
+         let section_uploads = upload::Uploads::with_chunk(&device, SECTION_UPLOAD_CHUNK);
+         let stars = stars::Stars::new(&device, (frame_format, linear_light));
+-        let sky_layers = sky_layers::SkyLayers::new(&device, frame_format);
+-        let custom_sky = custom_sky::CustomSky::new(&device, (frame_format, linear_light));
++        let sky_layers = sky_layers::SkyLayers::new(&device, &queue, frame_format);
++        let custom_sky = custom_sky::CustomSky::new(&device, &queue, (frame_format, linear_light));
+         let entity_outline = entity_outline::EntityOutline::new(
+             &device,
+             (&entity_shader, &entity_layout, &entity_vertex),
+@@ -5309,6 +5350,12 @@ impl Renderer {
+             world_primitives::DEFAULT_CAPACITY,
+         );
+         let views = world_views::Kept::new(flipped, translucent_flipped, entity_pipeline_with);
++        // Re-check device loss after pipeline compilation & buffer initialization so a WebGPU
++        // GPUProcess drop/OOM mid-startup returns a clean error for recovery instead of handing
++        // back a dead renderer.
++        if device_lost.load(std::sync::atomic::Ordering::Relaxed) {
++            return Err("the graphics device was lost".into());
++        }
+         bound.kept = true;
+         Ok(Self {
+             world_warp: None,
+@@ -5737,6 +5784,7 @@ impl Renderer {
+         let keep = !self.output.frame.linear_light;
+         self.core_sky = core_sky::CoreSky::new(
+             &self.device,
++            &self.queue,
+             self.output.frame.format,
+             disc.filter(|_| keep),
+             stars.filter(|_| keep),
+@@ -9000,9 +9048,17 @@ impl Renderer {
          self.refusal = Some(why);
          Ok(false)
      }
@@ -2355,7 +2413,7 @@ index 0748d47..d5311a9 100644
          self.device_lost.load(std::sync::atomic::Ordering::Relaxed)
      }
      /// The frame size of the pending `scaled` screenshot when it is larger than the
-@@ -9359,10 +9407,28 @@ impl Renderer {
+@@ -9359,10 +9415,28 @@ impl Renderer {
              }
              Some(wgpu::CurrentSurfaceTexture::Outdated) => {
                  self.configure_surface();
@@ -2384,7 +2442,7 @@ index 0748d47..d5311a9 100644
                  return self.refuse(NotDrawn::Lost);
              }
              Some(wgpu::CurrentSurfaceTexture::Validation) => {
-@@ -9575,7 +9641,7 @@ impl Renderer {
+@@ -9575,7 +9649,7 @@ impl Renderer {
                  frame.yaw,
                  frame.pitch,
              );
@@ -2393,7 +2451,7 @@ index 0748d47..d5311a9 100644
              self.panorama.release();
          }
          let view = views.primary().view;
-@@ -9586,6 +9652,22 @@ impl Renderer {
+@@ -9586,6 +9660,22 @@ impl Renderer {
          let sun = Vec3::new(0.0, sun_angle.cos(), -sun_angle.sin());
          let (fog_color, fog) = fog_uniform(frame);
          let sky_visible = sky_open(frame);
@@ -2416,7 +2474,7 @@ index 0748d47..d5311a9 100644
          let globals = Globals {
              view_proj: jittered.to_cols_array_2d(),
              fog_color,
-@@ -9594,7 +9676,8 @@ impl Renderer {
+@@ -9594,7 +9684,8 @@ impl Renderer {
                  frame.sky.sky_color[0],
                  frame.sky.sky_color[1],
                  frame.sky.sky_color[2],
@@ -2426,7 +2484,7 @@ index 0748d47..d5311a9 100644
              ],
              misc: [
                  1.0 - frame.sky.sky_light_factor,
-@@ -9663,7 +9746,15 @@ impl Renderer {
+@@ -9663,7 +9754,15 @@ impl Renderer {
                  0,
                  0,
              ],
@@ -2443,7 +2501,7 @@ index 0748d47..d5311a9 100644
                  && !frame.title
                  && frame.skybox
                  && sky_visible
-@@ -9703,7 +9794,12 @@ impl Renderer {
+@@ -9703,7 +9802,12 @@ impl Renderer {
          // own view (no TAA jitter; the bob and the spin, as `fs_sky`'s `view_ray`),
          // and its apex weight interpolates the barycentric the shader used to
          // compute for every sky pixel.
@@ -2457,7 +2515,15 @@ index 0748d47..d5311a9 100644
              let sky_view_proj = views.primary().view_proj(pose);
              let mut mesh = [[0.0f32; 5]; sunrise_fan::VERTICES];
              for (to, from) in mesh
-@@ -11613,7 +11709,11 @@ impl Renderer {
+@@ -11253,6 +11357,7 @@ impl Renderer {
+         let oit_clouds_visible = clouds_in_view && cloud_alpha > 0.0;
+         self.lightning.prepare(
+             &self.device,
++            &self.queue,
+             &mut self.uploads,
+             &mut encoder,
+             &frame.lightning,
+@@ -11613,7 +11718,11 @@ impl Renderer {
              &self.custom_sky_draws,
              &globals,
          );
@@ -2470,7 +2536,17 @@ index 0748d47..d5311a9 100644
          // In vanilla frames (no shader pack, custom sky, core/sky, visbuffer,
          // world primitives, MSAA, or GL depth remapping), draw the sky after solid
          // terrain at reversed-Z `z = 0.0` with `CompareFunction::Equal` so
-@@ -12525,7 +12625,7 @@ impl Renderer {
+@@ -11654,7 +11763,8 @@ impl Renderer {
+             );
+         }
+         if frame.end_sky && !frame.title {
+-            self.end_sky.prepare(&self.device, frame.end_sky_sprite);
++            self.end_sky
++                .prepare(&self.device, &self.queue, frame.end_sky_sprite);
+         }
+         if celestial_vertices > 0 {
+             let bytes = native_pack::celestial_bytes(
+@@ -12525,7 +12635,7 @@ impl Renderer {
                      && !native_sky_pass
                      && !native_sky
                  {
@@ -2479,7 +2555,7 @@ index 0748d47..d5311a9 100644
                      // OptiFine custom sky layers, over the disc and sunrise and under the
                      // sun, moon and stars.
                      if self.custom_sky.is_drawing() {
-@@ -12589,7 +12689,7 @@ impl Renderer {
+@@ -12589,7 +12699,7 @@ impl Renderer {
                      }
                      pass.set_bind_group(0, &self.group, &[]);
                  }
@@ -2488,7 +2564,15 @@ index 0748d47..d5311a9 100644
                  if !frame.title
                      && let Some((rotation, brightness)) = frame.stars
                      && brightness > 0.0
-@@ -13137,7 +13237,7 @@ impl Renderer {
+@@ -12600,6 +12710,7 @@ impl Renderer {
+                     let core = self.core_sky.as_ref().filter(|c| c.draws_stars());
+                     if self.stars.draw_stage(
+                         &self.device,
++                        &self.queue,
+                         &mut pass,
+                         core,
+                         || {
+@@ -13137,7 +13248,7 @@ impl Renderer {
                  if frame.skybox {
                      pass.set_pipeline(&self.sky_base_after_solid);
                      pass.draw(0..3, 0..1);
@@ -2497,7 +2581,7 @@ index 0748d47..d5311a9 100644
                          pass.set_pipeline(&self.sunrise_after_solid);
                          pass.set_vertex_buffer(0, self.sunrise_buffer.slice(..));
                          pass.draw(0..sunrise_fan::VERTICES as u32, 0..1);
-@@ -13161,7 +13261,8 @@ impl Renderer {
+@@ -13161,9 +13272,11 @@ impl Renderer {
                      pass.set_bind_group(0, &self.group, &[]);
                  }
                  // The deferred route never runs with a pack's core stars (`should_defer_sky`).
@@ -2506,8 +2590,11 @@ index 0748d47..d5311a9 100644
 +                    && let Some((rotation, brightness)) = frame.stars
                      && self.stars.draw_stage(
                          &self.device,
++                        &self.queue,
                          &mut pass,
-@@ -15040,11 +15141,13 @@ const WINDOW_DEPTH: &str = "the window's depth is made before its frames";
+                         None,
+                         || native_pack::sky_turn(pack_tilt, frame.end_sky) * rotation,
+@@ -15040,11 +15153,13 @@ const WINDOW_DEPTH: &str = "the window's depth is made before its frames";
  /// about two seconds.
  const GIVEN_UP_LIMIT: u32 = 120;
  /// Out-of-memory and validation error scopes, popped together: the first error either caught.
@@ -2521,7 +2608,7 @@ index 0748d47..d5311a9 100644
  impl GpuChecks {
      fn push(device: &wgpu::Device) -> Self {
          let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-@@ -15062,6 +15165,23 @@ impl GpuChecks {
+@@ -15062,6 +15177,23 @@ impl GpuChecks {
          (memory, validation)
      }
  }
@@ -2545,7 +2632,7 @@ index 0748d47..d5311a9 100644
  /// How many times the window's size a scaled screenshot is: the Resolution Scale
  /// `world_scale` when above 1, times `quality`, as far as a side fits in
  /// `max_side` pixels and the readback in `max_buffer` bytes.
-@@ -16409,6 +16529,213 @@ mod tests {
+@@ -16409,6 +16541,213 @@ mod tests {
          }
          assert!(glsl_checked >= 10, "{glsl_checked} GLSL translations");
      }
@@ -2759,6 +2846,142 @@ index 0748d47..d5311a9 100644
      #[test]
      fn gl_sprite_arrays_are_neither_2d_textures_nor_cube_maps() {
          for (count, gl) in [(1, 2), (2, 2), (5, 5), (6, 7), (12, 13), (2048, 2048)] {
+diff --git a/crates/horizon-client-render/src/gfx/core_sky.rs b/crates/horizon-client-render/src/gfx/core_sky.rs
+index 2830ba8..905b00d 100644
+--- a/crates/horizon-client-render/src/gfx/core_sky.rs
++++ b/crates/horizon-client-render/src/gfx/core_sky.rs
+@@ -4,7 +4,6 @@
+ use crate::core_shader::{CoreProgram, Glue};
+ use glam::Mat4;
+ use horizon_core::geometry::trig::Mth;
+-use wgpu::util::DeviceExt;
+ 
+ /// `DefaultVertexFormat.POSITION`: the disc's and the stars' vertices.
+ pub(crate) const GLUE: Glue = Glue {
+@@ -102,6 +101,7 @@ impl Part {
+     #[allow(clippy::too_many_arguments)]
+     fn new<V: bytemuck::Pod>(
+         device: &wgpu::Device,
++        queue: &wgpu::Queue,
+         format: wgpu::TextureFormat,
+         program: &CoreProgram,
+         name: &str,
+@@ -214,18 +214,22 @@ impl Part {
+             indices.len()
+         }) as u32;
+         let vertices = (!vertices.is_empty()).then(|| {
+-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-                label: Some(name),
+-                contents: bytemuck::cast_slice(vertices),
+-                usage: wgpu::BufferUsages::VERTEX,
+-            })
++            super::upload::create_buffer_init_safe(
++                device,
++                queue,
++                Some(name),
++                bytemuck::cast_slice(vertices),
++                wgpu::BufferUsages::VERTEX,
++            )
+         });
+         let index_buffer = (!indices.is_empty()).then(|| {
+-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-                label: Some(name),
+-                contents: bytemuck::cast_slice(indices),
+-                usage: wgpu::BufferUsages::INDEX,
+-            })
++            super::upload::create_buffer_init_safe(
++                device,
++                queue,
++                Some(name),
++                bytemuck::cast_slice(indices),
++                wgpu::BufferUsages::INDEX,
++            )
+         });
+         Some(Self {
+             pipeline,
+@@ -272,6 +276,7 @@ impl CoreSky {
+     /// `None` when no replacement builds.
+     pub(super) fn new(
+         device: &wgpu::Device,
++        queue: &wgpu::Queue,
+         format: wgpu::TextureFormat,
+         disc: Option<&CoreProgram>,
+         stars: Option<&CoreProgram>,
+@@ -281,6 +286,7 @@ impl CoreSky {
+             // RenderPipelines.SKY: ColorTargetState.DEFAULT, no blending.
+             Part::new(
+                 device,
++                queue,
+                 format,
+                 program,
+                 "sky",
+@@ -307,6 +313,7 @@ impl CoreSky {
+             // The mesh is the native stars' one, built (and edited by mods) at the star stage.
+             Part::new::<[f32; 3]>(
+                 device,
++                queue,
+                 format,
+                 program,
+                 "stars",
+@@ -320,6 +327,7 @@ impl CoreSky {
+             let (vertices, indices) = sunrise_fan();
+             Part::new(
+                 device,
++                queue,
+                 format,
+                 program,
+                 "position_color",
+@@ -504,8 +512,8 @@ mod tests {
+         };
+         const SIZE: u32 = 64;
+         let format = wgpu::TextureFormat::Rgba8Unorm;
+-        let sky =
+-            CoreSky::new(&device, format, Some(&program), None, None).expect("the sky pipeline");
++        let sky = CoreSky::new(&device, &queue, format, Some(&program), None, None)
++            .expect("the sky pipeline");
+         let projection = crate::gfx::world_projection(90.0, 1.0, 2048.0);
+         let data = uniforms(
+             [0; 48],
+diff --git a/crates/horizon-client-render/src/gfx/custom_sky.rs b/crates/horizon-client-render/src/gfx/custom_sky.rs
+index 30a5ffa..de6d2bb 100644
+--- a/crates/horizon-client-render/src/gfx/custom_sky.rs
++++ b/crates/horizon-client-render/src/gfx/custom_sky.rs
+@@ -177,6 +177,7 @@ impl CustomSky {
+     /// (`linear_blend`).
+     pub(super) fn new(
+         device: &wgpu::Device,
++        queue: &wgpu::Queue,
+         (format, linear): (wgpu::TextureFormat, bool),
+     ) -> Self {
+         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+@@ -297,11 +298,13 @@ impl CustomSky {
+             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+             mapped_at_creation: false,
+         });
+-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-            label: Some("Custom sky box"),
+-            contents: bytemuck::cast_slice(&mesh()),
+-            usage: wgpu::BufferUsages::VERTEX,
+-        });
++        let vertices = super::upload::create_buffer_init_safe(
++            device,
++            queue,
++            Some("Custom sky box"),
++            bytemuck::cast_slice(&mesh()),
++            wgpu::BufferUsages::VERTEX,
++        );
+         Self {
+             pipelines,
+             written_debug: false,
+@@ -587,7 +590,7 @@ mod tests {
+             label: None,
+             source: wgpu::ShaderSource::Wgsl(source.into()),
+         });
+-        let sky = CustomSky::new(&device, (wgpu::TextureFormat::Rgba16Float, false));
++        let sky = CustomSky::new(&device, &queue, (wgpu::TextureFormat::Rgba16Float, false));
+         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+             label: None,
+             bind_group_layouts: &[Some(&sky.layout)],
 diff --git a/crates/horizon-client-render/src/gfx/device.rs b/crates/horizon-client-render/src/gfx/device.rs
 index 0cc6cf2..bac34b6 100644
 --- a/crates/horizon-client-render/src/gfx/device.rs
@@ -2777,6 +3000,129 @@ index 0cc6cf2..bac34b6 100644
          return vec![Backends::BROWSER_WEBGPU];
      }
      if os == "macos" || wgpu_backend {
+diff --git a/crates/horizon-client-render/src/gfx/end_sky.rs b/crates/horizon-client-render/src/gfx/end_sky.rs
+index d74e053..ca7d2e3 100644
+--- a/crates/horizon-client-render/src/gfx/end_sky.rs
++++ b/crates/horizon-client-render/src/gfx/end_sky.rs
+@@ -1,6 +1,5 @@
+ //! The End sky's six tiled faces, retained for the lifetime of the renderer's atlas.
+ use crate::mesher::Vertex;
+-use wgpu::util::DeviceExt;
+ 
+ const VERTICES: u32 = 6 * 16 * 16 * 4;
+ 
+@@ -12,7 +11,12 @@ pub(super) struct EndSky {
+ impl EndSky {
+     /// Called only when the End sky is enabled. Rebuild on atlas UV changes;
+     /// resource reload and device recreation also replace the owning renderer.
+-    pub(super) fn prepare(&mut self, device: &wgpu::Device, uv: Option<[f32; 4]>) {
++    pub(super) fn prepare(
++        &mut self,
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        uv: Option<[f32; 4]>,
++    ) {
+         let Some(uv) = uv else {
+             self.mesh = None;
+             return;
+@@ -21,11 +25,13 @@ impl EndSky {
+             return;
+         }
+         let vertices = vertices(uv);
+-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-            label: Some("End sky vertices"),
+-            contents: bytemuck::cast_slice(&vertices),
+-            usage: wgpu::BufferUsages::VERTEX,
+-        });
++        let buffer = super::upload::create_buffer_init_safe(
++            device,
++            queue,
++            Some("End sky vertices"),
++            bytemuck::cast_slice(&vertices),
++            wgpu::BufferUsages::VERTEX,
++        );
+         self.mesh = Some((uv, buffer));
+     }
+ 
+diff --git a/crates/horizon-client-render/src/gfx/end_sky/tests.rs b/crates/horizon-client-render/src/gfx/end_sky/tests.rs
+index 71cae8e..8eed06c 100644
+--- a/crates/horizon-client-render/src/gfx/end_sky/tests.rs
++++ b/crates/horizon-client-render/src/gfx/end_sky/tests.rs
+@@ -2,6 +2,7 @@ use super::*;
+ use crate::gfx::{Globals, Renderer};
+ use bytemuck::Zeroable;
+ use glam::Mat4;
++use wgpu::util::DeviceExt;
+ 
+ #[test]
+ fn geometry_matches_pre_residency_vertex_snapshots() {
+@@ -46,36 +47,39 @@ fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+ #[test]
+ fn resident_buffer_survives_frames_and_refreshes_with_the_atlas() {
+     let _gpu = crate::gfx::test_gpu::lock();
+-    let Some((device, _)) = device() else {
++    let Some((device, queue)) = device() else {
+         eprintln!("no GPU adapter: skipped");
+         return;
+     };
+     let mut sky = EndSky::default();
+     let uv = [0.125, 0.25, 0.375, 0.5];
+-    sky.prepare(&device, Some(uv));
++    sky.prepare(&device, &queue, Some(uv));
+     let first = sky.mesh.as_ref().unwrap().1.clone();
+     assert_eq!(
+         first.size(),
+         u64::from(VERTICES) * size_of::<Vertex>() as u64
+     );
+-    // Immutable: steady-state frames cannot upload into this buffer.
+-    assert_eq!(first.usage(), wgpu::BufferUsages::VERTEX);
++    // Initialized via safe `queue.write_buffer` (no `mapped_at_creation` WebKit RangeError).
++    assert_eq!(
++        first.usage(),
++        wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
++    );
+     for _ in 0..600 {
+-        sky.prepare(&device, Some(uv));
++        sky.prepare(&device, &queue, Some(uv));
+         assert_eq!(sky.mesh.as_ref().unwrap().1, first);
+     }
+     let moved = [0.5, 0.5, 0.75, 0.75];
+-    sky.prepare(&device, Some(moved));
++    sky.prepare(&device, &queue, Some(moved));
+     assert_ne!(sky.mesh.as_ref().unwrap().1, first);
+     assert_eq!(sky.mesh.as_ref().unwrap().0, moved);
+-    sky.prepare(&device, None);
++    sky.prepare(&device, &queue, None);
+     assert!(sky.mesh.is_none());
+-    sky.prepare(&device, Some(uv));
++    sky.prepare(&device, &queue, Some(uv));
+     assert_ne!(sky.mesh.as_ref().unwrap().1, first);
+     // A resource reload/device recreation starts a new renderer-owned cache,
+     // even if the replacement atlas happens to use exactly the same UVs.
+     let mut replacement = EndSky::default();
+-    replacement.prepare(&device, Some(uv));
++    replacement.prepare(&device, &queue, Some(uv));
+     assert_ne!(
+         replacement.mesh.as_ref().unwrap().1,
+         sky.mesh.as_ref().unwrap().1
+@@ -205,7 +209,7 @@ fn separate_draws_match_combined_celestial_pixels() {
+     let indices = Renderer::quad_indices(&device, VERTICES / 4 + 1).expect("quad indices");
+     let mut resident = EndSky::default();
+     let uv = [0.125, 0.25, 0.375, 0.5];
+-    resident.prepare(&device, Some(uv));
++    resident.prepare(&device, &queue, Some(uv));
+     let first = resident.mesh.as_ref().unwrap().1.clone();
+     let render = |sky: &EndSky, flash: &[Vertex], combined: bool| {
+         let target = device.create_texture(&wgpu::TextureDescriptor {
+@@ -310,7 +314,7 @@ fn separate_draws_match_combined_celestial_pixels() {
+                         })
+                         .to_vec()
+                 };
+-                resident.prepare(&device, Some(uv));
++                resident.prepare(&device, &queue, Some(uv));
+                 let expected = render(&resident, &flash, true);
+                 let actual = render(&resident, &flash, false);
+                 visible_flash_cases += usize::from(expected != no_flash);
 diff --git a/crates/horizon-client-render/src/gfx/factory_sky.rs b/crates/horizon-client-render/src/gfx/factory_sky.rs
 new file mode 100644
 index 0000000..35884d0
@@ -3004,6 +3350,73 @@ index 317d1c2..dccc501 100644
 +        .expect("hdr_stats WGSL must validate");
 +    }
 +}
+diff --git a/crates/horizon-client-render/src/gfx/lightning.rs b/crates/horizon-client-render/src/gfx/lightning.rs
+index 36bd9b2..788c3d0 100644
+--- a/crates/horizon-client-render/src/gfx/lightning.rs
++++ b/crates/horizon-client-render/src/gfx/lightning.rs
+@@ -3,7 +3,6 @@ use crate::{gfx::upload::Uploads, mesher::Vertex};
+ use glam::DVec3;
+ use horizon_core::random::{LegacyRandom, RandomSource};
+ use std::collections::HashMap;
+-use wgpu::util::DeviceExt;
+ 
+ /// A bolt's render state. Simulation lifetime and flashes stay in the game.
+ #[derive(Clone, Copy)]
+@@ -169,17 +168,20 @@ impl Renderer {
+     pub(super) fn prepare(
+         &mut self,
+         device: &wgpu::Device,
++        queue: &wgpu::Queue,
+         uploads: &mut Uploads,
+         encoder: &mut wgpu::CommandEncoder,
+         input: &Input<'_>,
+         camera: DVec3,
+     ) {
+         self.cache.prepare(input, |seed, uv| {
+-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-                label: Some("Lightning vertices"),
+-                contents: bytemuck::cast_slice(&geometry(seed, uv)),
+-                usage: wgpu::BufferUsages::VERTEX,
+-            })
++            super::upload::create_buffer_init_safe(
++                device,
++                queue,
++                Some("Lightning vertices"),
++                bytemuck::cast_slice(&geometry(seed, uv)),
++                wgpu::BufferUsages::VERTEX,
++            )
+         });
+         if input.bolts.is_empty() {
+             self.instances = None;
+diff --git a/crates/horizon-client-render/src/gfx/lightning/tests/mod.rs b/crates/horizon-client-render/src/gfx/lightning/tests/mod.rs
+index 67535b2..bb14493 100644
+--- a/crates/horizon-client-render/src/gfx/lightning/tests/mod.rs
++++ b/crates/horizon-client-render/src/gfx/lightning/tests/mod.rs
+@@ -1,5 +1,6 @@
+ use super::*;
+ use std::cell::Cell;
++use wgpu::util::DeviceExt;
+ 
+ // Frozen pre-cache generator: compare every Vertex byte, including primitive
+ // order and the original camera-relative rounding, without game resources.
+@@ -418,7 +419,7 @@ fn retained_gpu_draw_matches_transient_additive_draw() {
+             usage: wgpu::BufferUsages::VERTEX,
+         });
+         let mut encoder = device.create_command_encoder(&Default::default());
+-        renderer.prepare(&device, &mut uploads, &mut encoder, &input, camera);
++        renderer.prepare(&device, &queue, &mut uploads, &mut encoder, &input, camera);
+         let mut readbacks = Vec::new();
+         for mode in 0..2 {
+             let color = texture(
+@@ -682,7 +683,7 @@ fn bolt_through_the_atlas_white_sprite_is_fully_drawn() {
+         let mut renderer = Renderer::new();
+         let mut uploads = Uploads::new(&device);
+         let mut encoder = device.create_command_encoder(&Default::default());
+-        renderer.prepare(&device, &mut uploads, &mut encoder, &input, DVec3::ZERO);
++        renderer.prepare(&device, &queue, &mut uploads, &mut encoder, &input, DVec3::ZERO);
+         let color = device.create_texture(&wgpu::TextureDescriptor {
+             label: None,
+             size: extent,
 diff --git a/crates/horizon-client-render/src/gfx/occlusion.rs b/crates/horizon-client-render/src/gfx/occlusion.rs
 index 1195c27..38013be 100644
 --- a/crates/horizon-client-render/src/gfx/occlusion.rs
@@ -3067,6 +3480,99 @@ index a521eb4..aa5eb7d 100644
              match self.core_sky.as_ref().filter(|c| c.draws_sunrise()) {
                  Some(core) => {
                      core.draw_sunrise(pass);
+diff --git a/crates/horizon-client-render/src/gfx/sky_layers.rs b/crates/horizon-client-render/src/gfx/sky_layers.rs
+index 9432573..46d75d0 100644
+--- a/crates/horizon-client-render/src/gfx/sky_layers.rs
++++ b/crates/horizon-client-render/src/gfx/sky_layers.rs
+@@ -151,7 +151,11 @@ pub(super) struct SkyLayers {
+ }
+ 
+ impl SkyLayers {
+-    pub(super) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
++    pub(super) fn new(
++        device: &wgpu::Device,
++        queue: &wgpu::Queue,
++        format: wgpu::TextureFormat,
++    ) -> Self {
+         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+             label: Some("Sky layer bindings"),
+             entries: &[
+@@ -252,11 +256,13 @@ impl SkyLayers {
+             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+             mapped_at_creation: false,
+         });
+-        let cube = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-            label: Some("Sky layer cube"),
+-            contents: bytemuck::cast_slice(&cube_vertices()),
+-            usage: wgpu::BufferUsages::VERTEX,
+-        });
++        let cube = super::upload::create_buffer_init_safe(
++            device,
++            queue,
++            Some("Sky layer cube"),
++            bytemuck::cast_slice(&cube_vertices()),
++            wgpu::BufferUsages::VERTEX,
++        );
+         Self {
+             pipelines,
+             layout,
+diff --git a/crates/horizon-client-render/src/gfx/stars.rs b/crates/horizon-client-render/src/gfx/stars.rs
+index 2a9ea6b..cc7d234 100644
+--- a/crates/horizon-client-render/src/gfx/stars.rs
++++ b/crates/horizon-client-render/src/gfx/stars.rs
+@@ -5,7 +5,6 @@
+ use glam::{Mat4, Vec3};
+ use horizon_core::random::RandomSource;
+ use mod_api::{__private::listened, HookId, StarMeshEdit};
+-use wgpu::util::DeviceExt;
+ 
+ /// `SkyRenderer.buildStars` with its fixed seed: up to 1500 quads on a
+ /// sphere of radius 100, each turned to face the centre and spun about its
+@@ -191,19 +190,19 @@ impl Stars {
+         }
+     }
+ 
+-    fn build_mesh(&mut self, device: &wgpu::Device) {
++    fn build_mesh(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+         let mut triangles = star_triangles();
+         if listened(HookId::BuildStars) {
+             native_build_stars(&mut StarMeshEdit::new(&mut triangles));
+         }
+         if !triangles.is_empty() {
+-            self.vertices = Some(
+-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-                    label: Some("Stars vertex buffer"),
+-                    contents: bytemuck::cast_slice(&triangles),
+-                    usage: wgpu::BufferUsages::VERTEX,
+-                }),
+-            );
++            self.vertices = Some(super::upload::create_buffer_init_safe(
++                device,
++                queue,
++                Some("Stars vertex buffer"),
++                bytemuck::cast_slice(&triangles),
++                wgpu::BufferUsages::VERTEX,
++            ));
+         }
+         self.count = triangles.len() as u32;
+         self.needs_mesh = false;
+@@ -243,6 +242,7 @@ impl Stars {
+     pub(super) fn draw_stage(
+         &mut self,
+         device: &wgpu::Device,
++        queue: &wgpu::Queue,
+         pass: &mut wgpu::RenderPass<'_>,
+         core: Option<&super::core_sky::CoreSky>,
+         sky_from_stars: impl FnOnce() -> Mat4,
+@@ -250,7 +250,7 @@ impl Stars {
+         brightness: f32,
+     ) -> bool {
+         if self.needs_mesh {
+-            self.build_mesh(device);
++            self.build_mesh(device, queue);
+         }
+         let Some(vertices) = &self.vertices else {
+             return false;
 diff --git a/crates/horizon-client-render/src/gfx/stars.wgsl b/crates/horizon-client-render/src/gfx/stars.wgsl
 index 10a947a..13d26ff 100644
 --- a/crates/horizon-client-render/src/gfx/stars.wgsl
@@ -3158,7 +3664,7 @@ index 55f04f3..86da57d 100644
          (Some(surface), Some(caps)) => Some(
              set_up_surface(
 diff --git a/crates/horizon-client-render/src/gfx/upload.rs b/crates/horizon-client-render/src/gfx/upload.rs
-index 153ca6a..825b4a6 100644
+index 153ca6a..eed23a8 100644
 --- a/crates/horizon-client-render/src/gfx/upload.rs
 +++ b/crates/horizon-client-render/src/gfx/upload.rs
 @@ -68,6 +68,7 @@ pub struct Uploads {
@@ -3306,6 +3812,81 @@ index 153ca6a..825b4a6 100644
      }
      /// Close this frame's staging buffers: they come back for reuse once the
      /// encoder's submission finishes on the GPU, and stale burst chunks are
+@@ -415,6 +462,57 @@ fn create_banded(
+     texture
+ }
+ 
++/// Rounds a byte length up to `wgpu::COPY_BUFFER_ALIGNMENT` (`4` bytes), matching
++/// `wgpu::util::DeviceExt::create_buffer_init`. Returns `0` for empty slices.
++#[inline]
++pub(crate) fn padded_init_buffer_size(len: usize) -> u64 {
++    if len == 0 {
++        return 0;
++    }
++    let align_mask = wgpu::COPY_BUFFER_ALIGNMENT - 1;
++    ((len as u64) + align_mask) & !align_mask
++}
++
++/// Creates a GPU buffer initialized with `contents` without using `mapped_at_creation: true`.
++///
++/// Unlike `wgpu::util::DeviceExt::create_buffer_init`, this never calls `GPUBuffer.getMappedRange()`,
++/// preventing both panics on a lost/OOM device and WebKit WebGPU's uncaught
++/// `RangeError: Length out of range of buffer` during `Renderer::new` or runtime mesh setup.
++/// `COPY_DST` is added automatically for `queue.write_buffer`, and non-4-byte-aligned slices are
++/// zero-padded per the WebGPU `writeBuffer` alignment requirement.
++pub(crate) fn create_buffer_init_safe(
++    device: &wgpu::Device,
++    queue: &wgpu::Queue,
++    label: Option<&str>,
++    contents: &[u8],
++    usage: wgpu::BufferUsages,
++) -> wgpu::Buffer {
++    let padded_size = padded_init_buffer_size(contents.len());
++    if padded_size == 0 {
++        return device.create_buffer(&wgpu::BufferDescriptor {
++            label,
++            size: 0,
++            usage,
++            mapped_at_creation: false,
++        });
++    }
++    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
++        label,
++        size: padded_size,
++        usage: usage | wgpu::BufferUsages::COPY_DST,
++        mapped_at_creation: false,
++    });
++    if contents.len() as u64 == padded_size {
++        queue.write_buffer(&buffer, 0, contents);
++    } else {
++        let mut padded = Vec::with_capacity(padded_size as usize);
++        padded.extend_from_slice(contents);
++        padded.resize(padded_size as usize, 0);
++        queue.write_buffer(&buffer, 0, &padded);
++    }
++    buffer
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -822,4 +920,16 @@ mod tests {
+             read_back(&device, &queue, &expected)
+         );
+     }
++
++    #[test]
++    fn padded_init_buffer_size_respects_copy_buffer_alignment() {
++        assert_eq!(padded_init_buffer_size(0), 0);
++        assert_eq!(padded_init_buffer_size(1), 4);
++        assert_eq!(padded_init_buffer_size(2), 4);
++        assert_eq!(padded_init_buffer_size(4), 4);
++        assert_eq!(padded_init_buffer_size(5), 8);
++        assert_eq!(padded_init_buffer_size(6), 8);
++        assert_eq!(padded_init_buffer_size(16), 16);
++        assert_eq!(padded_init_buffer_size(18), 20);
++    }
+ }
 diff --git a/crates/horizon-client-render/src/graphics.rs b/crates/horizon-client-render/src/graphics.rs
 index c73e9bd..844dbb6 100644
 --- a/crates/horizon-client-render/src/graphics.rs
@@ -4243,6 +4824,29 @@ index ebd9fc2..0389076 100644
          self.reset_with_gui_size(gui);
      }
      /// Clear all geometry and per-frame state for reuse with `gui`, retaining buffer capacity.
+diff --git a/crates/horizon-client-render/src/hud/cit_glint.rs b/crates/horizon-client-render/src/hud/cit_glint.rs
+index b075482..372eaed 100644
+--- a/crates/horizon-client-render/src/hud/cit_glint.rs
++++ b/crates/horizon-client-render/src/hud/cit_glint.rs
+@@ -314,11 +314,13 @@ impl CitGlintPass {
+             row[..4].copy_from_slice(&slot.rgba);
+             row[4] = if slot.blur { 1.0 } else { 0.0 };
+         }
+-        let table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+-            label: Some("CIT glint slots"),
+-            contents: bytemuck::cast_slice(&table),
+-            usage: wgpu::BufferUsages::UNIFORM,
+-        });
++        let table = crate::gfx::upload::create_buffer_init_safe(
++            device,
++            queue,
++            Some("CIT glint slots"),
++            bytemuck::cast_slice(&table),
++            wgpu::BufferUsages::UNIFORM,
++        );
+         let fragment = wgpu::ShaderStages::FRAGMENT;
+         let filtering = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering);
+         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
 diff --git a/crates/horizon-client-render/src/hud/dynamic_textures.rs b/crates/horizon-client-render/src/hud/dynamic_textures.rs
 index ffcf08f..aa5d632 100644
 --- a/crates/horizon-client-render/src/hud/dynamic_textures.rs

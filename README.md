@@ -5,7 +5,7 @@ for the WebAssembly client binary (`horizon-client_bg.wasm`) distributed on `htt
 
 - **Upstream project**: [nobuildersnotools/horizon-web](https://github.com/nobuildersnotools/horizon-web) (branch `web`)
 - **Pinned upstream commit**: `fa6cf5bea3e05e04cb47564cb4894162a5980e2a`
-- **Minefactory source revision**: `160eecc6761a`
+- **Minefactory source revision**: `61474a8b9942`
 - **Thematic patch series**: 7 patches in `ops/patches/`
 - **Pinned build toolchain**:
   - Rust nightly: `nightly-2026-10-14` (`rust-src`, `wasm32-unknown-unknown`)
